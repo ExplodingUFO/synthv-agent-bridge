@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 
-import { toPublicError, type PublicError } from "./errors.js";
+import { BridgeProtocolError, toPublicError, type PublicError } from "./errors.js";
 import {
   V3_PERFORMANCE_BUDGETS,
   serializedUtf8ByteCount,
@@ -262,32 +262,6 @@ export function traceDiagnostics(
   return result;
 }
 
-function changedCount(result: JsonRecord): number | undefined {
-  if (
-    typeof result.changedCount === "number" &&
-    Number.isInteger(result.changedCount) &&
-    result.changedCount >= 0
-  ) {
-    return result.changedCount;
-  }
-  for (const [key, value] of Object.entries(result)) {
-    if (
-      typeof value === "number" &&
-      Number.isInteger(value) &&
-      value >= 0 &&
-      /(?:added|changed|cleared|created|deleted|edited|removed|updated)Count$/u.test(
-        key,
-      )
-    ) {
-      return value;
-    }
-  }
-  if (result.changed === false || result.alreadySatisfied === true) {
-    return 0;
-  }
-  return undefined;
-}
-
 function copyDurableIdentifiers(
   source: JsonRecord,
   target: JsonRecord,
@@ -314,23 +288,41 @@ export function commandOutcome(
   action: string,
   result: JsonRecord,
 ): JsonRecord {
-  const count = changedCount(result);
-  const outcome: Exclude<V3Outcome, "failed"> =
-    count === 0 ? "alreadySatisfied" : "changed";
+  const { changedCount, undoRecordCount, verified } = result;
+  if (
+    typeof changedCount !== "number" ||
+    !Number.isSafeInteger(changedCount) ||
+    changedCount < 0 ||
+    undoRecordCount !== (changedCount === 0 ? 0 : 1) ||
+    verified !== true
+  ) {
+    const knownUndo = undoRecordCount === 1;
+    throw new BridgeProtocolError(
+      "The executor did not return a consistent, verified command receipt.",
+      {
+        action,
+        ...(knownUndo
+          ? { partialWritePossible: true, undoRequired: true }
+          : { outcomeUnknown: true }),
+      },
+    );
+  }
   const projected: JsonRecord = {
-    outcome,
+    outcome: changedCount === 0 ? "alreadySatisfied" : "changed",
     traceId: traceIdForCurrentOperation(),
     action,
-    changedCount: count ?? 1,
-    undoRecords:
-      typeof result.undoRecordCount === "number"
-        ? result.undoRecordCount
-        : outcome === "alreadySatisfied"
-          ? 0
-          : 1,
-    verified:
-      typeof result.verified === "boolean" ? result.verified : true,
+    changedCount,
+    undoRecords: undoRecordCount,
+    verified,
   };
+  for (const key of [
+    "voiceChanged", "noteEditedCount", "automationChangedCount",
+    "pitchControlChangedCount", "verificationScope",
+  ]) {
+    const value = result[key];
+    if (typeof value === "boolean" || typeof value === "number" ||
+        (typeof value === "string" && value.length <= 128)) projected[key] = value;
+  }
   copyDurableIdentifiers(result, projected);
   if (typeof result.contextId === "string") {
     projected.contextId = result.contextId;

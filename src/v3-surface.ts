@@ -1095,6 +1095,7 @@ function minimalWriteResult(
   sessionToken: string | undefined,
 ): JsonRecord {
   const root = asRecord(value, "result");
+  const receipt = commandOutcome(action, root);
   addNestedContexts(
     action,
     root,
@@ -1103,7 +1104,8 @@ function minimalWriteResult(
     "writeIntent",
     sessionToken,
   );
-  return commandOutcome(action, root);
+  if (typeof root.contextId === "string") receipt.contextId = root.contextId;
+  return receipt;
 }
 
 async function invokeV3(

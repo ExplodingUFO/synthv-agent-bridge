@@ -196,6 +196,7 @@ test("local score actions inspect in Node and import through one guarded add_not
       createdGroup: true,
       libraryIndex: 1,
       addedCount: 1,
+      changedCount: 1,
       undoRecordCount: 1,
       verified: true,
       notes: [],

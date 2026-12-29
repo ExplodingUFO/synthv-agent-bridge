@@ -60,6 +60,7 @@ async function serveOneCloneCommand(
   config: BridgeConfig,
   response: Record<string, unknown> = {
     changedCount: 1,
+    undoRecordCount: 1,
     verified: true,
     targetGroupUuid: "00000000-0000-4000-8000-000000000099",
     trackIndex: 3,
@@ -479,6 +480,7 @@ test("sv_command exposes manual review warnings through the bounded public outco
 
   const bridge = serveOneCloneCommand(config, {
     changedCount: 1,
+    undoRecordCount: 1,
     verified: true,
     trackIndex: 3,
     manualReviewWarnings: [

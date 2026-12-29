@@ -293,3 +293,31 @@ test("v3 snapshot cache is session/reference/projection scoped and disposable", 
   assert.equal(cache.invalidateSession("session-a"), 1);
   assert.equal(cache.stats().entries, 0);
 });
+
+test("command receipts require observed effects, verification and an Undo boundary", () => {
+  for (const incomplete of [
+    {},
+    { verified: true, undoRecordCount: 0 },
+    { changedCount: 1, verified: true },
+    { changedCount: 1, verified: true, undoRecordCount: 0 },
+    { changedCount: 0, verified: true, undoRecordCount: 1 },
+    { changedCount: 1, verified: false, undoRecordCount: 1 },
+  ]) {
+    assert.throws(() => commandOutcome("update_track", incomplete), (error) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "BRIDGE_PROTOCOL_ERROR");
+      const evidence = error.details as Record<string, unknown>;
+      if (incomplete.undoRecordCount === 1) assert.equal(evidence.undoRequired, true);
+      else assert.equal(evidence.outcomeUnknown, true);
+      return true;
+    });
+  }
+  const mixed = commandOutcome("apply_group_tuning", {
+    changedCount: 3, verified: true, undoRecordCount: 1,
+    voiceChanged: false, noteEditedCount: 1, pitchControlChangedCount: 2,
+    automationChangedCount: 0,
+  });
+  assert.equal(mixed.noteEditedCount, 1);
+  assert.equal(mixed.pitchControlChangedCount, 2);
+  assert.equal(mixed.voiceChanged, false);
+});
