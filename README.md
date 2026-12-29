@@ -9,15 +9,14 @@ Studio 2 Pro**.
 - Works through SynthV's public Lua scripting API. It never parses or rewrites
   `.svp` files.
 - Stays local. It opens no network port and calls no AI API.
-- Fails closed. Every write checks fresh host state, creates one SynthV Undo
-  record and verifies the result.
+- Checks the target before each project write, opens one SynthV Undo record
+  for the change and reports what the host can verify.
 
-For audio-capable MCP hosts, perceptual listening stays in the Agent layer while
-the Bridge neither reads nor returns audio; see
-[responsibility boundaries](docs/responsibility-boundaries.md),
-[SKILL.md §9](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts), and
-[`SynthVCopilot/SKILLS`](https://github.com/SynthVCopilot/SKILLS) for artistic
-listening workflows.
+**Silent audio analysis.** Render WAV files in SynthV's Render panel first.
+`analyze_audio_window` measures levels, spectral peaks and optional FFT bins.
+`export_audio_window` saves the same time range across up to eight local stems.
+Neither action plays audio. Render again after editing. See the
+[action reference](docs/actions.md) and [timing and rights](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts).
 
 **Video demo:** [SynthV Agent Bridge on Bilibili](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
@@ -72,6 +71,14 @@ record and verifies what SynthV kept. You listen and approve. See
 
 The [Quickstart](docs/quickstart.md) ([中文](docs/quickstart_cn.md)) covers
 each step in detail.
+
+**One-click install or upgrade.** With Node.js and npm installed, double-click
+`Setup.command` on macOS or `Setup.cmd` on Windows, or run `npm run setup`.
+Then continue at step 3. Setup backs up changed scripts. A clean checkout on
+`main` tracking a remote `main` can fast-forward. Other branches use the current
+revision. For ZIP upgrades, unpack the new version and run its launcher.
+Use `npm run setup -- --dry-run` to check the destination or follow steps 1–2
+for manual installation.
 
 1. **Build the server.**
 
@@ -157,15 +164,15 @@ not need it.
 
 ## Using the tools
 
-The six MCP tools provide a catalog of 66 actions, including disabled actions.
+The six MCP tools provide a catalog of 68 actions, including disabled actions.
 Use `sv_describe` to check availability, input schemas and required guards.
 
 | Tool | Purpose |
 |---|---|
-| `sv_status` | Check connection and builds. Use `host` for edit limits, `receipt` with a `traceId` for outcomes and `stopWrites` to stop further project writes in this process. |
+| `sv_status` | Check connection and builds. Use `host` for edit limits, `receipt` with a `traceId` for outcomes and `stopWrites` to stop further project writes and audio exports in this process. |
 | `sv_describe` | Inspect the catalog, an action schema or the target and guard coverage of a `contextId`. |
 | `sv_query` | Read project state, phrases and metadata. Select note columns with `noteFields`. |
-| `sv_command` | Edit, delete or import with guards, one Undo record and verification. |
+| `sv_command` | Preview and apply guarded project edits with one Undo record or export local WAV clips with no project Undo. |
 | `sv_ui` | Selection, viewport, clipboard, dialogs, snapping, coordinates and playback. |
 | `sv_review` | Optional side-panel status. |
 

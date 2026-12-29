@@ -8,13 +8,11 @@
 
 - 只通过 SynthV 公开的 Lua 脚本 API 工作，从不解析或改写 `.svp` 文件。
 - 完全本地运行：不开网络端口，也不调用任何 AI API。
-- 出错即停：每次写入都会先核对最新的工程状态，只产生一条 SynthV 撤销记录，
-  写完再读回校验。
+- 每次工程写入先核对目标，实际修改使用一条 SynthV 撤销记录，并报告宿主可验证的结果。
 
-对于具备音频理解能力的 MCP 宿主，听觉判断留在 Agent 层，Bridge 本身既不读取也
-不返回音频；边界与时间轴约束见[职责边界](docs/responsibility-boundaries_cn.md)和
-[SKILL.md §9](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts)，艺术听
-审工作流见 [`SynthVCopilot/SKILLS`](https://github.com/SynthVCopilot/SKILLS)。
+**静默切片与频谱分析**　先在 SynthV 渲染面板导出 WAV。用 `analyze_audio_window` 读取
+电平、主峰和可分页的 FFT 频点，用 `export_audio_window` 按同一时间范围保存最多 8 条分轨。
+全程无需播放。修改工程后要重新渲染。详见[动作说明](docs/actions_cn.md)与[时间轴及授权约定](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts)。
 
 **视频演示：** [在哔哩哔哩观看](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
@@ -65,6 +63,12 @@ Agent 决定改什么；MCP 服务器负责校验和转发请求；Lua 脚本读
 ## 快速开始
 
 每一步的详细说明见[快速开始](docs/quickstart_cn.md)（[English](docs/quickstart.md)）。
+
+**一键安装或升级**　装好 Node.js 和 npm 后，macOS 双击 `Setup.command`，Windows 双击
+`Setup.cmd`，也可以运行 `npm run setup`。完成后从第 3 步继续。安装器会备份有差异的脚本。
+跟踪远程 `main` 的本地 `main` 在工作区干净时会尝试快进，其他分支安装当前检出版本。
+压缩包用户升级时解压新版并运行其中的安装器。用 `npm run setup -- --dry-run` 检查安装目录。
+手动安装可从第 1 步开始。
 
 1. **构建服务器。**
 
@@ -143,14 +147,14 @@ SynthV 的脚本 API 读不出音符组用的是哪个歌手，也列不出从�
 
 ## 使用方式
 
-服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 66 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
+服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 68 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
 
 | 工具 | 用途 |
 |---|---|
-| `sv_status` | 检查连接和构建。用 `host` 查看参数范围，`receipt` 按 `traceId` 查回执，`stopWrites` 停止本进程后续工程写入。 |
+| `sv_status` | 检查连接和构建。用 `host` 查看参数范围，`receipt` 按 `traceId` 查回执，`stopWrites` 停止本进程后续工程写入及切片导出。 |
 | `sv_describe` | 查看目录、动作参数或指定 `contextId` 的目标和守卫范围。 |
 | `sv_query` | 读取工程、乐句和元数据。用 `noteFields` 选取音符列。 |
-| `sv_command` | 带守卫、单条撤销记录和结果校验的编辑、删除与导入。 |
+| `sv_command` | 预检与执行工程编辑（单条撤销记录）或导出本地音频切片（无工程撤销记录）。 |
 | `sv_ui` | 选区、视图、剪贴板、对话框、吸附、坐标和播放。 |
 | `sv_review` | 可选侧栏的状态。 |
 

@@ -40,7 +40,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `get_track_notes` | 某条轨道的音符组和音符分页，含属性、偏移，2.3.0+ 还有音符组 `scale`。 |
 | `get_group_voice` | 音符组的歌声参数、唱法和实验性的齐唱（Unison）字段。 |
 | `get_note_phoneme_data` | 用户指定和计算得出的音素、音素集覆盖，以及单个音素的属性。 |
-| `get_phrase_context` | 读取乐句音符、歌声、自动化和诊断。顶层 `include` 还支持 `coordinates`、`pitchControls`、`automationDefinitions` 和 `computationState`。 |
+| `get_phrase_context` | 读取乐句音符、歌声、自动化和诊断。顶层 `include` 还支持 `coordinates`、`pitchControls`、`automationDefinitions` 和 `computationState`。指定 `args.useArrangementSelection: true` 可定位编排区唯一选中的歌声组，即使钢琴卷帘停在别处。 |
 | `get_computed_group_data` | 计算得出的音素、说唱属性和可选的音高采样。 |
 | `get_note_retakes` | 重唱（Take）数量和 Bridge 记录的 Take ID。 |
 | `get_pitch_controls` | Smart Pitch 控制点和曲线。 |
@@ -50,6 +50,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `get_time_axis` | 速度和拍号标记。 |
 | `convert_time` | 在秒、四分音符和 blick 之间换算，可按网格取整。 |
 | `convert_pitch` | MIDI 音高与频率互换，并判断是否为黑键。 |
+| `analyze_audio_window` | 传本地 WAV 绝对路径、`rightsConfirmed: true` 和工程秒数区间 `[startSeconds, endSeconds)`。局部渲染用 `fileStartSeconds` 标注文件起点。返回 SHA-256 指纹、电平、频谱主峰和最多 8 个时间窗摘要。用 `spectrum: {offset: 0, limit: 128}` 读取平均频谱的 dBFS 频点，按 `nextOffset` 翻页并传回 `expectedFileFingerprint`。 |
 | `inspect_score_file` | 不改动 SynthV 地预览本地 MusicXML 或 MIDI 文件，并返回其 SHA-256 守卫。 |
 
 ### 编辑（`sv_command`）
@@ -62,6 +63,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `humanize_notes` | 按种子添加有上限的时值随机变化。 |
 | `fit_lyrics` | 把音节和可选的音素分配给受守卫的音符。 |
 | `set_note_phoneme_properties` | 修改音素序列、语言、音素集、音节均分，以及单个音素的时值或强度。 |
+| `export_audio_window` | 传同一时间窗、授权确认和 1–8 条 `sources`，各含 `filePath`、`expectedFileFingerprint` 及可选的 `fileStartSeconds`。每条上限为 30 秒或 200 万帧，取较短者。先预览，再在首条 WAV 旁的新目录保存无损切片并逐个回读校验。无播放，无工程撤销记录。 |
 | `import_monophonic_score` | 从一条已预览、已确认版权的旋律导入最多 512 个音符；文件哈希必须保持一致。 |
 | `generate_note_retake` | 生成时值、音高或音色方面的重唱。 |
 | `activate_note_retake` | 启用默认或 Bridge 生成的 Take。宿主无法确认当前 Take，返回 `activationVerified: false`，不支持 `mustChange`。 |
@@ -189,8 +191,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 这两种情况都会在写入前失败，所以 Context 复用过头只会多一次被拒绝的调用，不会
 改错东西。
 
-**撤销。** 每次成功的写入都只产生一条 SynthV 撤销记录，并返回
-`verified: true`。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
+**撤销。** 实际工程修改使用一条 SynthV 撤销记录。本地 WAV 导出不创建工程撤销记录。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
 **编辑 → 撤销**，再重新读取或重试。
 
 ## 分页与紧凑响应

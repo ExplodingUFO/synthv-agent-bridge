@@ -11,7 +11,11 @@ This project controls a local Synthesizer V Studio session and can modify the op
   and guards are scoped to their target and invalidated on session changes.
   Shared Group edits require explicit consent and a fresh reference count.
 - Script data is restricted to the `synthv-agent-bridge.` namespace.
-- A command preview opens no Undo record. A change uses one Undo record.
+- Local WAV analysis and slicing require explicit absolute paths and rights
+  confirmation. Export checks full-file fingerprints, writes only to a fresh
+  folder beside the first source and uses no SynthV Undo. MCP returns numbers
+  and receipts. It does not capture, play or upload audio for these actions.
+- A command preview opens no Undo record. A project change uses one Undo record.
   A partial change can require manual Undo. Transactions are disabled.
 - The optional side panel shows connection status and can request a Bridge
   reload. It has no editing or approval controls.
@@ -22,7 +26,7 @@ Set `SYNTHV_AGENT_BRIDGE_POLICY` at launch to restrict actions, write targets,
 counts or duration. See [.env.example](.env.example). A configured policy
 stops project writes on session changes. A process restart resets the limits.
 Use the `actions` allowlist to restrict UI access, including the clipboard.
-`maxWrites: 0` and `sv_status` with `stopWrites` affect project writes only.
+`maxWrites: 0` and `sv_status` with `stopWrites` block both project writes and local audio exports. They do not disable UI actions.
 These controls apply to one MCP process. Protect the local IPC directory
 against other processes.
 
@@ -36,7 +40,7 @@ against other processes.
 - `host_clipboard` can read or replace local clipboard text, and `show_dialog`
   can display a modal SynthV dialog. Only grant these tools to a trusted MCP
   host.
-- `stopWrites` cancels queued commands and blocks new project writes until
+- `stopWrites` cancels queued commands and blocks new command writes until
   MCP restart. A command already claimed by SynthV may still finish.
 - After a timeout or cancellation, use `sv_status` with `operation: "receipt"`
   and the original `traceId`. Receipts are bounded to 100 recent requests in

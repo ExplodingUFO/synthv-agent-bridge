@@ -5,9 +5,17 @@ All notable changes will be documented in this file.
 ## 0.5.0 (unreleased)
 
 Rebuild Node and reinstall and reload the matching Lua scripts together.
-Real-host verification of this candidate is pending.
+Tested on macOS with Synthesizer V Studio 2 Pro 2.3.1. Long-run and cross-platform
+host verification remain open.
 
 ### Changes
+
+- Run `Setup.command`, `Setup.cmd` or `npm run setup` to install and upgrade.
+  CI checks the runtime on Linux and setup on Windows and macOS.
+- Analyze local WAV windows and save fingerprint-checked aligned clips
+  without playback. Use SynthV's Render panel to produce source WAVs.
+- Resolve a phrase from a single arrangement selection, distinguish empty
+  phoneme slots from valid results and honor full phoneme detail requests.
 
 - Keep the six MCP tools and protocol v3. Discover action schemas, availability,
   Context coverage and executor edit limits on demand. Register actions by domain.
@@ -26,6 +34,8 @@ Real-host verification of this candidate is pending.
 
 ### Security
 
+- Updated transitive `hono` to `4.13.28` for `GHSA-fchq-xxfc-3c5m`.
+
 - Refreshed `cross-spawn` from `7.0.6` to `7.1.2` in `package-lock.json` to
   clear advisory `GHSA-ghv9-86vm-4v8m` caught by CI `npm audit`.
 
@@ -35,7 +45,7 @@ Real-host verification of this candidate is pending.
   playback-tracking, and audio-rights invariants for audio-capable MCP hosts in
   `docs/responsibility-boundaries.md`, `docs/responsibility-boundaries_cn.md`,
   and `skill/synthv-bridge-skill/SKILL.md`, keeping the Runtime deterministic,
-  offline, audio-free, and client-neutral.
+  offline and client-neutral.
 
 ## 0.3.2 - 2026-11-03
 

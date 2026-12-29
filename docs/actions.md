@@ -42,7 +42,7 @@ Two labels mark actions that are not fully verified:
 | `get_track_notes` | Group and note pages for one Track, with attributes, offsets and, on 2.3.0+, Group `scale`. |
 | `get_group_voice` | Group Voice parameters, Vocal Modes and experimental Unison fields. |
 | `get_note_phoneme_data` | User and computed phonemes, phoneset overrides and per-phoneme attributes. |
-| `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. |
+| `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. Set `args.useArrangementSelection: true` to target the only selected vocal group even when the piano roll is focused elsewhere. |
 | `get_computed_group_data` | Computed phonemes, rap attributes and optional pitch samples. |
 | `get_note_retakes` | Take count and Bridge-tracked Take IDs. |
 | `get_pitch_controls` | Smart Pitch points and curves. |
@@ -52,6 +52,7 @@ Two labels mark actions that are not fully verified:
 | `get_time_axis` | Tempo and time-signature marks. |
 | `convert_time` | Convert between seconds, quarter notes and blicks, with optional grid rounding. |
 | `convert_pitch` | Convert MIDI pitch and frequency and identify black keys. |
+| `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
 
 ### Edit (`sv_command`)
@@ -64,6 +65,7 @@ Two labels mark actions that are not fully verified:
 | `humanize_notes` | Apply seeded, bounded timing variation. |
 | `fit_lyrics` | Assign syllables and optional phonemes to guarded notes. |
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
+| `export_audio_window` | Supply the same window and rights confirmation plus 1–8 `sources` with `filePath`, `expectedFileFingerprint` and optional `fileStartSeconds`. Up to 30 s or 2 million frames per file, whichever is shorter. Preview first. Saves verified lossless clips in a new directory beside the first WAV. No playback or project Undo. |
 | `import_monophonic_score` | Import up to 512 notes from one inspected, rights-confirmed lane. The file hash must still match. |
 | `generate_note_retake` | Generate a duration, pitch or timbre Take. |
 | `activate_note_retake` | Activate the default Take or a Bridge Take. The host cannot confirm the active Take, so `activationVerified` is false and `mustChange` is unsupported. |
@@ -191,8 +193,7 @@ batches as long as every targeted note is unchanged. Read again in two cases:
 Both cases fail before writing, so reusing a Context too long costs a rejected
 call, never a wrong edit.
 
-**Undo.** Every successful write creates exactly one SynthV Undo record and
-reports `verified: true`. If a failure reports `undoRequired: true`, use
+**Undo.** A project change uses one SynthV Undo record. Local WAV exports use none. If a failure reports `undoRequired: true`, use
 **Edit → Undo** once in SynthV before reading again or retrying.
 
 ## Paging and compact responses
