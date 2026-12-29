@@ -17,24 +17,15 @@ local function trim_trailing_separator(value)
 end
 
 local function resolve_ipc_directory()
-    local configured = os.getenv("SYNTHV_AGENT_BRIDGE_DIR")
-    if configured and configured ~= "" then
-        return trim_trailing_separator(configured)
-    end
-
-    local candidates
-    if PATH_SEPARATOR == "\\" then
-        candidates = { os.getenv("TEMP"), os.getenv("TMP"), os.getenv("LOCALAPPDATA") }
-    else
-        candidates = { os.getenv("TMPDIR"), os.getenv("TMP"), os.getenv("TEMP"), "/tmp" }
-    end
-
-    for _, candidate in ipairs(candidates) do
-        if candidate and candidate ~= "" then
-            return trim_trailing_separator(candidate)
+    local names = PATH_SEPARATOR == "\\" and { "TEMP", "TMP" } or { "TMPDIR", "TMP", "TEMP" }
+    table.insert(names, 1, "SYNTHV_AGENT_BRIDGE_DIR")
+    for _, name in ipairs(names) do
+        local value = os.getenv(name)
+        if value and value ~= "" then
+            return trim_trailing_separator(value)
         end
     end
-    return "."
+    return PATH_SEPARATOR == "\\" and "." or "/tmp"
 end
 
 function getClientInfo()

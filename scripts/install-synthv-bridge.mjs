@@ -144,7 +144,7 @@ async function installScriptsAtomically(
   return expectedHashes;
 }
 
-async function requestHotReload() {
+async function requestHotReload(expectedExecutorBuildId) {
   const ipcDirectory = path.resolve(
     process.env.SYNTHV_AGENT_BRIDGE_DIR?.trim() || os.tmpdir(),
   );
@@ -186,8 +186,14 @@ async function requestHotReload() {
     if (
       updated?.state === "running" &&
       typeof updated.sessionToken === "string" &&
-      updated.sessionToken !== previousSessionToken
+      updated.sessionToken.length > 0 &&
+      updated.sessionToken !== previousSessionToken &&
+      typeof updated.updatedAtEpochMs === "number" &&
+      Date.now() - updated.updatedAtEpochMs <= statusStaleMs
     ) {
+      if (updated.executorBuildId !== expectedExecutorBuildId) {
+        throw new Error("Reloaded Bridge build differs from the installed executor. Rescan scripts and restart the Bridge.");
+      }
       console.log("Running SynthV Agent Bridge hot-reloaded successfully.");
       return "reloaded";
     }
@@ -308,7 +314,7 @@ if (!suppliedTarget) {
   );
   console.log(`Installed SynthV Agent Bridge scripts to ${destinationDirectory}`);
   const reloadResult = reloadEnabled
-    ? await requestHotReload()
+    ? await requestHotReload(componentIdentity.executorBuildId)
     : "disabled";
   if (bridgeChanged) {
     console.log(

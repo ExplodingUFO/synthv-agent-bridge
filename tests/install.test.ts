@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as pause } from "node:timers/promises";
+import { spawn, spawnSync } from "node:child_process";
 import {
   access,
   cp,
@@ -417,4 +419,35 @@ test("an interrupted component replacement restores the complete prior set", asy
     ),
     [],
   );
+});
+
+test("new session alone does not certify executor reload", async (t) => {
+  for (const matched of [false, true]) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "reload-fixture-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const prefix = path.join(root, "synthv-agent-bridge");
+    const status = (sessionToken: string, executorBuildId: string) =>
+      writeFile(prefix + ".status.json", JSON.stringify({
+        sessionToken, executorBuildId, state: "running", updatedAtEpochMs: Date.now(),
+      }));
+    await status("before", "old");
+    const child = spawn(process.execPath, ["scripts/install-synthv-bridge.mjs", "--target", path.join(root, "scripts")],
+      { env: { ...process.env, SYNTHV_AGENT_BRIDGE_DIR: root } });
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (data) => { output += String(data); });
+    child.stderr.on("data", (data) => { output += String(data); });
+    const deadline = Date.now() + 4000;
+    while (!(await access(prefix + ".reload").then(() => true, () => false))) {
+      if (Date.now() >= deadline || child.exitCode !== null) {
+        child.kill();
+        assert.fail("Missing fixture reload request " + output);
+      }
+      await pause(10);
+    }
+    await status("after", matched ? EXECUTOR_BUILD_ID : "old");
+    const [code] = await closed;
+    assert.equal(code, matched ? 0 : 1, output);
+    assert.equal(output.includes("hot-reloaded successfully"), matched);
+  }
 });
