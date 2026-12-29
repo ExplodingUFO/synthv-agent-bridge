@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import type { BridgeConfig } from "../src/config.js";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, SERVER_VERSION } from "../src/config.js";
 import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
 import { parseBridgeRequest } from "../src/protocol.js";
 import { createServer } from "../src/server.js";
@@ -118,7 +118,7 @@ test("local score actions inspect in Node and import through one guarded add_not
     preferredProtocolVersion: 3,
     state: "running",
     updatedAtEpochMs: Date.now(),
-    bridgeVersion: "0.3.2",
+    bridgeVersion: SERVER_VERSION,
     executorBuildId: EXECUTOR_BUILD_ID,
     host: { osType: "Windows" },
     projectFile: "test.svp",

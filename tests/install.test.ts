@@ -1,3 +1,4 @@
+import { SERVER_VERSION } from "../src/config.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
@@ -220,7 +221,7 @@ test("core-only installation omits the optional sidebar without deleting one", a
   ) as Record<string, unknown>;
   assert.equal(installManifest.schemaVersion, 2);
   assert.equal(installManifest.protocolVersion, 3);
-  assert.equal(installManifest.packageVersion, "0.3.2");
+  assert.equal(installManifest.packageVersion, SERVER_VERSION);
   assert.equal(
     installManifest.executorBuildId,
     EXECUTOR_BUILD_ID,

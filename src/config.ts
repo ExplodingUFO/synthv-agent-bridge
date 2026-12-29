@@ -1,10 +1,11 @@
 import { parseAccessPolicy, type AccessPolicy } from "./access-policy.js";
+import { GENERATED_BUILD_METADATA } from "./generated-build-metadata.js";
 import os from "node:os";
 import path from "node:path";
 
 export const PROTOCOL_VERSION = 3 as const;
 export const SERVER_NAME = "synthv-agent-bridge";
-export const SERVER_VERSION = "0.3.2";
+export const SERVER_VERSION = GENERATED_BUILD_METADATA.version;
 
 export interface BridgePaths {
   readonly directory: string;

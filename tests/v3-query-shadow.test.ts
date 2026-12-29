@@ -1,3 +1,4 @@
+import { SERVER_VERSION } from "../src/config.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -40,7 +41,7 @@ async function writeStatus(config: BridgeConfig): Promise<void> {
     preferredProtocolVersion: 3,
     state: "running",
     updatedAtEpochMs: Date.now(),
-    bridgeVersion: "0.3.2",
+    bridgeVersion: SERVER_VERSION,
     executorBuildId: EXECUTOR_BUILD_ID,
     host: { osType: "Windows" },
     projectFile: "query-shadow-test.svp",

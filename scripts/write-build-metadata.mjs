@@ -33,6 +33,7 @@ const localGitCommit = () => {
 
 const componentIdentity = await readComponentBuildIdentity(repositoryRoot);
 const metadata = {
+  version: componentIdentity.version,
   gitCommit:
     bounded(process.env.SYNTHV_AGENT_GIT_COMMIT) ||
     bounded(process.env.GITHUB_SHA) ||

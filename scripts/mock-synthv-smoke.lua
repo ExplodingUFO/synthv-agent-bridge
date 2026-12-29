@@ -1202,7 +1202,7 @@ do
 end
 
 local pingResponse=call("ping","{}")
-assert(pingResponse:find('"bridgeVersion":"0.3.2"',1,true),"expected Bridge version 0.3.2")
+assert(extractJsonString(pingResponse, "bridgeVersion"):match("^%d+%.%d+%.%d+"), "missing Bridge version")
 local initialSessionToken=extractJsonString(pingResponse,"sessionToken")
 local reloadResponse=call("reload_bridge","{}")
 assert(reloadResponse:find('"reloading":true',1,true),"hot reload was not acknowledged")

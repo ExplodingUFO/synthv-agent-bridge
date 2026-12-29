@@ -8,7 +8,7 @@ import process from "node:process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { loadConfig } from "../dist/src/config.js";
+import { loadConfig, SERVER_VERSION } from "../dist/src/config.js";
 import { createServer } from "../dist/src/server.js";
 import {
   commandPolicyFor,
@@ -90,7 +90,7 @@ async function liveActionCatalog() {
   const server = createServer(loadConfig({}, directory));
   const client = new Client({
     name: "synthv-v3-api-coverage",
-    version: "0.3.2",
+    version: SERVER_VERSION,
   });
   try {
     await Promise.all([

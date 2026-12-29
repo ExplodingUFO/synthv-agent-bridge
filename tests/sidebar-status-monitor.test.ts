@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { SIDEBAR_BUILD_ID } from "../src/build-info.js";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, SERVER_VERSION } from "../src/config.js";
 import {
   SidebarStatusMonitor,
   sidebarStatusMonitorTesting,
@@ -138,7 +138,7 @@ test("sidebar status reports only MCP and panel runtime health", async (context)
     [
       "synthv-agent-bridge-sidebar-runtime-v3",
       "state=running",
-      "version=0.3.2",
+      `version=${SERVER_VERSION}`,
       `buildId=${SIDEBAR_BUILD_ID}`,
       `updatedAtEpochMs=${Date.now()}`,
       "",
