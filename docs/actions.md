@@ -52,6 +52,10 @@ Two labels mark actions that are not fully verified:
 | `get_time_axis` | Tempo and time-signature marks. |
 | `convert_time` | Convert between seconds, quarter notes and blicks, with optional grid rounding. |
 | `convert_pitch` | Convert MIDI pitch and frequency and identify black keys. |
+| `detect_vocal_pitch` | Measure monophonic F0, voicing, dynamics and supported periodic modulation. Set `pitch` range, hop, level and periodicity thresholds. Request `page: {}` for clip-relative frames. Unsupported estimates are null. |
+| `compare_vocal_performance` | Supply `reference` and `candidate` with independent absolute WAV paths and time windows. Choose `timeline`, `lag` or `elastic` alignment. Deltas are candidate minus reference. Check paired coverage before interpreting pitch errors, transposition and correlations. |
+| `analyze_correlations` | Compare 2–8 equally spaced, equal-length `series` with `name` and `values`. Pearson and Spearman support null observations. A positive lag in samples means the second series is later. |
+| `analyze_parameter_sensitivity` | Supply a single `parameter` and an `experiment` with `baseline` and `variants`. Each trial has a parameter `value` plus `metrics` for kind `measurements` or a `clip` for kind `renders`. Set `rightsConfirmed: true` inside a render experiment. Hold other conditions fixed. |
 | `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
 

@@ -14,6 +14,10 @@
 电平、主峰和可分页的 FFT 频点，用 `export_audio_window` 按同一时间范围保存最多 8 条分轨。
 全程无需播放。修改工程后要重新渲染。详见[动作说明](docs/actions_cn.md)与[时间轴及授权约定](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts)。
 
+**跨音色对照**　对已获授权的独立人声，先用 `detect_vocal_pitch` 提取基频和颤音特征，再用
+`compare_vocal_performance` 比较移调后的音高走向、力度与时序。选用 `analyze_correlations`
+检查曲线关联，用 `analyze_parameter_sensitivity` 测量单一参数变化的影响。
+
 **视频演示：** [在哔哩哔哩观看](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
 ## 状态
@@ -147,7 +151,7 @@ SynthV 的脚本 API 读不出音符组用的是哪个歌手，也列不出从�
 
 ## 使用方式
 
-服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 68 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
+服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 72 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
 
 | 工具 | 用途 |
 |---|---|

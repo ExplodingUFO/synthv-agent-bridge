@@ -50,6 +50,10 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `get_time_axis` | 速度和拍号标记。 |
 | `convert_time` | 在秒、四分音符和 blick 之间换算，可按网格取整。 |
 | `convert_pitch` | MIDI 音高与频率互换，并判断是否为黑键。 |
+| `detect_vocal_pitch` | 读取单声部 WAV 的基频、发声比例、力度范围和周期性音高起伏。可调 `pitch` 内的检测范围、步长、门限与周期性阈值。用 `page: {}` 分页读取相对片段起点的帧。无可靠估计时返回 `null`。 |
+| `compare_vocal_performance` | 用 `reference` 和 `candidate` 分别指定含绝对路径和起止时间的片段。选择 `timeline` 原时间轴、`lag` 固定延迟或 `elastic` 局部对齐。差值方向为候选减参考。先检查有效配对数，再看移调前后误差、音高与力度相关性。 |
+| `analyze_correlations` | 传 2–8 组等长、同间隔 `series`，每组含 `name` 和 `values`。支持 Pearson 和 Spearman。正的 `lag` 表示第二组较晚，单位为采样步。缺失值用 `null`。 |
+| `analyze_parameter_sensitivity` | 指定单一 `parameter` 和 `experiment`。比较 `baseline` 与 `variants`。每次传参数 `value`，并根据 `kind` 传 `measurements` 的 `metrics` 或 `renders` 的 `clip`。后者需在实验内设 `rightsConfirmed: true`。保持其他条件一致。 |
 | `analyze_audio_window` | 传本地 WAV 绝对路径、`rightsConfirmed: true` 和工程秒数区间 `[startSeconds, endSeconds)`。局部渲染用 `fileStartSeconds` 标注文件起点。返回 SHA-256 指纹、电平、频谱主峰和最多 8 个时间窗摘要。用 `spectrum: {offset: 0, limit: 128}` 读取平均频谱的 dBFS 频点，按 `nextOffset` 翻页并传回 `expectedFileFingerprint`。 |
 | `inspect_score_file` | 不改动 SynthV 地预览本地 MusicXML 或 MIDI 文件，并返回其 SHA-256 守卫。 |
 

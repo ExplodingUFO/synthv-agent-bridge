@@ -10,6 +10,10 @@ host verification remain open.
 
 ### Changes
 
+- Track vocal F0 and periodic modulation, compare aligned phrasing across
+  different timbres, estimate lagged correlations and measure single-parameter
+  sensitivity from local renders or numeric observations.
+
 - Run `Setup.command`, `Setup.cmd` or `npm run setup` to install and upgrade.
   CI checks the runtime on Linux and setup on Windows and macOS.
 - Analyze local WAV windows and save fingerprint-checked aligned clips

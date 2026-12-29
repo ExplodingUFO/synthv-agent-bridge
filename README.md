@@ -18,6 +18,11 @@ Studio 2 Pro**.
 Neither action plays audio. Render again after editing. See the
 [action reference](docs/actions.md) and [timing and rights](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts).
 
+**Vocal comparison.** On authorized isolated vocals, use `detect_vocal_pitch`
+for F0 and periodic modulation, then `compare_vocal_performance` for timing,
+dynamics and pitch after transposition. Inspect sampled curves with
+`analyze_correlations` and controlled trials with `analyze_parameter_sensitivity`.
+
 **Video demo:** [SynthV Agent Bridge on Bilibili](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
 ## Status
@@ -164,7 +169,7 @@ not need it.
 
 ## Using the tools
 
-The six MCP tools provide a catalog of 68 actions, including disabled actions.
+The six MCP tools provide a catalog of 72 actions, including disabled actions.
 Use `sv_describe` to check availability, input schemas and required guards.
 
 | Tool | Purpose |
