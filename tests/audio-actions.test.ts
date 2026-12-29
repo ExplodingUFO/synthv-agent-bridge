@@ -119,6 +119,38 @@ test("MCP aligns stems with different origins, validates all guards before expor
   assert.deepEqual(await readFile(filePath), wav);
 });
 
+test("spectrum pages cover DC through Nyquist and can be pinned to one file", async (t) => {
+  const { filePath, call, settings } = await session(t);
+  const args = { ...settings, filePath };
+  const summary = await call("sv_query", args);
+  assert.equal(summary.spectrum, undefined);
+  const pinned = { ...args, expectedFileFingerprint: summary.fileFingerprint };
+  const { spectrum } = await call("sv_query", {
+    ...pinned,
+    spectrum: { limit: 256 },
+  });
+  assert.equal(spectrum.totalBins, 2049);
+  assert.equal(spectrum.firstHz, 0);
+  assert.equal(spectrum.stepHz, 8000 / 4096);
+  assert.equal(spectrum.dbfs.length, 256);
+  assert.equal(spectrum.nextOffset, 256);
+  const last = await call("sv_query", {
+    ...pinned,
+    spectrum: { offset: spectrum.totalBins - 1 },
+  });
+  assert.equal(last.spectrum.dbfs.length, 1);
+  assert.equal(last.spectrum.firstHz, 4000);
+  assert.equal(last.spectrum.nextOffset, null);
+  for (const page of [{ offset: spectrum.totalBins }, { limit: 257 }]) {
+    await call(
+      "sv_query",
+      { ...pinned, spectrum: page },
+      false,
+      "INVALID_ARGUMENT",
+    );
+  }
+});
+
 test("WAV operations require rights, explicit paths and launch permission", async (t) => {
   const { filePath, call, settings, dirs } = await session(t, { maxWrites: 0 });
   await call(

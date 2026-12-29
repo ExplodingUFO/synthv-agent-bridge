@@ -1,6 +1,7 @@
 const SIZE = 4096;
 const HOP = SIZE / 4;
 const HALF = SIZE / 2;
+export const SPECTRUM_BIN_COUNT = HALF + 1;
 const MAX_SNAPSHOTS = 8;
 
 const reversed = new Uint16Array(SIZE);
@@ -48,7 +49,7 @@ function measure(pcm: readonly Float64Array[], start: number, end: number) {
   }
 
   // Work relative to peak so even very quiet samples survive squaring.
-  const power = new Float64Array(HALF + 1);
+  const power = new Float64Array(SPECTRUM_BIN_COUNT);
   if (peak === 0) return { peak, power, meanSquare: 0 };
   const count = end - start;
   const divisor = count * pcm.length;
@@ -156,6 +157,7 @@ function summarize(
   frames: number,
   sampleRate: number,
   edges: number[],
+  bins?: { offset: number; limit: number },
 ) {
   const binHz = sampleRate / SIZE;
   const bands = new Array<number>(edges.length - 1).fill(0);
@@ -173,6 +175,24 @@ function summarize(
       ? null
       : round(peakDb + 10 * Math.log10(value));
   return {
+    ...(bins
+      ? {
+          spectrum: {
+            offset: bins.offset,
+            totalBins: power.length,
+            firstHz: bins.offset * binHz,
+            stepHz: binHz,
+            nextOffset:
+              bins.offset + bins.limit < power.length
+                ? bins.offset + bins.limit
+                : null,
+            dbfs: Array.from(
+              power.subarray(bins.offset, bins.offset + bins.limit),
+              dbfs,
+            ),
+          },
+        }
+      : {}),
     silent: peak === 0,
     peakDbfs: dbfs(1),
     rmsDbfs: dbfs(meanSquare),
@@ -191,6 +211,7 @@ function summarize(
 export function analyzeSpectrum(
   pcm: readonly Float64Array[],
   sampleRate: number,
+  bins?: { offset: number; limit: number },
 ): Record<string, unknown> {
   if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0) {
     throw new RangeError("Expected a positive integer sample rate.");
@@ -231,7 +252,7 @@ export function analyzeSpectrum(
   });
 
   const peak = Math.max(...segments.map((segment) => segment.peak));
-  const power = new Float64Array(HALF + 1);
+  const power = new Float64Array(SPECTRUM_BIN_COUNT);
   let meanSquare = 0;
   const snapshots = segments.map((segment) => {
     const { startFrame, endFrameExclusive } = segment;
@@ -268,7 +289,13 @@ export function analyzeSpectrum(
     },
     timeOrigin: "clipStart",
     bandEdgesHz,
-    ...summarize({ peak, power, meanSquare }, frames, sampleRate, bandEdgesHz),
+    ...summarize(
+      { peak, power, meanSquare },
+      frames,
+      sampleRate,
+      bandEdgesHz,
+      bins,
+    ),
     snapshots,
   };
 }
