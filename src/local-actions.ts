@@ -5,6 +5,10 @@
  */
 export const LOCAL_ACTIONS = [
   "analyze_audio_window",
+  "detect_vocal_pitch",
+  "compare_vocal_performance",
+  "analyze_correlations",
+  "analyze_parameter_sensitivity",
   "export_audio_window",
   "inspect_score_file",
   "import_monophonic_score",

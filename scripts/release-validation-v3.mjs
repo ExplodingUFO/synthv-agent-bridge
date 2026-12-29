@@ -163,6 +163,7 @@ function queryArguments(action, target, scoreFile, waveFile) {
     groupIndex: target.groupIndex,
     trackIndex: target.trackIndex,
   };
+  const clip = { filePath: waveFile, startSeconds: 0, endSeconds: 0.1 };
   switch (action) {
     case "convert_pitch":
       return { pitch: 60 };
@@ -171,7 +172,26 @@ function queryArguments(action, target, scoreFile, waveFile) {
     case "inspect_score_file":
       return { filePath: scoreFile, previewNoteLimit: 1 };
     case "analyze_audio_window":
-      return { filePath: waveFile, startSeconds: 0, endSeconds: 0.1, rightsConfirmed: true };
+    case "detect_vocal_pitch":
+      return { ...clip, rightsConfirmed: true };
+    case "compare_vocal_performance":
+      return { reference: clip, candidate: clip, rightsConfirmed: true };
+    case "analyze_correlations":
+      return {
+        series: [
+          { name: "x", values: [1, 2, 3, 4] },
+          { name: "y", values: [0, 1, 2, 3] },
+        ],
+      };
+    case "analyze_parameter_sensitivity":
+      return {
+        parameter: "probe",
+        experiment: {
+          kind: "measurements",
+          baseline: { value: 0, metrics: { level: 0 } },
+          variants: [{ value: 1, metrics: { level: 1 } }],
+        },
+      };
     case "get_time_axis":
       return { measureLimit: 1, tempoLimit: 1 };
     case "convert_time":

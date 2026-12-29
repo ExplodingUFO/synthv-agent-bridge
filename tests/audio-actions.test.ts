@@ -54,9 +54,10 @@ async function session(t: TestContext, policy?: object) {
     args: object,
     preview = false,
     code?: string,
+    action = name === "sv_query"
+      ? "analyze_audio_window"
+      : "export_audio_window",
   ) => {
-    const action =
-      name === "sv_query" ? "analyze_audio_window" : "export_audio_window";
     const r = await client.callTool({
       name,
       arguments: { action, args, ...(preview ? { preview } : {}) },
@@ -80,7 +81,9 @@ async function session(t: TestContext, policy?: object) {
     });
     assert.ok(!result.isError);
   };
-  return { filePath, root, wav, call, settings, dirs, stopWrites };
+  const query = (action: string, args: object, code?: string) =>
+    call("sv_query", args, false, code, action);
+  return { filePath, root, wav, call, settings, dirs, stopWrites, query };
 }
 
 test("stopWrites blocks local exports and leaves analysis and preview available", async (t) => {
@@ -199,4 +202,141 @@ test("WAV operations require rights, explicit paths and launch permission", asyn
   assert.equal((await call("sv_command", args, true)).outcome, "preview");
   await call("sv_command", args, false, "ACCESS_DENIED");
   assert.deepEqual(await dirs(), []);
+});
+
+function tone(header: Buffer, hz: number, amplitude: number, harmonic = 0) {
+  const wav = Buffer.from(header);
+  for (let i = 0; i < 8000; i++) {
+    const phase = (2 * Math.PI * i * hz) / 8000;
+    wav.writeInt16LE(
+      Math.round(
+        amplitude * (Math.sin(phase) + harmonic * Math.sin(phase * 2)),
+      ),
+      44 + 2 * i,
+    );
+  }
+  return wav;
+}
+
+test("vocal analysis is offline, paginated, rights-confirmed and fingerprinted", async (t) => {
+  const { query, filePath, settings, root, wav, dirs } = await session(t);
+  const track = "detect_vocal_pitch";
+  await writeFile(filePath, tone(wav, 220, 6000));
+  const clip = { ...settings, filePath };
+  const r = await query(track, { ...clip, page: { limit: 2 } });
+  assert.ok(Math.abs(r.medianF0Hz - 220) < 0.2);
+  assert.equal(r.frames.total, 25);
+  assert.equal(r.frames.nextOffset, 2);
+  assert.deepEqual(
+    r.frames.items.map((p: { timeSeconds: number }) => p.timeSeconds),
+    [0, 0.02],
+  );
+  assert.equal(r.clipStartSeconds, 0.25);
+  assert.equal(JSON.stringify(r).includes(root), false);
+  const pin = { ...clip, expectedFileFingerprint: r.fileFingerprint };
+  const tail = await query(track, { ...pin, page: { offset: 24 } });
+  assert.equal(tail.frames.items.length, 1);
+  assert.equal(tail.frames.nextOffset, null);
+  assert.equal(
+    (await query(track, { ...pin, pitch: { gateDbfs: -6 } })).voicedFrames,
+    0,
+  );
+  for (const fields of [
+    { rightsConfirmed: false },
+    { pitch: { minHz: 300, maxHz: 200 } },
+    { page: { offset: 25 } },
+  ]) {
+    await query(track, { ...pin, ...fields }, "INVALID_ARGUMENT");
+  }
+  await writeFile(filePath, tone(wav, 220, 5500));
+  await query(track, pin, "AUDIO_FILE_CHANGED");
+  assert.deepEqual(await dirs(), []);
+});
+
+test("different harmonics and a one-octave shift preserve relative pitch shape", async (t) => {
+  const { query, root, filePath, wav } = await session(t);
+  const other = path.join(root, "other.wav");
+  await writeFile(filePath, tone(wav, 220, 5000));
+  await writeFile(other, tone(wav, 440, 3000, 1.5));
+  const reference = { filePath, startSeconds: 0, endSeconds: 1 };
+  const candidate = { ...reference, filePath: other };
+  const args = { reference, candidate, rightsConfirmed: true };
+  const action = "compare_vocal_performance";
+  const r = await query(action, { ...args, page: { limit: 5 } });
+  assert.ok(Math.abs(r.summary.pitchOffsetCents - 1200) < 1);
+  assert.ok(r.summary.centeredPitchMaeCents < 1);
+  assert.equal(r.matches.items.length, 5);
+  assert.ok(r.matches.items[0].referenceTimeSeconds === 0);
+  assert.equal(r.matches.nextOffset, 5);
+  assert.equal(JSON.stringify(r).includes(root), false);
+  await query(action, { ...args, rightsConfirmed: false }, "INVALID_ARGUMENT");
+  await query(
+    action,
+    {
+      ...args,
+      candidate: {
+        ...candidate,
+        expectedFileFingerprint: r.reference.fileFingerprint,
+      },
+    },
+    "AUDIO_FILE_CHANGED",
+  );
+});
+
+test("MCP curve analysis reports pairwise lag and rejects unaligned or duplicate input", async (t) => {
+  const { query } = await session(t);
+  const action = "analyze_correlations";
+  const x = { name: "a", values: [3, 9, 1, null, 5, 7, 8] };
+  const y = { name: "b", values: [null, 3, 9, 1, null, 5, 7] };
+  const r = await query(action, {
+    series: [x, y],
+    method: "spearman",
+    maxLag: 2,
+  });
+  assert.equal(r.pairs[0].best.lag, 1);
+  assert.ok(Math.abs(r.pairs[0].best.coefficient - 1) < 1e-9);
+  for (const series of [
+    [x, x],
+    [x, { ...y, values: [1, 2, 3] }],
+  ])
+    await query(action, { series }, "INVALID_ARGUMENT");
+});
+
+test("a controlled parameter sweep measures render changes or accepts explicit data", async (t) => {
+  const { query, root, filePath, wav } = await session(t);
+  const other = path.join(root, "other.wav");
+  await writeFile(filePath, tone(wav, 220, 6000));
+  await writeFile(other, tone(wav, 220, 3000));
+  const clip = { filePath, startSeconds: 0, endSeconds: 1 };
+  const action = "analyze_parameter_sensitivity";
+  const parameter = "mixer.gainDecibel";
+  const experiment = {
+    kind: "renders",
+    rightsConfirmed: true,
+    baseline: { value: 0, clip },
+    variants: [{ value: -6.0206, clip: { ...clip, filePath: other } }],
+  };
+  const r = await query(action, { parameter, experiment });
+  const rms = r.metrics.find((v: { metric: string }) => v.metric === "rmsDbfs");
+  assert.ok(Math.abs(rms.localSlope - 1) < 0.001);
+  assert.equal(r.observations.length, 2);
+  assert.equal(JSON.stringify(r).includes(root), false);
+  await query(
+    action,
+    { parameter, experiment: { ...experiment, rightsConfirmed: false } },
+    "INVALID_ARGUMENT",
+  );
+  const readings = {
+    kind: "measurements",
+    baseline: { value: 1, metrics: { level: 2 } },
+    variants: [{ value: 2, metrics: { level: 4 } }],
+  };
+  const measured = await query(action, { parameter, experiment: readings });
+  assert.equal(measured.metrics[0].localSlope, 2);
+  for (const trial of [readings.baseline, { value: 2, metrics: { wrong: 3 } }])
+    await query(
+      action,
+      { parameter, experiment: { ...readings, variants: [trial] } },
+      "INVALID_ARGUMENT",
+    );
 });

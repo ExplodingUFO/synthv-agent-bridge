@@ -1,3 +1,4 @@
+import { pitchDefaults, pitchLimits } from "./voice-types.js";
 import type { VocalFrame, PitchOptions } from "./voice-types.js";
 
 // A symmetric windowed sinc keeps the decimated samples aligned to the input.
@@ -51,6 +52,8 @@ function findPeriod(
   end: number,
   centered: Float64Array,
   correlation: Float64Array,
+  floorPower: number,
+  minConfidence: number,
 ): { lag: number; confidence: number } | null {
   const size = end - start;
   let mean = 0;
@@ -62,8 +65,8 @@ function findPeriod(
     centered[i] = x;
     energy += x * x;
   }
-  // Gate on AC RMS (-70 dBFS), independently of the reported broadband RMS.
-  if (!(energy > size * 1e-7)) return null;
+  // Gate on AC RMS, independently of the reported broadband RMS.
+  if (!(energy > size * floorPower)) return null;
 
   // McLeod normalized square difference. Each lag uses only overlapping
   // samples, updating the two energy sums as the overlap shrinks.
@@ -87,7 +90,7 @@ function findPeriod(
   for (let k = 2; k <= limit - halfTaps.length; k++) {
     const value = correlation[k]!;
     if (
-      value < 0.25 ||
+      value < pitchLimits.minConfidence ||
       value <= correlation[k - 1]! ||
       value < correlation[k + 1]!
     )
@@ -112,7 +115,7 @@ function findPeriod(
     const offset = (right - left) / (2 * curvature);
     const peak = Math.min(1, mid + ((right - left) * offset) / 4);
     lag += offset * 0.5;
-    if (peak < 0.8 || lag > size / 2 + 0.5) continue;
+    if (peak < minConfidence || lag > size / 2 + 0.5) continue;
     if (confidence < 0.96 * peak) {
       confidence = peak;
       period = lag;
@@ -127,22 +130,32 @@ export function trackVocalPitch(
   sampleRate: number,
   options: PitchOptions,
 ): VocalFrame[] {
-  const { minHz = 65, maxHz = 1050, hopMs = 20 } = options;
+  const { minHz, maxHz, hopMs, minConfidence, gateDbfs } = {
+    ...pitchDefaults,
+    ...options,
+  };
+  const floorPower = 10 ** (gateDbfs / 10);
   if (
     !(
-      minHz >= 50 &&
-      minHz <= 500 &&
+      minHz >= pitchLimits.minHz &&
+      minHz <= pitchLimits.maxLowerHz &&
       maxHz > minHz &&
-      maxHz <= 1600 &&
-      hopMs >= 10 &&
-      hopMs <= 100
+      maxHz <= pitchLimits.maxHz &&
+      hopMs >= pitchLimits.minHopMs &&
+      hopMs <= pitchLimits.maxHopMs &&
+      minConfidence >= pitchLimits.minConfidence &&
+      minConfidence <= 1 &&
+      Number.isFinite(gateDbfs)
     )
   ) {
     throw new RangeError("Invalid pitch range or hop");
   }
   const length = pcm[0]?.length ?? 0;
   if (
-    !(sampleRate >= 8000 && sampleRate <= 192000) ||
+    !(
+      sampleRate >= pitchLimits.minSampleRate &&
+      sampleRate <= pitchLimits.maxSampleRate
+    ) ||
     pcm.some((channel) => channel.length !== length)
   ) {
     throw new RangeError("Invalid PCM sample rate or channel lengths");
@@ -185,6 +198,8 @@ export function trackVocalPitch(
           Math.ceil(end / stride),
           centered,
           correlation,
+          floorPower,
+          minConfidence,
         );
         if (!result || result.confidence <= confidence) continue;
         const hz = rate / result.lag;

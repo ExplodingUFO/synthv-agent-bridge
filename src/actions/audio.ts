@@ -3,37 +3,7 @@ import type { ActionDependencies } from "./index.js";
 import { BridgeError, BridgeProtocolError } from "../errors.js";
 import { readWaveWindow } from "../audio/wave.js";
 import { exportWindows } from "../audio/export.js";
-
-const source = z.strictObject({
-  filePath: z
-    .string()
-    .min(1)
-    .describe(
-      "Absolute path to a regular local WAV export. No URLs or symbolic links.",
-    ),
-  fileStartSeconds: z
-    .number()
-    .nonnegative()
-    .default(0)
-    .describe("Timeline position of file frame zero. Use 0 for full stems."),
-  expectedFileFingerprint: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/u)
-    .describe("SHA-256 from analyze_audio_window."),
-});
-const window = {
-  startSeconds: z
-    .number()
-    .nonnegative()
-    .describe("Inclusive timeline start in seconds."),
-  endSeconds: z
-    .number()
-    .positive()
-    .describe("Exclusive timeline end. Up to 30 seconds or 2,000,000 frames."),
-  rightsConfirmed: z
-    .literal(true)
-    .describe("Confirm authorization to use these local audio files."),
-};
+import { audioWindow, waveSource, readSource } from "./audio-contract.js";
 
 export function registerAudio({ actions }: ActionDependencies) {
   actions.define(
@@ -42,8 +12,8 @@ export function registerAudio({ actions }: ActionDependencies) {
       title: "Analyze a local WAV window",
       description:
         "Read a bounded mono/stereo WAV export locally and return spectral peaks, band levels, centroid, RMS, peak, relative snapshots and the full file fingerprint. No playback, capture, upload, or live rendering. Re-export after editing.",
-      inputSchema: source.partial({ expectedFileFingerprint: true }).extend({
-        ...window,
+      inputSchema: readSource.extend({
+        ...audioWindow,
         spectrum: z
           .strictObject({
             offset: z.number().int().nonnegative().default(0),
@@ -108,8 +78,8 @@ export function registerAudio({ actions }: ActionDependencies) {
       description:
         "Use the fingerprints from analyze_audio_window. Save one lossless clip per source in input order. A new folder is created beside the first WAV. No playback, project edit, SynthV Undo, overwrite, or live rendering. Use preview first.",
       inputSchema: z.strictObject({
-        ...window,
-        sources: z.array(source).min(1).max(8),
+        ...audioWindow,
+        sources: z.array(waveSource).min(1).max(8),
       }),
       annotations: {
         readOnlyHint: false,

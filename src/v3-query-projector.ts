@@ -72,6 +72,16 @@ const QUERY_PROJECTION_POLICIES: Readonly<
     "startSeconds",
     "endSeconds",
   ]),
+  detect_vocal_pitch: queryPolicy("explicitBounded", [
+    "startSeconds",
+    "endSeconds",
+  ]),
+  compare_vocal_performance: queryPolicy("explicitBounded", [
+    "reference",
+    "candidate",
+  ]),
+  analyze_correlations: queryPolicy("explicitBounded", ["series"]),
+  analyze_parameter_sensitivity: queryPolicy("explicitBounded", ["experiment"]),
   inspect_score_file: queryPolicy("explicitBounded", [
     "previewNoteLimit",
     "partIndex",

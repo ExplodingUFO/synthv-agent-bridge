@@ -586,7 +586,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
   ],
   "actionGroups": {
     "pendingHostReads": [],
-    "verifiedReads": ["get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
+    "verifiedReads": ["detect_vocal_pitch", "analyze_correlations", "compare_vocal_performance", "analyze_parameter_sensitivity", "get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [
       {"action":"set_time_axis","aggregates":["ProjectTimeline"],"preflight":"fresh time-axis Guard and complete mark validation","postcondition":"hostReadback","automated":"policy, protocol and Fake Host","realHost":"verified"},
@@ -645,6 +645,10 @@ the repository test suite.
 |---|---|---|
 | `convert_pitch` | fixed | Scalar conversion only |
 | `get_project_info` | fixed | Compact project/current-editor summary |
+| `detect_vocal_pitch` | explicit bounded | Local WAV, up to 64 frames per detail page |
+| `compare_vocal_performance` | explicit bounded | Two local vocal windows, up to 64 matches per detail page |
+| `analyze_correlations` | explicit bounded | 2–8 aligned numeric series with up to 4,096 observations each |
+| `analyze_parameter_sensitivity` | explicit bounded | One baseline plus up to 5 WAV variants or 16 measurement variants |
 | `analyze_audio_window` | explicit bounded | Local WAV, at most 30 seconds or 2,000,000 frames |
 | `inspect_score_file` | explicit bounded | Local preview limits and lane selection |
 | `get_time_axis` | offset page | 128 tempo marks and 128 measure marks |

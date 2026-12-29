@@ -181,6 +181,10 @@ function toolJson(result: unknown): Record<string, unknown> {
 
 const EXPECTED_QUERY_ACTIONS = [
   "analyze_audio_window",
+  "detect_vocal_pitch",
+  "compare_vocal_performance",
+  "analyze_correlations",
+  "analyze_parameter_sensitivity",
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",
