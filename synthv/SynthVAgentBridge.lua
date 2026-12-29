@@ -5594,6 +5594,27 @@ local function computationCoverage(requested, received, valid)
     }
 end
 
+-- The host can return one empty string per note. Array length alone only
+-- describes delivery, not whether any usable pronunciation was computed.
+local function phonemeCoverageForPage(requested, received, valid)
+    local coverage = computationCoverage(requested, received, valid)
+    if coverage.state == "ready" and valid == 0 then coverage.state = "empty" end
+    return coverage
+end
+
+local function hasPronunciation(value)
+    return type(value) == "string" and value:find("%S") ~= nil
+end
+
+local function serializeComputedAttributes(attributes)
+    local value = sanitizeForJson(attributes)
+    if type(value) == "table" and type(value.phonemes) == "table"
+        and next(value.phonemes) == nil then
+        value.phonemes = json.array()
+    end
+    return value
+end
+
 local function readNotePhonemeData(payload, selectionContext, selectedNoteIndices)
     payload = requireObject(payload, "payload")
     local mode = responseMode(payload)
@@ -5741,14 +5762,14 @@ local function readNotePhonemeData(payload, selectionContext, selectedNoteIndice
             local value = computedPhonemes and computedPhonemes[noteIndex]
             serialized.computedPhonemes = valueOrNull(value)
             if value ~= nil then receivedPhonemes = receivedPhonemes + 1 end
-            if type(value) == "string" then validPhonemes = validPhonemes + 1 end
+            if hasPronunciation(value) then validPhonemes = validPhonemes + 1 end
         end
         if includeRawAttributes then
             serialized.attributes = sanitizedAttributes
         end
         if includeComputedAttributes then
             serialized.computedAttributes =
-                valueOrNull(sanitizeForJson(computedAttributes[noteIndex]))
+                serializeComputedAttributes(computedAttributes[noteIndex])
         end
         if mode == "compact" then
             if timeAxis == nil then
@@ -5817,7 +5838,7 @@ local function readNotePhonemeData(payload, selectionContext, selectedNoteIndice
         serializeMatchedNote(noteIndex, note, note:getOnset() + timeOffset, note:getEnd() + timeOffset)
     end
 
-    local coverage = computationCoverage(
+    local coverage = phonemeCoverageForPage(
         includeComputedPhonemes and #notes or 0,
         computedPhonemes and receivedPhonemes,
         validPhonemes
@@ -5856,7 +5877,8 @@ local function readNotePhonemeData(payload, selectionContext, selectedNoteIndice
 end
 
 function handlers.get_note_phoneme_data(payload)
-    local data = readNotePhonemeData(payload)
+    local data, coverage = readNotePhonemeData(payload)
+    data.phonemeCoverage = coverage
     return data
 end
 
@@ -7280,13 +7302,18 @@ function handlers.get_computed_group_data(payload)
     if includeAttributes then
         local rawPhonemes = SV:getPhonemesForGroup(reference)
         local computedPhonemes = json.array()
+        local validPhonemes = 0
         for index = firstIndex, math.min(lastIndex, #rawPhonemes) do
             computedPhonemes[#computedPhonemes + 1] = rawPhonemes[index]
+            if hasPronunciation(rawPhonemes[index]) then validPhonemes = validPhonemes + 1 end
         end
+        result.computationState = {
+            phonemes = phonemeCoverageForPage(requestedNoteCount, #computedPhonemes, validPhonemes)
+        }
         local rawAttributes = SV:getComputedAttributesForGroup(reference)
         local computedAttributes = json.array()
         for index = firstIndex, math.min(lastIndex, #rawAttributes) do
-            computedAttributes[#computedAttributes + 1] = sanitizeForJson(rawAttributes[index])
+            computedAttributes[#computedAttributes + 1] = serializeComputedAttributes(rawAttributes[index])
         end
         result.computedPhonemes = computedPhonemes
         result.phonemesPending =

@@ -345,7 +345,7 @@ export function createV3Runtime(
       input.action === "get_automation" ||
       input.action === "sample_automation"
     ) {
-      args.responseMode = "compact";
+      args.responseMode ??= "compact";
     }
     const root = await invokeActionTool(definitions, input.action, args);
     const shadowSource = snapshotQueryProjectionSource(input.action, root);

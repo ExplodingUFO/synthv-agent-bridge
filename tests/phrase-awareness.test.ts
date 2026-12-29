@@ -371,3 +371,50 @@ function group:getParameter() error("unavailable") end
     assert.equal(selection.selectedAutomation.loudness[0].value, null);
   },
 );
+
+test(
+  "empty host phonemes are terminal but do not count as valid speech data",
+  options,
+  async (t) => {
+    const call = await mockEditor(
+      t,
+      `
+for _=1,3 do group:addNote(makeNote()) end
+function SV:getPhonemesForGroup() return {"", "  ", "a"} end
+function SV:getComputedAttributesForGroup() return {{accent="",phonemes={}}, {phonemes={}}, {phonemes={{symbol="a"}}}} end
+`,
+    );
+    const args = { trackIndex: 1, limit: 1 };
+    const phrase = await call("sv_query", {
+      action: "get_phrase_context",
+      args: { ...args, preferSelectedNotes: false },
+      include: ["computationState"],
+    });
+    const empty = {
+      state: "empty",
+      requestedCount: 1,
+      receivedCount: 1,
+      validCount: 0,
+    };
+    assert.deepEqual(phrase.computationState.phonemes, empty);
+    const data = await call("sv_query", {
+      action: "get_computed_group_data",
+      args,
+    });
+    assert.deepEqual(data.computationState.phonemes, empty);
+    assert.equal(data.phonemesPending, false);
+    assert.equal(data.page.nextOffset, 1);
+    assert.deepEqual(data.computedAttributes[0].phonemes, []);
+    const notes = await call("sv_query", {
+      action: "get_note_phoneme_data",
+      args: {
+        ...args,
+        offset: 1,
+        responseMode: "full",
+      },
+    });
+    assert.deepEqual(notes.phonemeCoverage, empty);
+    assert.equal(notes.notes[0].fingerprint, undefined);
+    assert.deepEqual(notes.notes[0].computedAttributes.phonemes, []);
+  },
+);
