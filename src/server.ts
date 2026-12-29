@@ -211,6 +211,7 @@ const trackGuardShape = {
 };
 
 const noteCreateSchema = z.object({
+  restBefore: z.boolean().optional().describe("Set true for an intentional gap after the preceding note in this batch."),
   onset: blickSchema.describe("Group-local onset in blicks."),
   duration: durationSchema.describe("Duration in blicks."),
   pitch: midiPitchSchema.describe("Group-local MIDI pitch."),
@@ -1905,7 +1906,12 @@ export function createServer(config: BridgeConfig): McpServer {
           ...(input.groupUuid === undefined
             ? {}
             : { groupUuid: input.groupUuid }),
-          notes: imported.notes,
+          notes: imported.notes.map((note, index, notes) => {
+            const previous = notes[index - 1];
+            return previous && previous.onset + previous.duration < note.onset
+              ? { ...note, restBefore: true }
+              : note;
+          }),
           grouping: input.grouping,
           ...(input.groupName === undefined
             ? {}

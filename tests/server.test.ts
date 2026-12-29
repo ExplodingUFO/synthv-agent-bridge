@@ -263,21 +263,6 @@ test("v3 private adapters cannot be confused with public or legacy MCP tools", (
   }
 });
 
-test("v3 add_notes can create an editable non-main note group", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
-    readFile(
-      new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
-      "utf8",
-    ),
-  ]);
-  assert.match(compiledServer, /ensureNonMain/);
-  assert.match(bridgeSource, /grouping == "ensureNonMain" and reference:isMain\(\)/);
-  assert.match(bridgeSource, /project:addNoteGroup\(detachedGroup\)/);
-  assert.match(bridgeSource, /track:addGroupReference\(detachedReference\)/);
-  assert.match(bridgeSource, /detachedReference:setVoice\(reference:getVoice\(\)\)/);
-});
-
 test("empty Vocal Mode maps are initialized by clone validation", async () => {
   const [compiledServer, bridgeSource] = await Promise.all([
     readFile(new URL("../src/server.js", import.meta.url), "utf8"),

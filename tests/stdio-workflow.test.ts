@@ -199,6 +199,27 @@ test(
       } }, "INVALID_ARGUMENT");
     }
     assert.equal(undo, 3);
+    const add = {
+      action: "add_notes",
+      args: { trackIndex: 1, notes: [
+        { onset: 0, duration: 100, pitch: 60 },
+        { onset: 120, duration: 100, pitch: 60, restBefore: true },
+      ] },
+    };
+    const plan = await call("sv_command", { ...add, preview: true });
+    assert.equal(plan.plannedChanges, 2);
+    assert.equal(undo, 3);
+    const inserted = await call("sv_command", add);
+    assert.equal(inserted.changedCount, 2);
+    assert.ok(inserted.groupIndex > 1);
+    assert.equal(undo, 4);
+    const insertedGroup = await call("sv_query", {
+      action: "get_track_notes",
+      args: { trackIndex: 1, groupIndex: inserted.groupIndex },
+    });
+    assert.equal(insertedGroup.groups[0].notes.length, 2);
+    assert.equal(insertedGroup.groups[0].notes[1].onset, 120);
+
     assert.equal(
       (await ui("host_clipboard", { operation: "read" })).text,
       "测试",

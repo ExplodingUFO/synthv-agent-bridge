@@ -317,7 +317,7 @@ export function commandOutcome(
   };
   for (const key of [
     "voiceChanged", "noteEditedCount", "automationChangedCount",
-    "pitchControlChangedCount", "verificationScope",
+    "pitchControlChangedCount", "verificationScope", "activationVerified",
   ]) {
     const value = result[key];
     if (typeof value === "boolean" || typeof value === "number" ||

@@ -142,7 +142,12 @@ end
 local function makePitchControl(kind)
     local c=attachScriptData({kind=kind,position=0,pitch=0,points={}})
     function c:getPosition() return self.position end
-    function c:setPosition(v) self.position=v end
+    function c:setPosition(v)
+        self.position=v
+        if self.parent then
+            table.sort(self.parent.pitchControls,function(a,b) return a.position<b.position end)
+        end
+    end
     function c:getPitch() return self.pitch end
     function c:setPitch(v)
         if not (
@@ -589,6 +594,7 @@ local function makeReference(group, main)
         end
     end
     function r:getOnset()
+        if self.rangeOnset then return self.rangeOnset end
         assert(
             not self.group.rejectContentReadAfterLinkedClone,
             "Reference onset read after linked Reference insertion"
@@ -597,6 +603,7 @@ local function makeReference(group, main)
         return self.group.notes[1]:getOnset()+self.timeOffset
     end
     function r:getEnd()
+        if self.rangeOnset then return self.rangeOnset+self.rangeDuration end
         assert(
             not self.group.rejectContentReadAfterLinkedClone,
             "Reference end read after linked Reference insertion"
@@ -607,12 +614,13 @@ local function makeReference(group, main)
     function r:getDuration() return self:getEnd()-self:getOnset() end
     function r:getParent() return self.parent end
     function r:getIndexInParent() return indexOf(self.parent.refs,self) end
-    function r:setTimeRange(onset,duration) self.timeOffset=onset; self.rangeDuration=duration end
+    function r:setTimeRange(onset,duration) self.rangeOnset=onset; self.rangeDuration=duration end
     function r:clone()
         local copy=makeReference(self.group,self.main)
         copy.timeOffset=self.timeOffset
         copy.pitchOffset=self.pitchOffset
         copy.muted=self.muted
+        copy.rangeOnset=self.rangeOnset
         copy.rangeDuration=self.rangeDuration
         copy.instrumental=self.instrumental
         copy.vocalDatabaseId=self.vocalDatabaseId
@@ -1120,10 +1128,19 @@ local function call(action,payload)
     return response
 end
 
+local function assertWriteOutcome(response,changed)
+    local undo=changed==0 and 0 or 1
+    assert(response:find('"verified":true',1,true),response)
+    assert(response:find('"undoRecordCount":'..undo,1,true),response)
+    assert(tonumber(response:match('"changedCount":(%d+)'))==changed,response)
+end
+
 local function callWrite(action,payload)
     local undoBefore=project.undo
     local response=call(action,payload)
     assert(project.undo==undoBefore+1,action.." must create exactly one undo record")
+    assert(response:find('"verified":true',1,true) and response:find('"undoRecordCount":1',1,true)
+        and response:match('"changedCount":[1-9]'),action.." lacks a verified command receipt")
     return response
 end
 
@@ -1132,6 +1149,24 @@ local function callExpectError(action,payload,errorCode)
     assert(response:find('"e":',1,true),action.." unexpectedly succeeded: "..response)
     assert(response:find('"code":"'..errorCode..'"',1,true),action.." returned the wrong error: "..response)
     return response
+end
+
+local function curveTarget(parameter,trackIndex,groupIndex)
+    local target='{"trackIndex":'..(trackIndex or 1)..',"groupIndex":'..(groupIndex or 1)..',"parameter":"'..parameter..'",'
+    local read=call("get_automation",target..'"responseMode":"compact"}')
+    return target..'"expectedFingerprint":"'..escape(extractJsonString(read,"fingerprint"))..'",'
+end
+
+local function libraryTarget(uuid)
+    local index=project:getNoteGroup(uuid):getIndexInParent()
+    local page=call("list_note_groups",'{"offset":'..(index-1)..',"limit":1}')
+    return '{"groupUuid":"'..uuid..'","expectedFingerprint":"'..escape(extractJsonString(page,"fingerprint"))..'"'
+end
+
+local function referenceTarget(track,group)
+    local target='{"trackIndex":'..track..',"groupIndex":'..group
+    local read=call("get_track_notes",target..'}')
+    return target..',"referenceFingerprint":"'..escape(extractJsonString(read,"referenceFingerprint"))..'"'
 end
 
 do
@@ -1179,7 +1214,12 @@ assert(currentGroupVoice:find('"trackIndex":1',1,true),"current Group voice did 
 assert(currentGroupVoice:find('"groupIndex":1',1,true),"current Group voice did not resolve its group")
 assert(currentGroupVoice:find('"currentEditorGroup":true',1,true),"current Group selection context was not returned")
 local currentGroupVoiceFingerprint=extractJsonString(currentGroupVoice,"referenceFingerprint")
-callWrite("set_group_voice",'{"trackIndex":1,"groupIndex":1,"referenceFingerprint":"'..escape(currentGroupVoiceFingerprint)..'","requireCurrentEditorGroup":true,"vocalModes":[{"name":"Soft","pitch":0}]}')
+do
+    local before=project.undo
+    local unchanged=call("set_group_voice",'{"trackIndex":1,"groupIndex":1,"referenceFingerprint":"'..escape(currentGroupVoiceFingerprint)..'","requireCurrentEditorGroup":true,"vocalModes":[{"name":"Soft","pitch":0}]}')
+    assert(project.undo==before and unchanged:find('"changedCount":0',1,true))
+    assert(unchanged:find('"undoRecordCount":0',1,true) and unchanged:find('"verified":true',1,true))
+end
 call("get_project_info","{}")
 local initialTimeAxis=call("get_time_axis","{}")
 assert(initialTimeAxis:find('"tempoMarkCount":1',1,true),"expected initial tempo map")
@@ -1189,12 +1229,13 @@ local undoBeforeStaleTimeAxis=project.undo
 callExpectError("set_time_axis",'{"expectedFingerprint":"stale","tempoMarks":[{"position":0,"bpm":100}]}',"STALE_TIME_AXIS")
 assert(project.undo==undoBeforeStaleTimeAxis,"stale time-axis edit must not create an undo record")
 timeAxisNoopUndoBefore=project.undo
-timeAxisNoop=call("set_time_axis",'{"tempoMarks":[{"position":0,"bpm":120}]}')
+timeAxisNoop=call("set_time_axis",'{"expectedFingerprint":"'..escape(extractJsonString(initialTimeAxis,"fingerprint"))..'","tempoMarks":[{"position":0,"bpm":120}]}')
 assert(project.undo==timeAxisNoopUndoBefore,"already-satisfied time-axis update created an undo record")
 assert(timeAxisNoop:find('"changedCount":0',1,true),"already-satisfied time-axis update did not report zero changes")
 assert(timeAxisNoop:find('"undoRecordCount":0',1,true),"already-satisfied time-axis update reported an undo")
 print("CASE:time-axis-already-satisfied")
-local updatedTimeAxis=callWrite("set_time_axis",'{"tempoMarks":[{"position":0,"bpm":96},{"position":2822400000,"bpm":90}],"measureMarks":[{"measure":0,"numerator":4,"denominator":4},{"measure":2,"numerator":3,"denominator":4}]}')
+local updatedTimeAxis=callWrite("set_time_axis",'{"expectedFingerprint":"'..escape(extractJsonString(initialTimeAxis,"fingerprint"))..'","tempoMarks":[{"position":0,"bpm":96},{"position":2822400000,"bpm":90}],"measureMarks":[{"measure":0,"numerator":4,"denominator":4},{"measure":2,"numerator":3,"denominator":4}]}')
+assertWriteOutcome(updatedTimeAxis,3) -- Exclude the unchanged meter.
 assert(updatedTimeAxis:find('"bpm":96',1,true),"position-zero tempo replacement was not retained")
 assert(updatedTimeAxis:find('"verified":true',1,true),"time-axis response was not postcondition-verified")
 do
@@ -1212,6 +1253,7 @@ end
 
 call("list_tracks","{}")
 local addedTrack=callWrite("add_track",'{"name":"Lead Copy Source","displayColor":"#ABCDEF"}')
+assertWriteOutcome(addedTrack,1)
 assert(addedTrack:find('"mainGroup"',1,true),"add_track must return the main group locator")
 assert(addedTrack:find('"groupUuid"',1,true),"add_track must return the main group UUID")
 assert(addedTrack:find('"displayColorArgb":"ffabcdef"',1,true),"track color was not normalized to AARRGGBB")
@@ -1244,6 +1286,7 @@ local undoBeforeUnselectedPhoneme=project.undo
 callExpectError("set_note_phoneme_properties",'{"trackIndex":2,"groupIndex":1,"groupUuid":"'..track2GroupUuid..'","requireSelectedNotes":true,"edits":[{"noteIndex":1,"fingerprint":"'..escape(advancedFingerprint)..'","changes":{"phonemeSequence":"hh eh l ow"}}]}',"SELECTION_MISMATCH")
 assert(project.undo==undoBeforeUnselectedPhoneme,"selection-guarded phoneme edit must not create an undo record")
 local phonemeUpdated=callWrite("set_note_phoneme_properties",'{"trackIndex":2,"groupIndex":1,"groupUuid":"'..track2GroupUuid..'","edits":[{"noteIndex":1,"fingerprint":"'..escape(advancedFingerprint)..'","changes":{"phonemeSequence":"hh eh l ow","languageOverride":"english","phonesetOverride":"arpabet","evenSyllableDuration":true,"phonemeAttributes":[{"position":0.2,"strength":0.8},{"leftOffset":0.05,"activity":0.9}]}}]}')
+assertWriteOutcome(phonemeUpdated,1)
 assert(phonemeUpdated:find('"phonemes":"hh eh l ow"',1,true),"phoneme sequence was not updated")
 assert(project.tracks[2].refs[1].group.notes[1].attrs.phonesetOverride=="arpabet","phoneset override was not applied")
 assert(project.tracks[2].refs[1].group.notes[1].attrs.phonemes[1].strength==0.8,"phoneme strength was not applied")
@@ -1737,7 +1780,17 @@ project:removeTrack(ignoredTrackIndex)
 print("CASE:track-delete-postcondition-failure")
 end
 project.tracks[2]:removeGroupReference(3)
-callWrite("delete_note_group",'{"groupUuid":"'..sharedCloneUuid..'"}')
+do
+    local before=project.undo
+    local target=libraryTarget(sharedCloneUuid)
+    callExpectError("delete_note_group",target..'}',"SHARED_GROUP_WRITE")
+    callExpectError("delete_note_group",target..',"sharedGroupPolicy":"allowAllReferences"}',"INVALID_ARGUMENT")
+    callExpectError("delete_note_group",target..',"sharedGroupPolicy":"allowAllReferences","expectedReferenceCount":1}',"STALE_GROUP_REFERENCE_COUNT")
+    assert(project.undo==before and project:getNoteGroup(sharedCloneUuid)==sharedCloneSource)
+    local result=callWrite("delete_note_group",target..',"sharedGroupPolicy":"allowAllReferences","expectedReferenceCount":2}')
+    assert(result:find('"removedReferenceCount":2',1,true))
+    print("CASE:library-delete-shared-ownership")
+end
 assert(project.tracks[1]:getNumGroups()==1 and project.tracks[2]:getNumGroups()==1,"shared clone fixture was not cleaned up")
 end
 end
@@ -1745,7 +1798,7 @@ end
 local extraGroup=makeGroup()
 local extraReference=makeReference(extraGroup,false)
 project.tracks[1]:addGroupReference(extraReference)
-callWrite("delete_group_reference",'{"trackIndex":1,"groupIndex":2,"groupUuid":"'..extraGroup.uuid..'"}')
+callWrite("delete_group_reference",referenceTarget(1,2)..',"groupUuid":"'..extraGroup.uuid..'"}')
 assert(project.tracks[1]:getNumGroups()==1,"delete_group_reference must remove the non-main reference")
 do
 local ignoredGroup=makeGroup()
@@ -1755,7 +1808,7 @@ local deleteReferenceFailureUndoBefore=project.undo
 groupReferenceRemoveNoop=true
 local deleteReferenceFailure=callExpectError(
     "delete_group_reference",
-    '{"trackIndex":1,"groupIndex":2,"groupUuid":"'..ignoredGroup.uuid..'"}',
+    referenceTarget(1,2)..',"groupUuid":"'..ignoredGroup.uuid..'"}',
     "HOST_POSTCONDITION_FAILED"
 )
 groupReferenceRemoveNoop=false
@@ -1770,7 +1823,7 @@ instrumentalReference.instrumental=true
 project.tracks[1]:addGroupReference(instrumentalReference)
 callWrite("update_group",'{"trackIndex":1,"groupIndex":2,"muted":true,"timeOffset":352800000,"timeRange":{"onset":0,"duration":1411200000}}')
 assert(instrumentalReference.muted==true,"instrumental reference mute update failed")
-callWrite("delete_group_reference",'{"trackIndex":1,"groupIndex":2}')
+callWrite("delete_group_reference",referenceTarget(1,2)..'}')
 call("get_selection","{}")
 
 local added=callWrite("add_notes",'{"trackIndex":1,"groupIndex":1,"notes":[{"onset":0,"duration":705600000,"pitch":60,"lyrics":"la"},{"onset":705600000,"duration":705600000,"pitch":64,"lyrics":"你"}]}')
@@ -1857,13 +1910,13 @@ assert(not staleAutomationResponse:find('"expected":"stale"',1,true),"stale erro
 assert(staleAutomationResponse:find('"expectedSummary":',1,true),"stale error omitted the bounded fingerprint summary")
 assert(#staleAutomationResponse<4096,"stale automation error exceeded the 4 KB public budget")
 print("CASE:stale-before-undo-and-redacted")
-local compactAutomationWrite=callWrite("set_automation_points",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","responseMode":"compact","clearMode":"all","points":[{"position":0,"value":-3},{"position":705600000,"value":0}]}')
+local compactAutomationWrite=callWrite("set_automation_points",curveTarget("loudness")..'"responseMode":"compact","clearMode":"all","points":[{"position":0,"value":-3},{"position":705600000,"value":0}]}')
 assert(compactAutomationWrite:find('"responseMode":"compact"',1,true),"compact automation write mode was not returned")
 assert(not compactAutomationWrite:find('"points":',1,true),"compact automation write returned the full curve")
 automationQuantizeFloat32=true
 callWrite(
     "set_automation_points",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","clearMode":"all",'..
+    curveTarget("loudness")..'"clearMode":"all",'..
         '"points":[{"position":0,"value":0.1}]}'
 )
 automationQuantizeFloat32=false
@@ -1880,7 +1933,7 @@ project.tracks[1].refs[1].group:getParameter("loudness").points = {
 local automationSetNoopUndoBefore=project.undo
 local automationSetNoop=call(
     "set_automation_points",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness",'..
+    curveTarget("loudness")..
         '"responseMode":"compact","clearMode":"all","points":['..
         '{"position":0,"value":-3},{"position":705600000,"value":0}]}'
 )
@@ -1888,11 +1941,11 @@ assert(project.undo==automationSetNoopUndoBefore,"already-satisfied Automation s
 assert(automationSetNoop:find('"addedOrUpdatedCount":0',1,true),"already-satisfied Automation set did not report zero changes")
 assert(automationSetNoop:find('"undoRecordCount":0',1,true),"already-satisfied Automation set reported an Undo")
 print("CASE:automation-set-already-satisfied")
-callWrite("clear_automation",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","rangeBegin":0,"rangeEnd":100}')
+callWrite("clear_automation",curveTarget("loudness")..'"rangeBegin":0,"rangeEnd":100}')
 local automationClearNoopUndoBefore=project.undo
 local automationClearNoop=call(
     "clear_automation",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness",'..
+    curveTarget("loudness")..
         '"rangeBegin":0,"rangeEnd":100}'
 )
 assert(project.undo==automationClearNoopUndoBefore,"already-satisfied Automation clear created an Undo")
@@ -2072,14 +2125,14 @@ assert(project.tracks[2].refs[3].group:getNumNotes()==0,"isolated note delete di
 assert(librarySource:getNumNotes()==sourceNoteCountBeforeIsolation and librarySource:getNote(1):getPitch()==sourceNotePitchBeforeIsolation,"isolated note delete changed source notes")
 print("CASE:cln-003-isolated-note-delete")
 local isolatedAutomationUndoBefore=project.undo
-callWrite("set_automation_points",'{"trackIndex":2,"groupIndex":3,"groupUuid":"'..isolatedUuid..'","parameter":"loudness","clearMode":"all","points":[{"position":0,"value":-8}]}')
+callWrite("set_automation_points",curveTarget("loudness",2,3)..'"groupUuid":"'..isolatedUuid..'","clearMode":"all","points":[{"position":0,"value":-8}]}')
 assert(project.undo==isolatedAutomationUndoBefore+1,"isolated Automation mutation must create one undo record")
 local sourceAutomationAfterIsolation=librarySource:getParameter("loudness"):getAllPoints()
 assert(#sourceAutomationAfterIsolation==#sourceAutomationBeforeIsolation and sourceAutomationAfterIsolation[1][1]==sourceAutomationBeforeIsolation[1][1] and sourceAutomationAfterIsolation[1][2]==sourceAutomationBeforeIsolation[1][2],"isolated Automation mutation changed the source curve")
 assert(librarySource:getNumPitchControls()==sourcePitchControlCountBeforeIsolation and librarySource:getPitchControl(1):getPitch()==sourcePitchControlPitchBeforeIsolation,"isolated clone changed source Smart Pitch")
 print("CASE:cln-004-isolated-automation")
 print("CASE:clone-source-snapshot-unchanged")
-callWrite("delete_note_group",'{"groupUuid":"'..isolatedUuid..'"}')
+callWrite("delete_note_group",libraryTarget(isolatedUuid)..'}')
 do
 local page=call("list_note_groups",'{"offset":0,"limit":1}')
 assert(page:find('"returnedGroupCount":1',1,true),"Note Group page returned the wrong count")
@@ -2090,8 +2143,9 @@ assert(nextPage:find('"returnedGroupCount":1',1,true),"Note Group continuation r
 print("CASE:query-note-group-page")
 end
 local libraryClone=callWrite("clone_note_group",'{"groupUuid":"'..libraryUuid..'","name":"Reusable Chorus Copy"}')
+assertWriteOutcome(libraryClone,1)
 local clonedLibraryUuid=assert(libraryClone:match('"groupUuid":"([^"]+)"'))
-callWrite("delete_note_group",'{"groupUuid":"'..clonedLibraryUuid..'"}')
+callWrite("delete_note_group",libraryTarget(clonedLibraryUuid)..'}')
 end
 
 local pitchAdded=callWrite("add_pitch_controls",'{"trackIndex":1,"groupIndex":1,"pitchControls":[{"kind":"point","position":352800000,"pitch":0.5},{"kind":"curve","position":705600000,"pitch":-0.25,"points":[{"offset":-176400000,"value":0},{"offset":176400000,"value":1}]}]}')
@@ -2168,7 +2222,7 @@ end
 callWrite("delete_pitch_controls",'{"trackIndex":1,"groupIndex":1,"pitchControls":[{"pitchControlIndex":1,"fingerprint":"'..escape(editedPointFingerprint)..'"}]}')
 assert(project.tracks[1].refs[1].group:getNumPitchControls()==1,"pitch-control CRUD failed")
 
-callWrite("set_automation_points",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","clearMode":"all","points":[{"position":0,"value":-3},{"position":705600000,"value":-1},{"position":1411200000,"value":0}]}')
+callWrite("set_automation_points",curveTarget("loudness")..'"clearMode":"all","points":[{"position":0,"value":-3},{"position":705600000,"value":-1},{"position":1411200000,"value":0}]}')
 do
 local summary=call("get_automation",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","responseMode":"compact"}')
 assert(summary:find('"pointCount":3',1,true),"compact Automation summary lost its point count")
@@ -2180,24 +2234,28 @@ print("CASE:query-automation-summary")
 end
 local sampled=call("sample_automation",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","positions":[352800000],"interpolation":"linear"}')
 assert(sampled:find('"sampleCount":1',1,true),"automation sampling failed")
-callWrite("simplify_automation",'{"trackIndex":1,"groupIndex":1,"parameter":"loudness","beginPosition":0,"endPosition":1411200000,"threshold":0.01}')
-local simplifyNoopUndoBefore=project.undo
-local simplifyNoop=call(
-    "simplify_automation",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness",'..
-        '"beginPosition":0,"endPosition":1411200000,"threshold":0.01}'
-)
-assert(project.undo==simplifyNoopUndoBefore,"already-satisfied Automation simplify created an Undo")
-assert(simplifyNoop:find('"removedPointCount":0',1,true),"already-satisfied Automation simplify did not report zero removals")
-assert(simplifyNoop:find('"undoRecordCount":0',1,true),"already-satisfied Automation simplify reported an Undo")
-print("CASE:automation-simplify-already-satisfied")
+callWrite("simplify_automation",curveTarget("loudness")..'"beginPosition":0,"endPosition":1411200000,"threshold":0.01}')
+do
+    local simplifyNoopUndoBefore=project.undo
+    local simplifyNoop=call(
+        "simplify_automation",
+        curveTarget("loudness")..
+            '"beginPosition":0,"endPosition":1411200000,"threshold":0.01}'
+    )
+    assert(project.undo==simplifyNoopUndoBefore,"already-satisfied Automation simplify created an Undo")
+    assert(simplifyNoop:find('"removedPointCount":0',1,true),"already-satisfied Automation simplify did not report zero removals")
+    assert(simplifyNoop:find('"undoRecordCount":0',1,true),"already-satisfied Automation simplify reported an Undo")
+    print("CASE:automation-simplify-already-satisfied")
+end
 
-local retakeGenerated=callWrite("generate_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(fingerprints[2])..'","newDuration":false,"newPitch":true,"newTimbre":true,"activate":true}')
-local generatedTakeId=assert(retakeGenerated:match('"generatedTakeId":(%d+)'))
-local retakeFingerprint=assert(retakeGenerated:match('"noteFingerprint":"([^"]+)"'))
-call("get_note_retakes",'{"trackIndex":1,"groupIndex":1,"noteIndex":2}')
-callWrite("activate_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(retakeFingerprint)..'","takeId":0}')
-callWrite("delete_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(retakeFingerprint)..'","takeId":'..generatedTakeId..'}')
+do
+    local retakeGenerated=callWrite("generate_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(fingerprints[2])..'","newDuration":false,"newPitch":true,"newTimbre":true,"activate":true}')
+    local generatedTakeId=assert(retakeGenerated:match('"generatedTakeId":(%d+)'))
+    local retakeFingerprint=assert(retakeGenerated:match('"noteFingerprint":"([^"]+)"'))
+    call("get_note_retakes",'{"trackIndex":1,"groupIndex":1,"noteIndex":2}')
+    callWrite("activate_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(retakeFingerprint)..'","takeId":0}')
+    callWrite("delete_note_retake",'{"trackIndex":1,"groupIndex":1,"noteIndex":2,"fingerprint":"'..escape(retakeFingerprint)..'","takeId":'..generatedTakeId..'}')
+end
 
 call("get_pitch_controls",'{"trackIndex":1,"groupIndex":1}')
 call("set_selection",'{"scope":"pianoRoll","operation":"replace","kind":"notes","trackIndex":1,"groupIndex":1,"notes":[{"noteIndex":1,"fingerprint":"'..escape(newFingerprint)..'"}]}')
@@ -2254,7 +2312,7 @@ assert(scriptDataRemoveNoop:find('"undoRecordCount":0',1,true),"already-satisfie
 print("CASE:script-data-remove-already-satisfied")
 end
 
-callWrite("delete_note_group",'{"groupUuid":"'..cloneLibraryUuidFixture..'"}')
+callWrite("delete_note_group",libraryTarget(cloneLibraryUuidFixture)..',"sharedGroupPolicy":"allowAllReferences","expectedReferenceCount":2}')
 assert(project.tracks[1]:getNumGroups()==1 and project.tracks[2]:getNumGroups()==1,"deleting a library group must remove linked references")
 
 local autoGroupUndoBefore=project.undo
@@ -2742,14 +2800,14 @@ do
 local rangeAutomation=project.tracks[1].refs[1].group:getParameter("loudness")
 callWrite(
     "set_automation_points",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","clearMode":"all",'..
+    curveTarget("loudness")..'"clearMode":"all",'..
         '"points":[{"position":0,"value":-2},{"position":100,"value":-1},'..
         '{"position":101,"value":0}]}'
 )
 automationRangeEndExclusive=true
 callWrite(
     "clear_automation",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","rangeBegin":0,"rangeEnd":100}'
+    curveTarget("loudness")..'"rangeBegin":0,"rangeEnd":100}'
 )
 automationRangeEndExclusive=false
 assert(rangeAutomation.points[0]==nil,"closed-range clear retained the range start")
@@ -2759,7 +2817,7 @@ print("CASE:automation-closed-range-host-semantics")
 
 callWrite(
     "set_automation_points",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","clearMode":"all",'..
+    curveTarget("loudness")..'"clearMode":"all",'..
         '"points":[{"position":0,"value":-2},{"position":100,"value":-1}]}'
 )
 local endpointFailureUndoBefore=project.undo
@@ -2767,7 +2825,7 @@ automationRangeEndExclusive=true
 automationExactRemovalFailurePosition=100
 local endpointFailure=callExpectError(
     "clear_automation",
-    '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","rangeBegin":0,"rangeEnd":100}',
+    curveTarget("loudness")..'"rangeBegin":0,"rangeEnd":100}',
     "HOST_POSTCONDITION_FAILED"
 )
 automationRangeEndExclusive=false
@@ -2840,6 +2898,7 @@ local targetAfterMismatch=call("get_group_voice",'{"trackIndex":1,"groupIndex":1
 assert(extractJsonString(targetAfterMismatch,"referenceFingerprint")==targetVoiceFingerprint,"copy_group_voice build mismatch must not mutate target Voice")
 print("CASE:copy-group-voice-build-mismatch")
 local copiedVoice=callWrite("copy_group_voice",copyVoicePayload)
+assertWriteOutcome(copiedVoice,1)
 assert(project.undo==copyVoiceUndoBefore+1,"copy_group_voice must create one undo record")
 assert(project.tracks[1].refs[1].voice.paramLoudness==-3,"copy_group_voice did not copy loudness")
 assert(project.tracks[1].refs[1].voice.paramTension==0.25,"copy_group_voice did not copy tension")
@@ -2856,6 +2915,7 @@ print("CASE:copy-group-voice")
 project.tracks[2].refs[1].voice.paramGender=nil
 project.tracks[2].refs[1].voice.vocalModeParams.Soft.pronunciation=nil
 project.tracks[1].refs[1].voice.paramGender=0.6
+project.tracks[1].refs[1].voice.vocalModeParams.Soft.pitch=5
 project.tracks[1].refs[1].voice.vocalModeParams.Soft.pronunciation=70
 project.tracks[1].refs[1].voice.vocalModeParams.Powerful={pitch=60,timbre=50,pronunciation=40}
 local sparseTargetRead=call("get_group_voice",'{"trackIndex":1,"groupIndex":1}')
@@ -2863,6 +2923,7 @@ local sparseTargetFingerprint=extractJsonString(sparseTargetRead,"referenceFinge
 local sparseCopy=callWrite("copy_group_voice",
     '{"sourceTrackIndex":2,"sourceGroupIndex":1,"trackIndex":1,"groupIndex":1,'..
     '"referenceFingerprint":"'..escape(sparseTargetFingerprint)..'"}')
+assert(project.tracks[1].refs[1].voice.vocalModeParams.Soft.pitch==25,"sparse copy missed a requested change")
 assert(project.tracks[1].refs[1].voice.paramGender==0.6,"copy_group_voice must preserve parameters absent from source")
 assert(project.tracks[1].refs[1].voice.vocalModeParams.Soft.pronunciation==70,"copy_group_voice must preserve axes absent from source")
 assert(project.tracks[1].refs[1].voice.vocalModeParams.Powerful.pitch==60,"copy_group_voice must preserve target-only modes")
@@ -2985,29 +3046,29 @@ end
     local undoBeforeInterpolation=project.undo
     callExpectError(
         "set_automation_points",
-        '{"trackIndex":1,"groupIndex":1,"parameter":"tension","points":[],"interpolationMethod":"none"}',
+        curveTarget("tension")..'"points":[],"interpolationMethod":"none"}',
         "INVALID_ARGUMENT"
     )
     callExpectError(
         "set_automation_points",
-        '{"trackIndex":1,"groupIndex":1,"parameter":"tension","points":[]}',
+        curveTarget("tension")..'"points":[]}',
         "INVALID_ARGUMENT"
     )
     callExpectError(
         "set_automation_points",
-        '{"trackIndex":1,"groupIndex":1,"parameter":"loudness","points":[],"interpolationMethod":"cosine"}',
+        curveTarget("loudness")..'"points":[],"interpolationMethod":"cosine"}',
         "UNSUPPORTED_HOST_CAPABILITY"
     )
     assert(project.undo==undoBeforeInterpolation,"rejected interpolation created an undo record")
     local interpolationWrite=callWrite(
         "set_automation_points",
-        '{"trackIndex":1,"groupIndex":1,"parameter":"tension","points":[],"interpolationMethod":"cosine"}'
+        curveTarget("tension")..'"points":[],"interpolationMethod":"cosine"}'
     )
     assert(automation.interp=="cosine","Automation interpolation was not applied")
     assert(interpolationWrite:find('"interpolation":"cosine"',1,true),"Automation interpolation was not read back")
     local interpolationNoop=call(
         "set_automation_points",
-        '{"trackIndex":1,"groupIndex":1,"parameter":"tension","points":[],"interpolationMethod":"cosine"}'
+        curveTarget("tension")..'"points":[],"interpolationMethod":"cosine"}'
     )
     assert(interpolationNoop:find('"undoRecordCount":0',1,true),"already-satisfied interpolation reported an undo")
     print("CASE:automation-interpolation-write")
@@ -3022,5 +3083,165 @@ end
     print("CASE:mixer-fx-read-only")
 end)()
 
-assert(project.undo==91,"expected 91 undo records, got "..project.undo)
+assert(project.undo==90,"expected 90 undo records, got "..project.undo)
+-- Run fault injection on an isolated non-main reference. Each command checks
+-- its own Undo delta, including the case where a host setter silently fails.
+;(function()
+    local track=makeTrack()
+    project:addTrack(track)
+    local index=#project.tracks
+    local group=makeGroup()
+    project:addNoteGroup(group)
+    local reference=makeReference(group,false)
+    track:addGroupReference(reference)
+    local trackTarget='{"trackIndex":'..index
+    local target=trackTarget..',"groupIndex":2'
+    local function reject(action,payload,code)
+        local before=project.undo
+        local response=callExpectError(action,payload,code or "INVALID_ARGUMENT")
+        assert(project.undo==before and not response:find('"undoRequired":true',1,true),response)
+    end
+    local function failedWrite(action,payload)
+        local before=project.undo
+        local response=callRaw(action,payload)
+        assert(project.undo==before+1 and response:find('"e":',1,true),response)
+        assert(response:find('"undoRequired":true',1,true) and response:find('"partialWritePossible":true',1,true),response)
+    end
+    local function outcome(action,payload,changed)
+        local before=project.undo
+        local response=call(action,payload)
+        local undo=changed==0 and 0 or 1
+        assert(project.undo==before+undo,response)
+        assertWriteOutcome(response,changed)
+        return response
+    end
+
+    reject("set_time_axis",'{"tempoMarks":[{"position":0,"bpm":96}]}')
+    reject("delete_track",trackTarget..'}')
+    reject("delete_group_reference",target..'}')
+    reject("delete_note_group",'{"groupUuid":"'..group.uuid..'"}')
+    reject("delete_note_group",libraryTarget(group.uuid)..',"libraryIndex":1}',"STALE_LIBRARY_GROUP")
+    reject("delete_note_group",libraryTarget(group.uuid)..',"expectedReferenceCount":0}',"STALE_GROUP_REFERENCE_COUNT")
+    reject("delete_note_group",'{"groupUuid":"'..group.uuid..'","expectedFingerprint":"stale"}',"STALE_LIBRARY_GROUP")
+    reject("clear_automation",target..',"parameter":"loudness"}')
+    reject("set_automation_points",target..',"parameter":"loudness","points":[{"position":0,"value":1}]}')
+    reject("simplify_automation",target..',"parameter":"loudness","beginPosition":0,"endPosition":1,"threshold":0.1}')
+    print("CASE:destructive-write-fresh-identity")
+
+    reject("update_group",target..',"voice":{"paramLoudness":13}}')
+    reject("update_group",target..',"voice":{"vocalModeParams":{"Soft":{"pitch":151}}}}')
+    reject("add_group_reference",trackTarget..',"targetGroupUuid":"'..group.uuid..'","voice":{"paramGender":2}}')
+    local update=target..',"voice":{"paramTension":0.2,"vocalModeParams":{"Soft":{"pitch":25}}},'..
+        '"timeOffset":5,"timeRange":{"onset":10,"duration":80}}'
+    outcome("update_group",update,3)
+    outcome("update_group",update,0)
+    assert(reference:getTimeOffset()==5 and reference:getOnset()==10 and reference:getDuration()==80)
+    local setRange,setVoice=reference.setTimeRange,reference.setVoice
+    function reference:setTimeRange() end
+    failedWrite("update_group",target..',"timeRange":{"onset":11,"duration":80}}')
+    reference.setTimeRange=setRange
+    function reference:setVoice() end
+    failedWrite("update_group",target..',"voice":{"paramTension":0.3}}')
+    function reference:setVoice() error("host failure after a successful mute") end
+    failedWrite("update_group",target..',"muted":true,"voice":{"paramTension":0.3}}')
+    assert(reference:isMuted())
+    reference.setVoice=setVoice
+    local setBounced=track.setBounced
+    function track:setBounced() error("host failure after a successful rename") end
+    failedWrite("update_track",trackTarget..',"name":"Partial","bounced":true}')
+    assert(track.name=="Partial")
+    track.setBounced=setBounced
+    outcome("update_track",trackTarget..',"name":"Partial"}',0)
+    print("CASE:reference-track-verified-or-undo")
+
+    for _,position in ipairs({10,20,30}) do
+        local control=makePitchControl(position==30 and "curve" or "point")
+        control:setPosition(position)
+        group:addPitchControl(control)
+    end
+    local function control(i)
+        local read=call("get_pitch_controls",target..',"offset":'..(i-1)..',"limit":1}')
+        return '{"pitchControlIndex":'..i..',"fingerprint":"'..escape(extractJsonString(read,"fingerprint"))..'"'
+    end
+    local first,third=group.pitchControls[1],group.pitchControls[3]
+    outcome("apply_group_tuning",target..',"summary":"move and remove","pitchControls":{"edits":['..
+        control(1)..',"changes":{"position":25}}],"deletes":['..control(2)..'}]}}',2)
+    assert(#group.pitchControls==2 and group.pitchControls[1]==first and group.pitchControls[2]==third)
+    assert(first.position==25 and third.position==30)
+    outcome("edit_pitch_controls",target..',"edits":['..control(1)..',"changes":{"position":35}},'..
+        control(2)..',"changes":{"points":[{"offset":0,"value":0.5}]}}]}',2)
+    assert(group.pitchControls[1]==third and third.points[1][2]==0.5 and first.position==35)
+    outcome("edit_pitch_controls",target..',"edits":['..control(2)..',"changes":{"position":35}}]}',0)
+    print("CASE:pitch-controls-stable-original-indices")
+
+    local curve='"clearMode":"all","points":[{"position":0,"value":100.1}]}'
+    automationQuantizeFloat32=true
+    outcome("set_automation_points",curveTarget("pitchDelta",index,2)..curve,1)
+    outcome("set_automation_points",curveTarget("pitchDelta",index,2)..curve,0)
+    automationQuantizeFloat32=false
+    local automation=group:getParameter("pitchDelta")
+    group.params.PITCHDELTA=automation
+    local read=call("get_automation",target..',"parameter":"pitchDelta"}')
+    local guard='"expectedFingerprint":"'..escape(extractJsonString(read,"fingerprint"))..'",'
+    outcome("apply_group_tuning",target..',"summary":"repeat","automations":['..
+        '{"parameter":"pitchDelta",'..guard..curve..']}',0)
+    reject("apply_group_tuning",target..',"summary":"aliases","automations":['..
+        '{"parameter":"pitchDelta",'..guard..curve..',{"parameter":"PITCHDELTA",'..guard..curve..']}')
+    print("CASE:automation-canonical-parameter-and-float32-noop")
+
+    local note='{"onset":0,"duration":10,"pitch":60'
+    local other='{"onset":20,"duration":10,"pitch":62'
+    local notes=',"notes":['..note..'},'..other
+    reject("add_notes",target..notes..'}]}')
+    reject("create_note_group",'{"name":"Gapped"'..notes..'}]}')
+    reject("add_notes",target..',"notes":['..note..',"attributes":{"phonemes":[{"activity":2}]}}]}')
+    local added=outcome("add_notes",target..notes..',"restBefore":true}]}',2)
+    local fp=escape(extractJsonString(added,"fingerprint"))
+    local editPrefix=target..',"edits":[{"noteIndex":1,"fingerprint":"'..fp..'","changes":{'
+    outcome("set_note_phoneme_properties",editPrefix..'"phonemeSequence":""}}]}',0)
+    local edit=editPrefix..'"attributes":{"phonemes":['
+    reject("edit_notes",edit..'{"strength":1.1}]}}}]}')
+    phonemeStrengthWriteSupported=false
+    reject("edit_notes",edit..'{"strength":0.5}]}}}]}',"HOST_POSTCONDITION_FAILED")
+    phonemeStrengthWriteSupported=true
+    local add=group.addNote
+    function group:addNote(n)
+        local result=add(self,n)
+        self.notes[1].duration=9
+        return result
+    end
+    failedWrite("add_notes",target..',"notes":[{"onset":30,"duration":10,"pitch":63}]}')
+    assert(group.notes[1].duration==9)
+    group.addNote=add
+    print("CASE:note-insertion-rest-geometry-and-phoneme-guards")
+
+    local retakes=group.notes[1].retakes
+    local function retakeTarget()
+        local locator=target..',"noteIndex":1'
+        local read=call("get_note_retakes",locator..'}')
+        return locator..',"fingerprint":"'..escape(extractJsonString(read,"noteFingerprint"))..'"'
+    end
+    local generate=retakes.generateTake
+    function retakes:generateTake() return 1 end
+    failedWrite("generate_note_retake",retakeTarget()..'}')
+    assert(next(retakes.scriptData)==nil)
+    retakes.generateTake=generate
+    local result=outcome("generate_note_retake",retakeTarget()..',"activate":true}',1)
+    assert(result:find('"activationVerified":false',1,true))
+    local take=retakeTarget()..',"takeId":1}'
+    local active=outcome("activate_note_retake",take,1)
+    assert(active:find('"activationVerified":false',1,true))
+    local delete=retakes.deleteTake
+    function retakes:deleteTake() end
+    failedWrite("delete_note_retake",take)
+    assert(retakes.scriptData["synthv-agent-bridge.retakeIds"][1]==1 and retakes:getNumTakes()==2)
+    retakes.deleteTake=delete
+    outcome("delete_note_retake",take,1)
+    function retakes:setScriptData() end
+    failedWrite("generate_note_retake",retakeTarget()..'}')
+    print("CASE:retake-observable-postconditions")
+    project:removeTrack(index)
+    project:removeNoteGroup(group:getIndexInParent())
+end)()
+
 print("Mock SynthV smoke test passed")
