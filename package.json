@@ -26,6 +26,7 @@
     "node": ">=20.10"
   },
   "scripts": {
+    "setup": "node scripts/setup.mjs",
     "clean": "node scripts/clean.mjs",
     "build": "npm run clean && node scripts/write-build-metadata.mjs && tsc -p tsconfig.json",
     "dev": "node scripts/write-build-metadata.mjs && tsx src/cli.ts",
