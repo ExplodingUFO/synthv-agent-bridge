@@ -73,4 +73,3 @@ export function normalizePhraseReadInclude(
   }
   return topLevelInclude ?? nestedInclude;
 }
-

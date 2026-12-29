@@ -1,5 +1,15 @@
-import { asRecord, optionalInteger, optionalString, type JsonRecord } from "./records.js";
-import { type V3ContextStore, type V3ContextEntry, type V3ContextMode, type V3ContextTargetKind } from "./v3-context-store.js";
+import {
+  asRecord,
+  optionalInteger,
+  optionalString,
+  type JsonRecord,
+} from "./records.js";
+import {
+  type V3ContextStore,
+  type V3ContextEntry,
+  type V3ContextMode,
+  type V3ContextTargetKind,
+} from "./v3-context-store.js";
 import { BridgeError, BridgeProtocolError } from "./errors.js";
 import {
   contextExpansionForAction,
@@ -539,7 +549,10 @@ export function expandContext(
     }
     if (action === "set_track_mixer" && context.mixer) {
       if (result.expectedMixer !== undefined) {
-        scopeMismatch("The Context already supplies expectedMixer", "expectedMixer");
+        scopeMismatch(
+          "The Context already supplies expectedMixer",
+          "expectedMixer",
+        );
       }
       result.expectedMixer = context.mixer;
     }
@@ -705,4 +718,3 @@ export function expandTransactionContexts(
       : { rollbackSteps: expandSteps(args.rollbackSteps, "rollbackSteps") }),
   };
 }
-

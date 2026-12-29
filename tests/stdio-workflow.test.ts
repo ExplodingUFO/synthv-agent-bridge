@@ -91,7 +91,11 @@ test(
     const host = await call("sv_status", { operation: "host" });
     assert.equal(host.coherence.writesAllowed, true);
     const capabilities = host.editCapabilities;
-    await call("sv_command", { action: "activate_note_retake", expectedEffect: "mustChange" }, "UNSUPPORTED_HOST_CAPABILITY");
+    await call(
+      "sv_command",
+      { action: "activate_note_retake", expectedEffect: "mustChange" },
+      "UNSUPPORTED_HOST_CAPABILITY",
+    );
     assert.ok(capabilities.languageOverrides.includes("english"));
     assert.equal(capabilities.groupVoice.loudness.maximum, 12);
     assert.equal(capabilities.vocalModeAxis.maximum, 150);
@@ -145,8 +149,15 @@ test(
     });
     assert.equal(updated.outcome, "changed");
     assert.ok(updated.contextId);
-    await call("sv_command", { ...command, contextId: write.contextId, args: { muted: false } }, "STALE_MIXER");
-    const current = await call("sv_command", { ...command, contextId: updated.contextId });
+    await call(
+      "sv_command",
+      { ...command, contextId: write.contextId, args: { muted: false } },
+      "STALE_MIXER",
+    );
+    const current = await call("sv_command", {
+      ...command,
+      contextId: updated.contextId,
+    });
     assert.equal(current.outcome, "alreadySatisfied");
     const check = await call("sv_query", mixer);
     assert.equal(check.muted, true);
@@ -189,7 +200,10 @@ test(
       (await ui("playback", { operation: "pause" })).playheadSeconds,
       1.5,
     );
-    const clip = await ui("host_clipboard", { operation: "write", text: "测试" });
+    const clip = await ui("host_clipboard", {
+      operation: "write",
+      text: "测试",
+    });
     assert.equal(clip.verified, true);
     assert.equal(clip.characterCount, 2);
     assert.equal(clip.byteCount, 6);
@@ -201,23 +215,43 @@ test(
       call("sv_command", { action: "script_data", args }, error);
     assert.equal((await get({ ...data, operation: "get" })).exists, false);
     await meta({ ...data, operation: "set", value: { selected: 12 } });
-    assert.deepEqual((await get({ ...data, operation: "get" })).value, { selected: 12 });
+    assert.deepEqual((await get({ ...data, operation: "get" })).value, {
+      selected: 12,
+    });
     assert.deepEqual((await get({ objectType: "project" })).keys, [key]);
     await meta({ ...data, operation: "remove" });
-    await meta({ ...data, operation: "set", value: "文".repeat(6000) }, "METADATA_TOO_LARGE");
+    await meta(
+      { ...data, operation: "set", value: "文".repeat(6000) },
+      "METADATA_TOO_LARGE",
+    );
     for (const reserved of ["synthv-agent-bridge.retakeIds", "other.private"]) {
-      await meta({ ...data, operation: "remove", key: reserved }, "INVALID_ARGUMENT");
-      await call("sv_query", { action: "get_script_data", args: {
-        ...data, operation: "get", key: reserved,
-      } }, "INVALID_ARGUMENT");
+      await meta(
+        { ...data, operation: "remove", key: reserved },
+        "INVALID_ARGUMENT",
+      );
+      await call(
+        "sv_query",
+        {
+          action: "get_script_data",
+          args: {
+            ...data,
+            operation: "get",
+            key: reserved,
+          },
+        },
+        "INVALID_ARGUMENT",
+      );
     }
     assert.equal(undo, 3);
     const add = {
       action: "add_notes",
-      args: { trackIndex: 1, notes: [
-        { onset: 0, duration: 100, pitch: 60 },
-        { onset: 120, duration: 100, pitch: 60, restBefore: true },
-      ] },
+      args: {
+        trackIndex: 1,
+        notes: [
+          { onset: 0, duration: 100, pitch: 60 },
+          { onset: 120, duration: 100, pitch: 60, restBefore: true },
+        ],
+      },
     };
     const plan = await call("sv_command", { ...add, preview: true });
     assert.equal(plan.plannedChanges, 2);
@@ -238,12 +272,19 @@ test(
       noteFields: ["onset"],
       dense: "always",
     });
-    assert.deepEqual([...columns.groups[0].notes.columns].sort(), ["noteIndex", "onset"]);
-    await call("sv_query", {
-      action: "get_track_notes",
-      args: { trackIndex: 1, groupIndex: inserted.groupIndex },
-      noteFields: ["notAColumn"],
-    }, "INVALID_ARGUMENT");
+    assert.deepEqual([...columns.groups[0].notes.columns].sort(), [
+      "noteIndex",
+      "onset",
+    ]);
+    await call(
+      "sv_query",
+      {
+        action: "get_track_notes",
+        args: { trackIndex: 1, groupIndex: inserted.groupIndex },
+        noteFields: ["notAColumn"],
+      },
+      "INVALID_ARGUMENT",
+    );
 
     assert.equal(
       (await ui("host_clipboard", { operation: "read" })).text,

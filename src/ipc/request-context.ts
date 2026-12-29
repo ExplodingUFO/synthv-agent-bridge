@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { BridgeError, BridgeTimeoutError, sessionChangedError } from "../errors.js";
+import {
+  BridgeError,
+  BridgeTimeoutError,
+  sessionChangedError,
+} from "../errors.js";
 
 interface IpcSession {
   readonly token: string | undefined;
@@ -28,8 +32,11 @@ export function runWithIpcRequest<T>(
 export function pinIpcSession(session: IpcSession): void {
   const request = requests.getStore();
   if (!request) return;
-  if (request.session && (request.session.token !== session.token ||
-      request.session.invalidated?.aborted)) {
+  if (
+    request.session &&
+    (request.session.token !== session.token ||
+      request.session.invalidated?.aborted)
+  ) {
     throw sessionChangedError();
   }
   request.session = session;
@@ -43,14 +50,17 @@ export class IpcBudget {
 
   public constructor(timeoutMs: number) {
     this.deadline = (this.request?.startedAtMs ?? Date.now()) + timeoutMs;
-    const signals = [AbortSignal.timeout(Math.max(0, this.deadline - Date.now()))];
+    const signals = [
+      AbortSignal.timeout(Math.max(0, this.deadline - Date.now())),
+    ];
     if (this.request?.signal) signals.push(this.request.signal);
     if (this.session?.invalidated) signals.push(this.session.invalidated);
     this.signal = AbortSignal.any(signals);
   }
 
   public check(): void {
-    if (this.signal.aborted || Date.now() >= this.deadline) throw this.interruption();
+    if (this.signal.aborted || Date.now() >= this.deadline)
+      throw this.interruption();
   }
 
   public interruption(): BridgeError {

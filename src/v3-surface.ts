@@ -1,7 +1,13 @@
 import { type JsonRecord, asRecord, optionalString } from "./records.js";
 import { addNestedContexts } from "./context-capture.js";
-import { expandContext, expandTransactionContexts } from "./context-expansion.js";
-import { normalizePhraseReadInclude, type V3IncludeValue } from "./phrase-projection.js";
+import {
+  expandContext,
+  expandTransactionContexts,
+} from "./context-expansion.js";
+import {
+  normalizePhraseReadInclude,
+  type V3IncludeValue,
+} from "./phrase-projection.js";
 import type { SessionAccess } from "./access-policy.js";
 import { previewCommand, previewResult } from "./command-preview.js";
 import { countOnly, fitListWindow } from "./query-window.js";
@@ -14,10 +20,7 @@ import type { ActionToolDefinitions } from "./action-registry.js";
 import { BridgeError, BridgeProtocolError } from "./errors.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import { pinIpcSession } from "./ipc/request-context.js";
-import {
-  V3ContextStore,
-  type V3ContextMode,
-} from "./v3-context-store.js";
+import { V3ContextStore, type V3ContextMode } from "./v3-context-store.js";
 
 import { commandOutcome, traceStage } from "./v3-command-kernel.js";
 import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
@@ -264,23 +267,36 @@ export function createV3Runtime(
     const response: JsonRecord = {};
     if (action) {
       const tool = definitions.get(action);
-      if (!tool) throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
-      response.actions = [{ ...describeActionTool(action, tool), allowedByClient: access.allows(action) }];
+      if (!tool)
+        throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
+      response.actions = [
+        {
+          ...describeActionTool(action, tool),
+          allowedByClient: access.allows(action),
+        },
+      ];
     }
     if (contextId) {
-      const {sessionChange} = await observeSession();
+      const { sessionChange } = await observeSession();
       if (sessionChange) throw sessionChangedError(sessionChange);
       const entry = contexts.resolve(contextId);
       response.context = {
-        mode: entry.mode, source: entry.sourceAction, kind: entry.targetKind,
-        trackIndex: entry.trackIndex, groupIndex: entry.groupIndex, libraryIndex: entry.libraryIndex,
+        mode: entry.mode,
+        source: entry.sourceAction,
+        kind: entry.targetKind,
+        trackIndex: entry.trackIndex,
+        groupIndex: entry.groupIndex,
+        libraryIndex: entry.libraryIndex,
         referenceCount: entry.referenceCount,
-        notes: entry.noteFingerprints.size, pitchControls: entry.pitchControlFingerprints.size,
+        notes: entry.noteFingerprints.size,
+        pitchControls: entry.pitchControlFingerprints.size,
         parameters: [...entry.automationFingerprints.keys()],
-        ranges: entry.automationRanges, sampledPositions: entry.sampledPositions?.size,
+        ranges: entry.automationRanges,
+        sampledPositions: entry.sampledPositions?.size,
       };
     }
-    if (!action && !contextId) return { ...catalog(definitions), access: access.describe() };
+    if (!action && !contextId)
+      return { ...catalog(definitions), access: access.describe() };
     return response;
   }
 
@@ -428,7 +444,9 @@ export function createV3Runtime(
       verifiedSession(await getSessionToken?.());
       return previewResult(action, result);
     }
-    const context = input.contextId ? contexts.resolve(input.contextId, "writeIntent") : undefined;
+    const context = input.contextId
+      ? contexts.resolve(input.contextId, "writeIntent")
+      : undefined;
     return access.write(action, args, context, async () => {
       const result = await invoke();
       const session = verifiedSession(await getSessionToken?.());

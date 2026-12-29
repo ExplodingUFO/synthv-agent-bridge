@@ -26,9 +26,11 @@ export const groupUuidSchema = z.string().min(1);
 
 export const responseModeSchema = z.enum(["full", "compact"]).default("full");
 
-export const languageOverrideSchema = z.string().describe(
-  "Use a language identifier from sv_status(operation=host).editCapabilities.languageOverrides.",
-);
+export const languageOverrideSchema = z
+  .string()
+  .describe(
+    "Use a language identifier from sv_status(operation=host).editCapabilities.languageOverrides.",
+  );
 
 export const rapAccentSchema = z.enum(["", "1", "2", "3", "4", "5"]);
 

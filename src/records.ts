@@ -9,7 +9,10 @@ export function asRecord(value: unknown, path: string): JsonRecord {
   return value as JsonRecord;
 }
 
-export function optionalRecord(value: unknown, path: string): JsonRecord | undefined {
+export function optionalRecord(
+  value: unknown,
+  path: string,
+): JsonRecord | undefined {
   return value === undefined ? undefined : asRecord(value, path);
 }
 
@@ -20,4 +23,3 @@ export function optionalInteger(value: unknown): number | undefined {
 export function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-

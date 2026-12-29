@@ -1,5 +1,16 @@
-import { asRecord, optionalRecord, optionalInteger, optionalString, type JsonRecord } from "./records.js";
-import { type V3ContextStore, type V3ContextEntry, type V3ContextMode, type V3ContextTargetKind } from "./v3-context-store.js";
+import {
+  asRecord,
+  optionalRecord,
+  optionalInteger,
+  optionalString,
+  type JsonRecord,
+} from "./records.js";
+import {
+  type V3ContextStore,
+  type V3ContextEntry,
+  type V3ContextMode,
+  type V3ContextTargetKind,
+} from "./v3-context-store.js";
 import { type GuardTokenStore } from "./guard-token-store.js";
 
 function automationScope(
@@ -36,10 +47,15 @@ function automationScope(
 }
 
 function mixerSnapshot(track: JsonRecord): V3ContextEntry["mixer"] {
-  const {gainDecibel, pan, solo, muted} = optionalRecord(track.mixer, "result.mixer") ?? track;
-  if (typeof gainDecibel === "number" && typeof pan === "number" &&
-      typeof solo === "boolean" && typeof muted === "boolean") {
-    return {gainDecibel, pan, solo, muted};
+  const { gainDecibel, pan, solo, muted } =
+    optionalRecord(track.mixer, "result.mixer") ?? track;
+  if (
+    typeof gainDecibel === "number" &&
+    typeof pan === "number" &&
+    typeof solo === "boolean" &&
+    typeof muted === "boolean"
+  ) {
+    return { gainDecibel, pan, solo, muted };
   }
 }
 
@@ -349,4 +365,3 @@ export function addNestedContexts(
   }
   addRootContext(action, root, contexts, guardTokens, mode, sessionToken);
 }
-

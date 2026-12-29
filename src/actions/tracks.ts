@@ -20,9 +20,15 @@ const displayColorSchema = z
 const trackMixerInputSchema = z
   .object({
     ...trackGuardShape,
-    expectedMixer: z.object({
-      gainDecibel: z.number(), pan: z.number(), muted: z.boolean(), solo: z.boolean(),
-    }).optional().describe("Filled by a mixer Context. Omit when passing contextId."),
+    expectedMixer: z
+      .object({
+        gainDecibel: z.number(),
+        pan: z.number(),
+        muted: z.boolean(),
+        solo: z.boolean(),
+      })
+      .optional()
+      .describe("Filled by a mixer Context. Omit when passing contextId."),
     gainDecibel: z.number().min(-24).max(24).optional(),
     pan: z.number().min(-1).max(1).optional(),
     muted: z.boolean().optional(),

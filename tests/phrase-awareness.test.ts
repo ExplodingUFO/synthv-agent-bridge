@@ -25,8 +25,14 @@ async function mockEditor(t: TestContext, setup: string) {
   const mock = join(dir, "mock.lua");
   const source = await readFile("synthv/SynthVAgentBridge.lua", "utf8");
   const harness = await readFile("scripts/mock-synthv-smoke.lua", "utf8");
-  await writeFile(script, source.replaceAll("__SYNTHV_AGENT_EXECUTOR_BUILD_ID__", EXECUTOR_BUILD_ID));
-  await writeFile(mock, harness.slice(0, harness.indexOf("debug=nil")) + `
+  await writeFile(
+    script,
+    source.replaceAll("__SYNTHV_AGENT_EXECUTOR_BUILD_ID__", EXECUTOR_BUILD_ID),
+  );
+  await writeFile(
+    mock,
+    harness.slice(0, harness.indexOf("debug=nil")) +
+      `
 local ref = project.tracks[1].refs[1]
 local group = ref.group
 ${setup}
@@ -36,9 +42,14 @@ main()
 io.write("ready\\n")
 io.flush()
 while scheduled and io.read("*l") do scheduled() end
-`);
+`,
+  );
   const proc = spawn(lua!, [mock], {
-    env: { ...process.env, SYNTHV_AGENT_BRIDGE_DIR: dir, BRIDGE_SCRIPT: script },
+    env: {
+      ...process.env,
+      SYNTHV_AGENT_BRIDGE_DIR: dir,
+      BRIDGE_SCRIPT: script,
+    },
     stdio: ["pipe", "pipe", "inherit"],
   });
   const exited = once(proc, "exit");
@@ -60,7 +71,11 @@ while scheduled and io.read("*l") do scheduled() end
   ]);
   await server.connect(a);
   await client.connect(b);
-  return async (name: string, input: Record<string, unknown>, expectError = false) => {
+  return async (
+    name: string,
+    input: Record<string, unknown>,
+    expectError = false,
+  ) => {
     const result = await client.callTool({ name, arguments: input });
     const response = (result.content as { text: string }[])[0]!.text;
     assert.equal(Boolean(result.isError), expectError, response);
@@ -68,8 +83,13 @@ while scheduled and io.read("*l") do scheduled() end
   };
 }
 
-test("phrase Context guards existing controls, notes and automation in a single tuning write", options, async (t) => {
-  const call = await mockEditor(t, `
+test(
+  "phrase Context guards existing controls, notes and automation in a single tuning write",
+  options,
+  async (t) => {
+    const call = await mockEditor(
+      t,
+      `
 ref:setTimeOffset(SV.QUARTER)
 ref:setPitchOffset(2)
 timeAxis:addTempoMark(2 * SV.QUARTER, 60)
@@ -85,121 +105,185 @@ function SV:getComputedPitchForGroup(_, start, _, frames)
     if frames == 2 then return {} end
     error("pitch unavailable")
 end
-`);
-  const phrase = (args: Record<string, unknown>, contextMode = "readOnly") =>
-    call("sv_query", { action: "get_phrase_context", args, contextMode, dense: "never" });
-  const compact = await phrase({});
-  assert.equal(compact.coordinates, undefined);
-  assert.equal(compact.pitchControls, undefined);
-  assert.equal(compact.computationState, undefined);
-  assert.equal(compact.automationDefinitions, undefined);
-  assert.equal(compact.notes[0].absoluteOnset, undefined);
+`,
+    );
+    const phrase = (args: Record<string, unknown>, contextMode = "readOnly") =>
+      call("sv_query", {
+        action: "get_phrase_context",
+        args,
+        contextMode,
+        dense: "never",
+      });
+    const compact = await phrase({});
+    assert.equal(compact.coordinates, undefined);
+    assert.equal(compact.pitchControls, undefined);
+    assert.equal(compact.computationState, undefined);
+    assert.equal(compact.automationDefinitions, undefined);
+    assert.equal(compact.notes[0].absoluteOnset, undefined);
 
-  const clipped = await phrase({
-    startSeconds: 0.25, endSeconds: 1.25,
-    include: ["coordinates", "computationState"], includeComputedPhonemes: false,
-  }, "writeIntent");
-  assert.equal(clipped.coordinates.requestedRange.beginGroupPosition, -352800000);
-  assert.equal(clipped.coordinates.sampledRange.startSeconds, 0.5);
-  assert.equal(clipped.coordinates.sampledRange.endPosition, 1587600000);
-  assert.equal(clipped.coordinates.tempoMarks[1].bpm, 60);
-  assert.equal(clipped.computationState.phonemes.state, "notRequested");
-  assert.equal(clipped.contextId, undefined);
-
-  const args = {
-    startSeconds: 0.625, endSeconds: 0.75,
-    include: [
-      "coordinates", "pitchControls", "notes", "automation", "automationDefinitions",
-      "computationState", "pitchAnalysis", "analysis", "selection",
-    ],
-    automationParameters: ["loudness"], pitchAnalysisFrames: 4,
-  };
-  const data = await phrase(args, "writeIntent");
-  assert.equal(typeof data.contextId, "string");
-  assert.doesNotMatch(JSON.stringify(data), /fingerprint|groupUuid|guardToken/iu);
-  assert.equal(data.coordinates.timeOffset, 705600000);
-  assert.equal(data.coordinates.pitchOffset, 2);
-  assert.equal(data.coordinates.requestedRange.startSeconds, 0.625);
-  assert.equal(data.coordinates.matchedNoteSpan.startSeconds, 0.5);
-  assert.equal(data.coordinates.matchedNoteSpan.endSeconds, 1);
-  assert.equal(data.coordinates.sampledRange.beginGroupPosition, 176400000);
-  assert.equal(data.coordinates.tempoMarks[0].bpm, 120);
-  assert.equal(data.notes[0].absoluteEnd, 1411200000);
-  assert.equal(data.notes[0].absolutePitch, data.notes[0].pitch + 2);
-  const controlIndex = (c: { pitchControlIndex: number }) => c.pitchControlIndex;
-  assert.deepEqual(data.pitchControls.map(controlIndex), [2, 3]);
-  assert.deepEqual(data.automationDefinitions[0].definition.range, [-48, 12]);
-  assert.equal(data.pitchAnalysis.meanPitch, 1.25);
-  assert.equal(data.pitchAnalysis.pending, true);
-  assert.deepEqual(data.computationState.pitch, {
-    state: "partial", requestedCount: 4, receivedCount: 1, validCount: 1,
-  });
-  assert.equal(data.computationState.phonemes.state, "ready");
-  assert.equal(data.computationState.attributes.state, "notRequested");
-
-  const multi = await phrase({
-    include: args.include, pitchAnalysisFrames: 4, automationParameters: ["loudness"],
-    ranges: [
-      { startSeconds: 0, endSeconds: 0.25 },
-      { startSeconds: 0.625, endSeconds: 0.625 },
-      { startSeconds: 0.875, endSeconds: 0.9 },
-    ],
-  });
-  assert.equal(multi.coordinates.ranges[0].sampledRange, null);
-  assert.equal(multi.automation[0].ranges[0].included, false);
-  assert.equal(multi.pitchAnalysis.ranges[1].requestedFrames, 1);
-  assert.equal(multi.computationState.pitch.ranges[1].state, "unavailable");
-  assert.deepEqual(multi.pitchControls.map(controlIndex), [2, 4]);
-
-  const tune = (contextId: string, detune: number, expectError = false) =>
-    call("sv_command", {
-      action: "apply_group_tuning", contextId,
-      args: {
-        summary: "Mock mixed edit",
-        noteEdits: [{ noteIndex: 1, changes: { detune } }],
-        pitchControls: { edits: [{ pitchControlIndex: 2, changes: { pitch: 0.25 } }] },
-        automations: [{ parameter: "loudness", points: [{ position: 176400000, value: 1 }] }],
+    const clipped = await phrase(
+      {
+        startSeconds: 0.25,
+        endSeconds: 1.25,
+        include: ["coordinates", "computationState"],
+        includeComputedPhonemes: false,
       },
-    }, expectError);
-  await tune(multi.contextId, 10, true);
-  const receipt = await tune(data.contextId, 5);
-  assert.equal(receipt.undoRecords, 1);
-  assert.equal(receipt.verified, true);
-  await tune(data.contextId, 10, true);
-  const refreshed = await phrase(args, "writeIntent");
-  assert.equal(refreshed.notes[0].detune, 5);
-  assert.equal(refreshed.pitchControls[0].pitch, 0.25);
-  assert.equal(refreshed.automation[0].samples.start, 1);
+      "writeIntent",
+    );
+    assert.equal(
+      clipped.coordinates.requestedRange.beginGroupPosition,
+      -352800000,
+    );
+    assert.equal(clipped.coordinates.sampledRange.startSeconds, 0.5);
+    assert.equal(clipped.coordinates.sampledRange.endPosition, 1587600000);
+    assert.equal(clipped.coordinates.tempoMarks[1].bpm, 60);
+    assert.equal(clipped.computationState.phonemes.state, "notRequested");
+    assert.equal(clipped.contextId, undefined);
 
-  const pitchOnly = await phrase({ include: ["pitchControls"] }, "writeIntent");
-  await call("sv_command", {
-    action: "edit_pitch_controls", contextId: pitchOnly.contextId,
-    args: { edits: [{ pitchControlIndex: 2, changes: { pitch: 0.5 } }] },
-  });
-  const stale = await tune(refreshed.contextId, 10, true);
-  assert.equal(stale.error.code, "STALE_PITCH_CONTROL");
-  assert.equal(stale.undoRequired, false);
-  const unchanged = await phrase(args);
-  assert.equal(unchanged.notes[0].detune, 5);
-  assert.equal(unchanged.pitchControls[0].pitch, 0.5);
-
-  for (const [frames, state, returned, valid] of [
-    [4, "partial", 1, 1], [3, "ready", 3, 0], [2, "pending", 0, 0], [1, "unavailable", 0, 0],
-  ] as const) {
-    const { pitchSample } = await call("sv_query", {
-      action: "get_computed_group_data",
-      args: { trackIndex: 1, includeAttributes: false, pitchSample: { absoluteStart: 705600000, interval: 1, frames } },
+    const args = {
+      startSeconds: 0.625,
+      endSeconds: 0.75,
+      include: [
+        "coordinates",
+        "pitchControls",
+        "notes",
+        "automation",
+        "automationDefinitions",
+        "computationState",
+        "pitchAnalysis",
+        "analysis",
+        "selection",
+      ],
+      automationParameters: ["loudness"],
+      pitchAnalysisFrames: 4,
+    };
+    const data = await phrase(args, "writeIntent");
+    assert.equal(typeof data.contextId, "string");
+    assert.doesNotMatch(
+      JSON.stringify(data),
+      /fingerprint|groupUuid|guardToken/iu,
+    );
+    assert.equal(data.coordinates.timeOffset, 705600000);
+    assert.equal(data.coordinates.pitchOffset, 2);
+    assert.equal(data.coordinates.requestedRange.startSeconds, 0.625);
+    assert.equal(data.coordinates.matchedNoteSpan.startSeconds, 0.5);
+    assert.equal(data.coordinates.matchedNoteSpan.endSeconds, 1);
+    assert.equal(data.coordinates.sampledRange.beginGroupPosition, 176400000);
+    assert.equal(data.coordinates.tempoMarks[0].bpm, 120);
+    assert.equal(data.notes[0].absoluteEnd, 1411200000);
+    assert.equal(data.notes[0].absolutePitch, data.notes[0].pitch + 2);
+    const controlIndex = (c: { pitchControlIndex: number }) =>
+      c.pitchControlIndex;
+    assert.deepEqual(data.pitchControls.map(controlIndex), [2, 3]);
+    assert.deepEqual(data.automationDefinitions[0].definition.range, [-48, 12]);
+    assert.equal(data.pitchAnalysis.meanPitch, 1.25);
+    assert.equal(data.pitchAnalysis.pending, true);
+    assert.deepEqual(data.computationState.pitch, {
+      state: "partial",
+      requestedCount: 4,
+      receivedCount: 1,
+      validCount: 1,
     });
-    assert.equal(pitchSample.state, state);
-    assert.equal(pitchSample.returnedFrames, returned);
-    assert.equal(pitchSample.values.length, returned);
-    assert.equal(pitchSample.validFrames, valid);
-    assert.equal(pitchSample.pending, state === "pending" || state === "partial");
-  }
-});
+    assert.equal(data.computationState.phonemes.state, "ready");
+    assert.equal(data.computationState.attributes.state, "notRequested");
 
-test("selection summary and revision hints stay lightweight with 513 selected notes", options, async (t) => {
-  const call = await mockEditor(t, `
+    const multi = await phrase({
+      include: args.include,
+      pitchAnalysisFrames: 4,
+      automationParameters: ["loudness"],
+      ranges: [
+        { startSeconds: 0, endSeconds: 0.25 },
+        { startSeconds: 0.625, endSeconds: 0.625 },
+        { startSeconds: 0.875, endSeconds: 0.9 },
+      ],
+    });
+    assert.equal(multi.coordinates.ranges[0].sampledRange, null);
+    assert.equal(multi.automation[0].ranges[0].included, false);
+    assert.equal(multi.pitchAnalysis.ranges[1].requestedFrames, 1);
+    assert.equal(multi.computationState.pitch.ranges[1].state, "unavailable");
+    assert.deepEqual(multi.pitchControls.map(controlIndex), [2, 4]);
+
+    const tune = (contextId: string, detune: number, expectError = false) =>
+      call(
+        "sv_command",
+        {
+          action: "apply_group_tuning",
+          contextId,
+          args: {
+            summary: "Mock mixed edit",
+            noteEdits: [{ noteIndex: 1, changes: { detune } }],
+            pitchControls: {
+              edits: [{ pitchControlIndex: 2, changes: { pitch: 0.25 } }],
+            },
+            automations: [
+              {
+                parameter: "loudness",
+                points: [{ position: 176400000, value: 1 }],
+              },
+            ],
+          },
+        },
+        expectError,
+      );
+    await tune(multi.contextId, 10, true);
+    const receipt = await tune(data.contextId, 5);
+    assert.equal(receipt.undoRecords, 1);
+    assert.equal(receipt.verified, true);
+    await tune(data.contextId, 10, true);
+    const refreshed = await phrase(args, "writeIntent");
+    assert.equal(refreshed.notes[0].detune, 5);
+    assert.equal(refreshed.pitchControls[0].pitch, 0.25);
+    assert.equal(refreshed.automation[0].samples.start, 1);
+
+    const pitchOnly = await phrase(
+      { include: ["pitchControls"] },
+      "writeIntent",
+    );
+    await call("sv_command", {
+      action: "edit_pitch_controls",
+      contextId: pitchOnly.contextId,
+      args: { edits: [{ pitchControlIndex: 2, changes: { pitch: 0.5 } }] },
+    });
+    const stale = await tune(refreshed.contextId, 10, true);
+    assert.equal(stale.error.code, "STALE_PITCH_CONTROL");
+    assert.equal(stale.undoRequired, false);
+    const unchanged = await phrase(args);
+    assert.equal(unchanged.notes[0].detune, 5);
+    assert.equal(unchanged.pitchControls[0].pitch, 0.5);
+
+    for (const [frames, state, returned, valid] of [
+      [4, "partial", 1, 1],
+      [3, "ready", 3, 0],
+      [2, "pending", 0, 0],
+      [1, "unavailable", 0, 0],
+    ] as const) {
+      const { pitchSample } = await call("sv_query", {
+        action: "get_computed_group_data",
+        args: {
+          trackIndex: 1,
+          includeAttributes: false,
+          pitchSample: { absoluteStart: 705600000, interval: 1, frames },
+        },
+      });
+      assert.equal(pitchSample.state, state);
+      assert.equal(pitchSample.returnedFrames, returned);
+      assert.equal(pitchSample.values.length, returned);
+      assert.equal(pitchSample.validFrames, valid);
+      assert.equal(
+        pitchSample.pending,
+        state === "pending" || state === "partial",
+      );
+    }
+  },
+);
+
+test(
+  "selection summary and revision hints stay lightweight with 513 selected notes",
+  options,
+  async (t) => {
+    const call = await mockEditor(
+      t,
+      `
 for i=1,513 do
     local n=makeNote()
     n.onset=(i-1)*n.duration
@@ -214,58 +298,76 @@ end
 function arrangementSelection:hasUnfinishedEdits() error("unknown") end
 playback:seek(2.25)
 function SV:getPhonemesForGroup() return {"first"} end
-`);
-  const summary = await call("sv_ui", {
-    action: "get_selection", args: { summary: true, sinceRevision: 0, automationParameters: ["loudness"] },
-  });
-  assert.equal(summary.selectionChanged, true);
-  assert.equal(summary.eventGap, true);
-  assert.equal(summary.latestSelectionEvent.selected, false);
-  assert.equal(summary.selectedNoteCount, 513);
-  assert.equal(summary.selectedNotes, undefined);
-  assert.equal(summary.selectedAutomationCounts.loudness, 1);
-  assert.equal(summary.contextId, undefined);
-  assert.equal(summary.playback.playheadSeconds, 2.25);
-  assert.equal(summary.arrangementHasUnfinishedEdits, null);
-  assert.equal(summary.pianoRollHasUnfinishedEdits, false);
-  const hint = await call("sv_ui", {
-    action: "get_selection", args: { sinceRevision: summary.selectionRevision },
-  });
-  assert.equal(hint.selectionChanged, false);
-  assert.equal(hint.selectedNotes, undefined);
-  assert.equal(hint.eventGap, false);
-  assert.equal(hint.playback.playheadSeconds, 2.25);
-  const page = (offset: number) => call("sv_query", {
-    action: "get_phrase_context", dense: "never",
-    args: { offset, limit: 2, include: ["notes", "computationState"] },
-  });
-  const first = await page(0);
-  assert.equal(first.page.totalCount, 513);
-  assert.equal(first.page.nextOffset, 2);
-  assert.equal(first.page.selectionRevision, summary.selectionRevision);
-  assert.equal(first.computationState.phonemes.state, "partial");
-  assert.equal(first.computationState.pitch.state, "notRequested");
-  const last = await page(512);
-  assert.equal(last.notes.length, 1);
-  assert.equal(last.notes[0].noteIndex, 513);
-  assert.equal(last.page.nextOffset, null);
-  assert.deepEqual((await page(513)).notes, []);
-});
+`,
+    );
+    const summary = await call("sv_ui", {
+      action: "get_selection",
+      args: {
+        summary: true,
+        sinceRevision: 0,
+        automationParameters: ["loudness"],
+      },
+    });
+    assert.equal(summary.selectionChanged, true);
+    assert.equal(summary.eventGap, true);
+    assert.equal(summary.latestSelectionEvent.selected, false);
+    assert.equal(summary.selectedNoteCount, 513);
+    assert.equal(summary.selectedNotes, undefined);
+    assert.equal(summary.selectedAutomationCounts.loudness, 1);
+    assert.equal(summary.contextId, undefined);
+    assert.equal(summary.playback.playheadSeconds, 2.25);
+    assert.equal(summary.arrangementHasUnfinishedEdits, null);
+    assert.equal(summary.pianoRollHasUnfinishedEdits, false);
+    const hint = await call("sv_ui", {
+      action: "get_selection",
+      args: { sinceRevision: summary.selectionRevision },
+    });
+    assert.equal(hint.selectionChanged, false);
+    assert.equal(hint.selectedNotes, undefined);
+    assert.equal(hint.eventGap, false);
+    assert.equal(hint.playback.playheadSeconds, 2.25);
+    const page = (offset: number) =>
+      call("sv_query", {
+        action: "get_phrase_context",
+        dense: "never",
+        args: { offset, limit: 2, include: ["notes", "computationState"] },
+      });
+    const first = await page(0);
+    assert.equal(first.page.totalCount, 513);
+    assert.equal(first.page.nextOffset, 2);
+    assert.equal(first.page.selectionRevision, summary.selectionRevision);
+    assert.equal(first.computationState.phonemes.state, "partial");
+    assert.equal(first.computationState.pitch.state, "notRequested");
+    const last = await page(512);
+    assert.equal(last.notes.length, 1);
+    assert.equal(last.notes[0].noteIndex, 513);
+    assert.equal(last.page.nextOffset, null);
+    assert.deepEqual((await page(513)).notes, []);
+  },
+);
 
-test("failed observers force a fresh selection and missing values remain unknown", options, async (t) => {
-  const call = await mockEditor(t, `
+test(
+  "failed observers force a fresh selection and missing values remain unknown",
+  options,
+  async (t) => {
+    const call = await mockEditor(
+      t,
+      `
 function selection:registerSelectionCallback() return false end
 function selection:hasUnfinishedEdits() return true end
 selection.selectedPoints.loudness={0}
 function group:getParameter() error("unavailable") end
-`);
-  const selection = await call("sv_ui", {
-    action: "get_selection", args: { sinceRevision: 0, automationParameters: ["loudness"] },
-  });
-  assert.equal(selection.selectionObserversActive, false);
-  assert.equal(selection.eventGap, true);
-  assert.equal(selection.selectionChanged, null);
-  assert.equal(selection.pianoRollHasUnfinishedEdits, true);
-  assert.deepEqual(selection.selectedNotes, []);
-  assert.equal(selection.selectedAutomation.loudness[0].value, null);
-});
+`,
+    );
+    const selection = await call("sv_ui", {
+      action: "get_selection",
+      args: { sinceRevision: 0, automationParameters: ["loudness"] },
+    });
+    assert.equal(selection.selectionObserversActive, false);
+    assert.equal(selection.eventGap, true);
+    assert.equal(selection.selectionChanged, null);
+    assert.equal(selection.pianoRollHasUnfinishedEdits, true);
+    assert.deepEqual(selection.selectedNotes, []);
+    assert.equal(selection.selectedAutomation.loudness[0].value, null);
+  },
+);

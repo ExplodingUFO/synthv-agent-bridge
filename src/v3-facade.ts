@@ -7,10 +7,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
-import {
-  BridgeError,
-  sessionChangedError,
-} from "./errors.js";
+import { BridgeError, sessionChangedError } from "./errors.js";
 import { lookupIpcReceipt } from "./ipc/receipts.js";
 import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
@@ -25,10 +22,7 @@ import {
   dispatchV3Command,
   type V3CommandDispatchResult,
 } from "./v3-command-dispatcher.js";
-import {
-  createV3Runtime,
-
-} from "./v3-surface.js";
+import { createV3Runtime } from "./v3-surface.js";
 import { commandPolicyFor } from "./v3-command-policy.js";
 
 function runRequest(
@@ -54,7 +48,6 @@ function runRequest(
     }),
   );
 }
-
 
 type RegisterTool = McpServer["registerTool"];
 
@@ -109,7 +102,9 @@ function withBuildIdentity(
 ): JsonRecord {
   const root = asRecord(value, "status result");
   const executorBuildId = executorBuildIdFromStatus(root);
-  const executorMatched = executorBuildId === EXECUTOR_BUILD_ID && executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
+  const executorMatched =
+    executorBuildId === EXECUTOR_BUILD_ID &&
+    executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
   return {
     traceId: traceIdForCurrentOperation(),
     ...root,
@@ -126,7 +121,10 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed: access.writesAllowed && executorMatched && activeSession(heartbeat) !== undefined,
+      writesAllowed:
+        access.writesAllowed &&
+        executorMatched &&
+        activeSession(heartbeat) !== undefined,
     },
   };
 }
@@ -229,7 +227,12 @@ export function registerV3Facade(
     state: "absent",
   }),
 ): void {
-  const runtime = createV3Runtime(definitions, guardTokens, access, getSessionToken);
+  const runtime = createV3Runtime(
+    definitions,
+    guardTokens,
+    access,
+    getSessionToken,
+  );
   const argsSchema = z.record(z.string(), z.unknown()).default({});
   const actionSchema = z
     .string()
@@ -246,7 +249,15 @@ export function registerV3Facade(
         "Read build status or host editCapabilities, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes until MCP restart.",
       inputSchema: {
         operation: z
-          .enum(["bridge", "host", "ping", "reload", "diagnostics", "receipt", "stopWrites"])
+          .enum([
+            "bridge",
+            "host",
+            "ping",
+            "reload",
+            "diagnostics",
+            "receipt",
+            "stopWrites",
+          ])
           .default("bridge"),
         level: z.enum(["support", "debug"]).default("support"),
         traceId: z.string().min(8).max(64).optional(),
@@ -297,8 +308,14 @@ export function registerV3Facade(
             "PROTOCOL_MISMATCH",
           );
         }
-        const heartbeat = input.operation === "bridge" ? root : await runtime.status("bridge");
-        return withBuildIdentity(root, await getSidebarBuildIdentity(), access, heartbeat);
+        const heartbeat =
+          input.operation === "bridge" ? root : await runtime.status("bridge");
+        return withBuildIdentity(
+          root,
+          await getSidebarBuildIdentity(),
+          access,
+          heartbeat,
+        );
       }),
   );
 
@@ -310,7 +327,9 @@ export function registerV3Facade(
         "List compact v3 query/command capabilities, or pass action to return one just-in-time action schema.",
       inputSchema: {
         action: actionSchema.optional(),
-        contextId: contextIdSchema.describe("Inspect a handle’s mode, target and guard coverage."),
+        contextId: contextIdSchema.describe(
+          "Inspect a handle’s mode, target and guard coverage.",
+        ),
       },
       annotations: {
         readOnlyHint: true,
@@ -341,11 +360,13 @@ export function registerV3Facade(
         fields: z
           .array(z.string().min(1).max(100))
           .max(64)
-          .describe(
-            "Filters top-level keys of the result root only.",
-          )
+          .describe("Filters top-level keys of the result root only.")
           .optional(),
-        noteFields: z.array(z.string().min(1).max(100)).min(1).max(64).optional()
+        noteFields: z
+          .array(z.string().min(1).max(100))
+          .min(1)
+          .max(64)
+          .optional()
           .describe("Columns of notes and groups[].notes. Retains noteIndex."),
         dense: z.enum(["auto", "never", "always"]).default("auto"),
         debug: z.boolean().default(false),
@@ -388,7 +409,9 @@ export function registerV3Facade(
     },
     (input, extra) =>
       runRequest(
-        input.preview ? extra.signal : AbortSignal.any([extra.signal, access.signal]),
+        input.preview
+          ? extra.signal
+          : AbortSignal.any([extra.signal, access.signal]),
         input.preview ? "preflighted" : "verified",
         async () => {
           if (
@@ -402,9 +425,17 @@ export function registerV3Facade(
             );
           }
           await assertCoherentExecutor(runtime);
-          const { category, expectedEffectPolicy } = commandPolicyFor(input.action);
-          if (input.expectedEffect === "mustChange" && expectedEffectPolicy === "observableStateOnly") {
-            throw new BridgeError("The host cannot verify a change to the active take.", "UNSUPPORTED_HOST_CAPABILITY");
+          const { category, expectedEffectPolicy } = commandPolicyFor(
+            input.action,
+          );
+          if (
+            input.expectedEffect === "mustChange" &&
+            expectedEffectPolicy === "observableStateOnly"
+          ) {
+            throw new BridgeError(
+              "The host cannot verify a change to the active take.",
+              "UNSUPPORTED_HOST_CAPABILITY",
+            );
           }
           if (
             category !== "edit" &&

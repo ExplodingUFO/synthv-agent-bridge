@@ -60,9 +60,14 @@ export function registerEditor({ actions, client }: ActionDependencies): void {
         "Read the current selection and playback. Summary returns counts without object contents. Selection callbacks are hints only. An unknown unfinished-edit state is null.",
       inputSchema: z.object({
         summary: z.boolean().default(false),
-        waitMs: z.number().int().nonnegative().optional().describe(
-          "Wait up to this duration for a selection change since sinceRevision or the end of an observed edit. The client timeout still applies.",
-        ),
+        waitMs: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe(
+            "Wait up to this duration for a selection change since sinceRevision or the end of an observed edit. The client timeout still applies.",
+          ),
         sinceRevision: z
           .number()
           .int()
@@ -79,10 +84,14 @@ export function registerEditor({ actions, client }: ActionDependencies): void {
       },
     },
     async ({ waitMs = 0, ...input }) => {
-      const read = () => client.send<Record<string, unknown>>("get_selection", input);
+      const read = () =>
+        client.send<Record<string, unknown>>("get_selection", input);
       if (!waitMs) return read();
       if (input.sinceRevision === undefined) {
-        throw new BridgeError("A selection wait requires sinceRevision.", "INVALID_ARGUMENT");
+        throw new BridgeError(
+          "A selection wait requires sinceRevision.",
+          "INVALID_ARGUMENT",
+        );
       }
       // Release the serial file channel between samples so navigation, reads
       // and edits can still proceed while this observer waits.
@@ -92,7 +101,8 @@ export function registerEditor({ actions, client }: ActionDependencies): void {
       let pollMs = 50;
       while (true) {
         const current = await read();
-        const busy = current.pianoRollHasUnfinishedEdits === true ||
+        const busy =
+          current.pianoRollHasUnfinishedEdits === true ||
           current.arrangementHasUnfinishedEdits === true;
         if (current.selectionChanged !== false || (editing && !busy)) {
           return { ...current, waitTimedOut: false };

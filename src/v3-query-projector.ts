@@ -1,9 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { BridgeError } from "./errors.js";
-import {
-  V3_PERFORMANCE_BUDGETS,
-} from "./v3-performance.js";
+import { V3_PERFORMANCE_BUDGETS } from "./v3-performance.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -37,12 +35,7 @@ const DIAGNOSTIC_FIELDS = new Set([
 ]);
 
 const DEFAULT_READ_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  get_group_voice: [
-    "trackIndex",
-    "groupIndex",
-    "parameters",
-    "vocalModes",
-  ],
+  get_group_voice: ["trackIndex", "groupIndex", "parameters", "vocalModes"],
 };
 
 export type QueryProjectionStrategy =
@@ -91,7 +84,17 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   ),
   convert_time: queryPolicy("fixed"),
   list_tracks: queryPolicy("offsetPage", ["offset", "limit"], 128),
-  list_note_groups: queryPolicy("offsetPage", ["offset", "limit", "includeReferences", "referenceOffset", "referenceLimit"], 128),
+  list_note_groups: queryPolicy(
+    "offsetPage",
+    [
+      "offset",
+      "limit",
+      "includeReferences",
+      "referenceOffset",
+      "referenceLimit",
+    ],
+    128,
+  ),
   get_track_notes: queryPolicy(
     "offsetPage",
     ["groupIndex", "groupOffset", "groupLimit", "offset", "limit"],
@@ -100,13 +103,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   get_group_voice: queryPolicy("fixed"),
   get_note_phoneme_data: queryPolicy(
     "offsetPage",
-    [
-      "offset",
-      "limit",
-      "noteIndices",
-      "startSeconds",
-      "endSeconds",
-    ],
+    ["offset", "limit", "noteIndices", "startSeconds", "endSeconds"],
     64,
   ),
   get_phrase_context: queryPolicy(
@@ -133,10 +130,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
     ["offset", "limit", "sampleOffsets"],
     64,
   ),
-  get_automation: queryPolicy("rangeSummary", [
-    "rangeBegin",
-    "rangeEnd",
-  ]),
+  get_automation: queryPolicy("rangeSummary", ["rangeBegin", "rangeEnd"]),
   sample_automation: queryPolicy("explicitBounded", ["positions"]),
   get_script_data: queryPolicy("offsetPage", ["offset", "limit"], 64),
   get_track_mixer: queryPolicy("fixed"),
@@ -260,7 +254,9 @@ function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
   const requested = new Set(["noteIndex", ...fields]);
   const available = new Set<string>();
   let matched = false;
-  const groups = Array.isArray(root.groups) ? root.groups.map(optionalRecord) : [];
+  const groups = Array.isArray(root.groups)
+    ? root.groups.map(optionalRecord)
+    : [];
   for (const owner of [root, ...groups]) {
     if (!owner || !Array.isArray(owner.notes)) continue;
     owner.notes = owner.notes.map((value) => {
@@ -278,9 +274,13 @@ function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
     });
   }
   if (available.size && !matched) {
-    throw new BridgeError("No requested note column exists on this page.", "INVALID_ARGUMENT", {
-      availableNoteFields: [...available],
-    });
+    throw new BridgeError(
+      "No requested note column exists on this page.",
+      "INVALID_ARGUMENT",
+      {
+        availableNoteFields: [...available],
+      },
+    );
   }
 }
 
@@ -301,7 +301,10 @@ function compactTrackNoteGroups(
   }
 }
 
-export function stripDiagnostics(root: JsonRecord, preserveComputedPending = false): void {
+export function stripDiagnostics(
+  root: JsonRecord,
+  preserveComputedPending = false,
+): void {
   for (const field of DIAGNOSTIC_FIELDS) {
     if (
       preserveComputedPending &&
@@ -320,14 +323,14 @@ function shouldStripDiagnostics(
 ): boolean {
   return (
     !debug &&
-    !(action === "get_phrase_context" && include?.includes("diagnostics") === true)
+    !(
+      action === "get_phrase_context" &&
+      include?.includes("diagnostics") === true
+    )
   );
 }
 
-function denseNotes(
-  root: JsonRecord,
-  mode: "auto" | "never" | "always",
-): void {
+function denseNotes(root: JsonRecord, mode: "auto" | "never" | "always"): void {
   if (!Array.isArray(root.notes)) {
     return;
   }
@@ -360,7 +363,10 @@ function denseNotes(
   root.noteFormat = "rows";
 }
 
-function projectFields(root: JsonRecord, fields: readonly string[]): JsonRecord {
+function projectFields(
+  root: JsonRecord,
+  fields: readonly string[],
+): JsonRecord {
   const projected: JsonRecord = {};
   for (const field of fields) {
     if (owns(root, field)) {
@@ -423,7 +429,8 @@ export function projectQueryResult(
   const policy = queryProjectionPolicy(action);
   if (action === "get_phrase_context") {
     projectIncludes(root, options.include);
-    if (!options.noteFields) compactPhraseNotes(root, options.include?.includes("coordinates"));
+    if (!options.noteFields)
+      compactPhraseNotes(root, options.include?.includes("coordinates"));
   }
   if (options.noteFields) {
     selectNoteFields(root, options.noteFields);
@@ -455,9 +462,7 @@ export function projectQueryResult(
   const json = JSON.stringify(budgetProjection);
   const responseCharacters = json.length;
   const responseBytes = Buffer.byteLength(json, "utf8");
-  const budgetClass = options.explicitlyScoped
-    ? "explicitScope"
-    : "ordinary";
+  const budgetClass = options.explicitlyScoped ? "explicitScope" : "ordinary";
   const budgetExceeded =
     responseCharacters > ORDINARY_QUERY_RESPONSE_BUDGET_CHARACTERS ||
     responseBytes > ORDINARY_QUERY_RESPONSE_BUDGET_BYTES;
@@ -498,7 +503,12 @@ export function enforceQueryResponseBudget(
         requiredAction: "request_narrower_query_scope",
         ...(policy.defaultLimit === undefined
           ? {}
-          : { suggestedMaximumLimit: Math.max(1, Math.floor(policy.defaultLimit / 2)) }),
+          : {
+              suggestedMaximumLimit: Math.max(
+                1,
+                Math.floor(policy.defaultLimit / 2),
+              ),
+            }),
       },
     );
   }
@@ -582,24 +592,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
   Record<string, QueryProjectionDefinition>
 > = {
   get_track_mixer: flatProjectionDefinition(
-    [
-      "trackIndex",
-      "trackName",
-      "gainDecibel",
-      "pan",
-      "muted",
-      "solo",
-      "fx",
-    ],
-    [
-      "trackIndex",
-      "trackName",
-      "gainDecibel",
-      "pan",
-      "muted",
-      "solo",
-      "fx",
-    ],
+    ["trackIndex", "trackName", "gainDecibel", "pan", "muted", "solo", "fx"],
+    ["trackIndex", "trackName", "gainDecibel", "pan", "muted", "solo", "fx"],
     ["trackFingerprint", "fingerprint", "referenceFingerprint"],
   ),
   get_group_voice: flatProjectionDefinition(
@@ -618,18 +612,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
     ["groupUuid", "referenceFingerprint", "fingerprint"],
   ),
   list_tracks: collectionProjectionDefinition(
-    [
-      "trackCount",
-      "returnedTrackOffset",
-      "returnedTrackCount",
-      "tracks",
-    ],
-    [
-      "trackCount",
-      "returnedTrackOffset",
-      "returnedTrackCount",
-      "tracks",
-    ],
+    ["trackCount", "returnedTrackOffset", "returnedTrackCount", "tracks"],
+    ["trackCount", "returnedTrackOffset", "returnedTrackCount", "tracks"],
     [],
     "tracks",
     [
@@ -653,18 +637,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
     ],
   ),
   list_note_groups: collectionProjectionDefinition(
-    [
-      "groupCount",
-      "returnedGroupOffset",
-      "returnedGroupCount",
-      "groups",
-    ],
-    [
-      "groupCount",
-      "returnedGroupOffset",
-      "returnedGroupCount",
-      "groups",
-    ],
+    ["groupCount", "returnedGroupOffset", "returnedGroupCount", "groups"],
+    ["groupCount", "returnedGroupOffset", "returnedGroupCount", "groups"],
     [],
     "groups",
     [
@@ -745,7 +719,9 @@ function projectCollection(
   const sourceItems = source[definition.collectionField];
   const publicItems = publicProjection[definition.collectionField];
   if (!Array.isArray(sourceItems)) {
-    if (Object.prototype.hasOwnProperty.call(source, definition.collectionField)) {
+    if (
+      Object.prototype.hasOwnProperty.call(source, definition.collectionField)
+    ) {
       candidate[definition.collectionField] = sourceItems;
     }
     return candidate;

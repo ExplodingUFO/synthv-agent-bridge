@@ -20,7 +20,9 @@ import { createServer } from "../src/server.js";
 type Json = Record<string, unknown>;
 
 const changed = { changedCount: 1, undoRecordCount: 1, verified: true };
-const tracks = { tracks: [{ trackIndex: 1, trackFingerprint: "private-fingerprint" }] };
+const tracks = {
+  tracks: [{ trackIndex: 1, trackFingerprint: "private-fingerprint" }],
+};
 
 async function publish(file: string, value: unknown) {
   const temporary = file + randomUUID();
@@ -39,11 +41,19 @@ async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
     SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: String(timeout),
   });
   const { paths } = config;
-  const status = (sessionToken: string, extra: Json = {}) => publish(paths.statusFile, {
-    protocolVersion: 3, state: "running", updatedAtEpochMs: Date.now(),
-    bridgeVersion: "test", executorBuildId: EXECUTOR_BUILD_ID, host: {},
-    projectFile: "private-project", ipcDirectory: directory, sessionToken, ...extra,
-  });
+  const status = (sessionToken: string, extra: Json = {}) =>
+    publish(paths.statusFile, {
+      protocolVersion: 3,
+      state: "running",
+      updatedAtEpochMs: Date.now(),
+      bridgeVersion: "test",
+      executorBuildId: EXECUTOR_BUILD_ID,
+      host: {},
+      projectFile: "private-project",
+      ipcDirectory: directory,
+      sessionToken,
+      ...extra,
+    });
   await status("A");
   const client = new Client({ name: "lifecycle-test", version: "1" });
   const server = createServer(config);
@@ -66,9 +76,16 @@ async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
       try {
         await fs.rename(paths.requestFile, paths.processingFile);
         const raw = await fs.readFile(paths.processingFile, "utf8");
-        return { ...parseBridgeRequest(JSON.parse(raw)), bytes: Buffer.byteLength(raw) };
+        return {
+          ...parseBridgeRequest(JSON.parse(raw)),
+          bytes: Buffer.byteLength(raw),
+        };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || Date.now() >= end) throw error;
+        if (
+          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+          Date.now() >= end
+        )
+          throw error;
         await delay(3);
       }
     }
@@ -76,18 +93,31 @@ async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
 
   async function reply(request: BridgeRequest, result: Json) {
     const bytes = await publish(paths.responseFile, {
-      v: 3, id: request.requestId, t: request.traceId, b: EXECUTOR_BUILD_ID, r: result,
+      v: 3,
+      id: request.requestId,
+      t: request.traceId,
+      b: EXECUTOR_BUILD_ID,
+      r: result,
     });
     await fs.rm(paths.processingFile, { force: true });
     return bytes;
   }
 
   return {
-    config, client, paths, status, claim, reply, call,
-    query: () => call("sv_query", { action: "list_tracks", contextMode: "writeIntent" }),
-    add: () => call("sv_command", { action: "add_track", args: { name: "合成🎤" } }),
+    config,
+    client,
+    paths,
+    status,
+    claim,
+    reply,
+    call,
+    query: () =>
+      call("sv_query", { action: "list_tracks", contextMode: "writeIntent" }),
+    add: () =>
+      call("sv_command", { action: "add_track", args: { name: "合成🎤" } }),
     receipt: async (traceId: string) =>
-      (await call("sv_status", { operation: "receipt", traceId })).receipt as Json,
+      (await call("sv_status", { operation: "receipt", traceId }))
+        .receipt as Json,
   };
 }
 
@@ -106,7 +136,9 @@ test("a session switch rejects a queued write and prevents a late read minting c
   const old = await f.claim();
   assert.equal(old.expectedSessionToken, "A");
   const write = f.call("sv_command", {
-    action: "set_track_mixer", contextId, args: { muted: true },
+    action: "set_track_mixer",
+    contextId,
+    args: { muted: true },
   });
   await delay(40);
   await f.status("B");
@@ -154,7 +186,9 @@ test("losing and regaining the same token cannot revive a pending write", async 
 test("stopped, stale, unidentified, and old-protocol executors cannot accept commands", async (t) => {
   const f = await fixture(t);
   for (const [token, extra] of [
-    ["A", { state: "stopped" }], ["A", { updatedAtEpochMs: 1 }], ["", {}],
+    ["A", { state: "stopped" }],
+    ["A", { updatedAtEpochMs: 1 }],
+    ["", {}],
   ] as const) {
     await f.status(token, extra);
     const status = await f.call("sv_status", { operation: "bridge" });
@@ -168,9 +202,12 @@ test("stopped, stale, unidentified, and old-protocol executors cannot accept com
     await f.status("A");
     const read = f.query();
     const request = await f.claim();
-    await publish(f.paths.responseFile, version === 1
-      ? { protocolVersion: 1, requestId: request.requestId }
-      : { v: 2, id: request.requestId });
+    await publish(
+      f.paths.responseFile,
+      version === 1
+        ? { protocolVersion: 1, requestId: request.requestId }
+        : { v: 2, id: request.requestId },
+    );
     await fs.rm(f.paths.processingFile, { force: true });
     assert.equal(code(await read), "PROTOCOL_MISMATCH");
   }
@@ -184,9 +221,15 @@ test("cancellation while queued leaves the active MCP read and later requests in
   const controller = new AbortController();
   // In-memory SDK transport preserves the caller's async context.
   const pending = runWithIpcRequest(controller.signal, () =>
-    f.client.callTool({
-      name: "sv_command", arguments: { action: "add_track", args: { name: "Cancelled" } },
-    }, undefined, { signal: controller.signal }));
+    f.client.callTool(
+      {
+        name: "sv_command",
+        arguments: { action: "add_track", args: { name: "Cancelled" } },
+      },
+      undefined,
+      { signal: controller.signal },
+    ),
+  );
   await delay(40);
   controller.abort();
   await assert.rejects(pending);
@@ -228,14 +271,19 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
   assert.equal(failure.undoRequired, null);
   assert.equal(failure.retry, "check_receipt_then_query");
   assert.deepEqual(failure.recovery, {
-    tool: "sv_status", arguments: { operation: "receipt", traceId: request.traceId },
+    tool: "sv_status",
+    arguments: { operation: "receipt", traceId: request.traceId },
   });
   assert.doesNotMatch(JSON.stringify(failure), /private-project|sv-ipc-|合成/u);
   assert.equal((await f.receipt(request.traceId)).state, "claimed");
   await fs.utimes(f.paths.processingFile, 1, 1);
   assert.equal(code(await f.add()), "BRIDGE_BUSY");
   await publish(f.paths.responseFile, {
-    v: 3, id: request.requestId, t: "other-trace", b: EXECUTOR_BUILD_ID, r: changed,
+    v: 3,
+    id: request.requestId,
+    t: "other-trace",
+    b: EXECUTOR_BUILD_ID,
+    r: changed,
   });
   assert.equal((await f.receipt(request.traceId)).outcome, "unknown");
   await f.reply(request, { ...changed, lyrics: "secret" });
@@ -243,8 +291,13 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
   await f.reply(await f.claim(), tracks);
   await next;
   assert.deepEqual(await f.receipt(request.traceId), {
-    traceId: request.traceId, action: "add_track", state: "completed",
-    outcome: "changed", verified: true, changedCount: 1, undoRecords: 1,
+    traceId: request.traceId,
+    action: "add_track",
+    state: "completed",
+    outcome: "changed",
+    verified: true,
+    changedCount: 1,
+    undoRecords: 1,
   });
 });
 
@@ -253,7 +306,11 @@ test("receipt lookup can recover a late no-op without consuming the response fil
   const pending = f.add();
   const request = await f.claim();
   await pending;
-  await f.reply(request, { verified: true, changedCount: 0, undoRecordCount: 0 });
+  await f.reply(request, {
+    verified: true,
+    changedCount: 0,
+    undoRecordCount: 0,
+  });
   assert.equal((await f.receipt(request.traceId)).outcome, "alreadySatisfied");
   await fs.access(f.paths.responseFile);
   assert.equal((await f.receipt("unknown-trace")).state, "notFound");
@@ -272,22 +329,35 @@ test("cancelling a claimed write preserves ownership and later partial-write evi
   const f = await fixture(t);
   const ipc = new FileIpcClient(f.config);
   const controller = new AbortController();
-  const pending = runWithIpcRequest(controller.signal, () => ipc.send("add_track"));
+  const pending = runWithIpcRequest(controller.signal, () =>
+    ipc.send("add_track"),
+  );
   const request = await f.claim();
   controller.abort();
   await assert.rejects(pending, {
     code: "BRIDGE_CANCELLED",
     details: {
-      action: "add_track", traceId: request.traceId, delivery: "claimed",
-      outcomeUnknown: true, failurePhase: "ipcClaimed",
+      action: "add_track",
+      traceId: request.traceId,
+      delivery: "claimed",
+      outcomeUnknown: true,
+      failurePhase: "ipcClaimed",
     },
   });
   await fs.access(f.paths.processingFile);
   await publish(f.paths.responseFile, {
-    v: 3, id: request.requestId, t: request.traceId, b: EXECUTOR_BUILD_ID,
+    v: 3,
+    id: request.requestId,
+    t: request.traceId,
+    b: EXECUTOR_BUILD_ID,
     e: {
-      code: "HOST_POSTCONDITION_FAILED", message: "private details",
-      details: { partialWritePossible: true, undoRequired: true, notes: ["private"] },
+      code: "HOST_POSTCONDITION_FAILED",
+      message: "private details",
+      details: {
+        partialWritePossible: true,
+        undoRequired: true,
+        notes: ["private"],
+      },
     },
   });
   const receipt = await f.receipt(request.traceId);
@@ -301,16 +371,24 @@ test("debug trace counts actual UTF-8 bytes only for the correlated exchange", a
   const write = f.add();
   const request = await f.claim();
   await publish(f.paths.responseFile, {
-    v: 3, id: "unrelated-request", t: request.traceId, b: EXECUTOR_BUILD_ID,
-    m: { stages: [{ stage: "unrelated", durationMs: 9 }], totalMs: 9 }, r: {},
+    v: 3,
+    id: "unrelated-request",
+    t: request.traceId,
+    b: EXECUTOR_BUILD_ID,
+    m: { stages: [{ stage: "unrelated", durationMs: 9 }], totalMs: 9 },
+    r: {},
   });
   await delay(30);
   const bytes = await f.reply(request, { ...changed, label: "中文声部" });
   assert.equal((await write).outcome, "changed");
   const diagnostics = await f.call("sv_status", {
-    operation: "diagnostics", level: "debug", traceId: request.traceId,
+    operation: "diagnostics",
+    level: "debug",
+    traceId: request.traceId,
   });
-  const [{ stages }] = (diagnostics.observability as Json).traces as [{ stages: Json[] }];
+  const [{ stages }] = (diagnostics.observability as Json).traces as [
+    { stages: Json[] },
+  ];
   function metadata(stage: string) {
     const entries = stages.filter((s) => s.stage === stage);
     assert.equal(entries.length, 1);
@@ -318,7 +396,10 @@ test("debug trace counts actual UTF-8 bytes only for the correlated exchange", a
   }
   assert.equal(metadata("ipcPublished").requestBytes, request.bytes);
   assert.equal(metadata("ipcResponded").responseBytes, bytes);
-  assert.equal(stages.some((entry) => entry.stage === "luaUnrelated"), false);
+  assert.equal(
+    stages.some((entry) => entry.stage === "luaUnrelated"),
+    false,
+  );
 });
 
 test("Lua refuses an old session before resolving or mutating the project", async (t) => {
@@ -360,26 +441,47 @@ test("Lua refuses an old session before resolving or mutating the project", asyn
 
 test("local permissions bind destinations, limit concurrent commands and allow preview with no budget", async (t) => {
   const f = await fixture(t, 2000, {
-    actions: ["list_tracks", "set_track_mixer"], maxWrites: 1, writeTargets: [{ trackIndex: 1 }],
+    actions: ["list_tracks", "set_track_mixer"],
+    maxWrites: 1,
+    writeTargets: [{ trackIndex: 1 }],
   });
   assert.equal(code(await f.add()), "ACCESS_DENIED");
-  assert.equal(code(await f.call("sv_ui", { action: "host_clipboard", args: { operation: "read" } })), "ACCESS_DENIED");
-  assert.equal(code(await f.call("sv_status", { operation: "reload" })), "ACCESS_DENIED");
+  assert.equal(
+    code(
+      await f.call("sv_ui", {
+        action: "host_clipboard",
+        args: { operation: "read" },
+      }),
+    ),
+    "ACCESS_DENIED",
+  );
+  assert.equal(
+    code(await f.call("sv_status", { operation: "reload" })),
+    "ACCESS_DENIED",
+  );
   const reading = f.query();
-  await f.reply(await f.claim(), { tracks: [
-    ...tracks.tracks, { trackIndex: 2, trackFingerprint: "other" },
-  ] });
+  await f.reply(await f.claim(), {
+    tracks: [...tracks.tracks, { trackIndex: 2, trackFingerprint: "other" }],
+  });
   const result = (await reading).tracks as Json[];
   const id = result[0]!.contextId;
   const summary = await f.call("sv_describe", { contextId: id });
   assert.equal((summary.context as Json).trackIndex, 1);
   assert.doesNotMatch(JSON.stringify(summary), /private-fingerprint/);
-  const command = (contextId = id, preview = false) => f.call("sv_command", {
-    action: "set_track_mixer", args: { muted: true }, contextId, preview,
-  });
+  const command = (contextId = id, preview = false) =>
+    f.call("sv_command", {
+      action: "set_track_mixer",
+      args: { muted: true },
+      contextId,
+      preview,
+    });
   assert.equal(code(await command(result[1]!.contextId)), "ACCESS_DENIED");
   const noop = command();
-  await f.reply(await f.claim(), { changedCount: 0, verified: true, undoRecordCount: 0 });
+  await f.reply(await f.claim(), {
+    changedCount: 0,
+    verified: true,
+    undoRecordCount: 0,
+  });
   assert.equal((await noop).outcome, "alreadySatisfied");
   const busy = command();
   const req = await f.claim();
@@ -393,7 +495,11 @@ test("local permissions bind destinations, limit concurrent commands and allow p
   const plan = command(id, true);
   const preview = await f.claim();
   assert.equal(preview.payload._preview, true);
-  await f.reply(preview, { preview: true, wouldChange: true, undoRecordCount: 0 });
+  await f.reply(preview, {
+    preview: true,
+    wouldChange: true,
+    undoRecordCount: 0,
+  });
   assert.equal((await plan).outcome, "preview");
 });
 
@@ -414,7 +520,10 @@ test("stopWrites cancels a queued command and leaves the read channel available"
 });
 
 test("local configuration cannot silently broaden access or follow a different session", async (t) => {
-  assert.throws(() => loadConfig({ SYNTHV_AGENT_BRIDGE_POLICY: '{"maxWrite":1}' }), /POLICY/);
+  assert.throws(
+    () => loadConfig({ SYNTHV_AGENT_BRIDGE_POLICY: '{"maxWrite":1}' }),
+    /POLICY/,
+  );
   const f = await fixture(t, 1500, { maxWrites: 3 });
   await f.call("sv_status", {});
   await f.status("B");
@@ -432,9 +541,14 @@ test("write duration expires without a round trip to the editor", async (t) => {
 
 test("waiting for selection releases the writer and observes a completed drag", async (t) => {
   const f = await fixture(t);
-  const wait = f.call("sv_ui", { action: "get_selection", args: {
-    summary: true, sinceRevision: 7, waitMs: 1000,
-  } });
+  const wait = f.call("sv_ui", {
+    action: "get_selection",
+    args: {
+      summary: true,
+      sinceRevision: 7,
+      waitMs: 1000,
+    },
+  });
   const response = { selectionChanged: false, selectionRevision: 7 };
   const start = await f.claim();
   assert.equal(start.action, "get_selection");

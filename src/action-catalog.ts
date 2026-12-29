@@ -99,7 +99,8 @@ export function describeActionTool(
     }
   }
   if (expansion?.libraryLocator) {
-    for (const field of ["libraryIndex", "groupUuid", "expectedFingerprint"]) supplied.add(field);
+    for (const field of ["libraryIndex", "groupUuid", "expectedFingerprint"])
+      supplied.add(field);
   }
 
   if (
@@ -175,8 +176,17 @@ export function describeActionTool(
         }
       : {}),
     ...(policy?.expectedEffectPolicy === "observableStateOnly"
-      ? { verificationScope: "takeCountAndTrackedIds", supportsMustChange: false } : {}),
-    ...(policy && writes ? { affects: policy.targetAggregates, preview: stability?.availability !== "experimentalDisabled" } : {}),
+      ? {
+          verificationScope: "takeCountAndTrackedIds",
+          supportsMustChange: false,
+        }
+      : {}),
+    ...(policy && writes
+      ? {
+          affects: policy.targetAggregates,
+          preview: stability?.availability !== "experimentalDisabled",
+        }
+      : {}),
     ...(stability ? { stability } : {}),
   };
 }

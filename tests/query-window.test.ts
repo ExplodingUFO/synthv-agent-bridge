@@ -51,7 +51,10 @@ test("a reference cursor keeps its full group window even when the byte budget i
     page: { offset: 0, limit: 40, nextOffset: 40 },
     referencePage: { offset: 64, limit: 64, nextOffset: 128 },
   };
-  assert.ok(Buffer.byteLength(JSON.stringify(page)) > V3_PERFORMANCE_BUDGETS.ordinaryQueryBytes);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(page)) >
+      V3_PERFORMANCE_BUDGETS.ordinaryQueryBytes,
+  );
   const original = structuredClone(page);
   fitListWindow("list_note_groups", page);
   assert.deepEqual(page, original);

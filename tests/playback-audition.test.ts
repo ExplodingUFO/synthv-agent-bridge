@@ -22,7 +22,8 @@ test("sv_describe exposes audition and its restore handle on playback", async (t
   await server.connect(a);
   await client.connect(b);
   const result = await client.callTool({
-    name: "sv_describe", arguments: { action: "playback" },
+    name: "sv_describe",
+    arguments: { action: "playback" },
   });
   const text = (result.content as { text: string }[])[0]!.text;
   const { inputSchema, description } = JSON.parse(text).actions[0];
@@ -49,7 +50,9 @@ test("audition restores observed playback once and yields to interference and se
       SYNTHV_AGENT_BRIDGE_DIR: dir,
       BRIDGE_SCRIPT: resolve("synthv/SynthVAgentBridge.lua"),
     },
-    input: harness.slice(0, end) + `
+    input:
+      harness.slice(0, end) +
+      `
 local window = '{"operation":"audition","timeSeconds":1,"endSeconds":2}'
 local function start()
     local response = call("playback", window)

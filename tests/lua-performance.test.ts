@@ -9,7 +9,12 @@ for (const suite of ["collections", "ranges", "edits"]) {
   test(`Lua host-call budgets and correctness for ${suite}`, (context) => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "synthv-lua-perf-"));
     try {
-      for (const lua of [process.env.SYNTHV_AGENT_LUA54, "lua54", "lua5.4", "lua"]) {
+      for (const lua of [
+        process.env.SYNTHV_AGENT_LUA54,
+        "lua54",
+        "lua5.4",
+        "lua",
+      ]) {
         if (!lua) continue;
         const run = spawnSync(lua, ["scripts/mock-synthv-smoke.lua", suite], {
           encoding: "utf8",
@@ -19,7 +24,9 @@ for (const suite of ["collections", "ranges", "edits"]) {
             BRIDGE_SCRIPT: path.resolve("tests/lua-performance.lua"),
           },
         });
-        if ((run.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+        if (
+          (run.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+        ) {
           continue;
         }
         assert.ifError(run.error);
