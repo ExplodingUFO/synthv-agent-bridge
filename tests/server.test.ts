@@ -33,7 +33,7 @@ test("every protocol action has exactly one internal action definition", async (
     "utf8",
   );
   const registered = [
-    ...compiledServer.matchAll(/server\.registerTool\(\s*"([^"]+)"/g),
+    ...compiledServer.matchAll(/actions\.define\(\s*"([^"]+)"/g),
   ].map((match) => match[1]);
 
   assert.equal(new Set(registered).size, registered.length);

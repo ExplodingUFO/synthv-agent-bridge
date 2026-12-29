@@ -1,7 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ActionRegistry } from "./action-registry.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import path from "node:path";
 import * as z from "zod/v4";
 
@@ -671,38 +670,6 @@ function asScoreBridgeError(error: unknown): unknown {
     : error;
 }
 
-function jsonToolResult(value: unknown): CallToolResult {
-  return {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(value),
-      },
-    ],
-  };
-}
-
-function errorToolResult(error: unknown): CallToolResult {
-  const publicError = toPublicError(error);
-  return {
-    isError: true,
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify({ ok: false, error: publicError }),
-      },
-    ],
-  };
-}
-
-async function runTool(operation: () => Promise<unknown>): Promise<CallToolResult> {
-  try {
-    return jsonToolResult(await operation());
-  } catch (error) {
-    return errorToolResult(error);
-  }
-}
-
 export function createServer(config: BridgeConfig): McpServer {
   const client = new FileIpcClient(config);
   const guardTokens = new GuardTokenStore();
@@ -718,24 +685,7 @@ export function createServer(config: BridgeConfig): McpServer {
         "Use sv_describe for unfamiliar capabilities. Query only the intended target with contextMode=writeIntent before sv_command. Indices are 1-based. Guards remain private, shared Group content fails closed, and one logical command uses one SynthV Undo boundary. sv_review reports the optional Sidebar runtime status.",
     },
   );
-  const actionTools = new Map<string, RegisteredTool>();
-  const registerPublicTool = server.registerTool.bind(server);
-  server.registerTool = ((
-    name: string,
-    toolConfig: unknown,
-    handler: unknown,
-  ) => {
-    const registered = (
-      registerPublicTool as unknown as (
-        toolName: string,
-        configValue: unknown,
-        callback: unknown,
-      ) => RegisteredTool
-    )(name, toolConfig, handler);
-    actionTools.set(name, registered);
-    registered.disable();
-    return registered;
-  }) as McpServer["registerTool"];
+  const actions = new ActionRegistry();
   sidebar.start();
   server.server.onclose = () => {
     void sidebar.stop();
@@ -763,57 +713,57 @@ export function createServer(config: BridgeConfig): McpServer {
     return closePromise;
   };
 
-  server.registerTool(
+  actions.define(
     "bridge_status",
     {
       title: "SynthV Bridge Status",
       description:
         "Check whether the in-editor SynthV bridge script is running and whether its heartbeat is fresh.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async () => jsonToolResult(await client.getStatus()),
+    async () => client.getStatus(),
   );
 
-  server.registerTool(
+  actions.define(
     "sidebar_status",
     {
       title: "Inspect SynthV Sidebar Status",
       description:
         "Read the MCP heartbeat and optional native side-panel runtime status.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async () => runTool(async () => sidebar.getStatus()),
+    async () => sidebar.getStatus(),
   );
 
-  server.registerTool(
+  actions.define(
     "ping",
     {
       title: "Ping SynthV",
       description: "Round-trip a request through the SynthV in-editor script.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async () => runTool(async () => client.send("ping")),
+    async () => client.send("ping"),
   );
 
-  server.registerTool(
+  actions.define(
     "reload_bridge",
     {
       title: "Reload SynthV Bridge",
       description:
         "Hot-reload the installed Bridge Lua file inside the current SynthV script session without UI automation. The response is written before the old polling loop hands control to the reloaded script.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -821,34 +771,34 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async () => runTool(async () => client.send("reload_bridge", {})),
+    async () => client.send("reload_bridge", {}),
   );
 
-  server.registerTool(
+  actions.define(
     "get_host_info",
     {
       title: "Get SynthV Host Info",
       description:
         "Read the running SynthV host version, OS, language, project file name, and bridge IPC location.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async () => runTool(async () => client.send("get_host_info")),
+    async () => client.send("get_host_info"),
   );
 
-  server.registerTool(
+  actions.define(
     "host_clipboard",
     {
       title: "Use SynthV Host Clipboard",
       description:
         "Read text from or write text to the system clipboard through SynthV's official host API.",
-      inputSchema: {
+      inputSchema: z.object({
         operation: z.enum(["read", "write"]),
         text: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -856,146 +806,145 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("host_clipboard", input)),
+      client.send("host_clipboard", input),
   );
 
-  server.registerTool(
+  actions.define(
     "show_dialog",
     {
       title: "Show SynthV Dialog",
       description:
         "Show an official SynthV message, input, confirmation, or custom form dialog and return the user's response.",
-      inputSchema: {
+      inputSchema: z.object({
         kind: z.enum(["message", "input", "okCancel", "yesNoCancel", "custom"]),
         title: z.string().max(500).optional(),
         message: z.string().max(10000).optional(),
         defaultText: z.string().max(10000).optional(),
         form: z.record(z.string(), z.unknown()).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("show_dialog", input)),
+    async (input) => client.send("show_dialog", input),
   );
 
-  server.registerTool(
+  actions.define(
     "convert_pitch",
     {
       title: "Convert SynthV Pitch",
       description:
         "Convert exactly one MIDI pitch or frequency value and report the corresponding value and keyboard-key type.",
-      inputSchema: {
+      inputSchema: z.object({
         pitch: z.number().finite().optional(),
         frequency: z.number().finite().positive().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("convert_pitch", input)),
+    async (input) => client.send("convert_pitch", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_project_info",
     {
       title: "Get SynthV Project",
       description:
         "Get current project metadata, timing constants, playback status, and current editor location.",
-      inputSchema: {},
+      inputSchema: z.object({}),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async () => runTool(async () => client.send("get_project_info")),
+    async () => client.send("get_project_info"),
   );
 
-  server.registerTool(
+  actions.define(
     "inspect_score_file",
     {
       title: "Inspect Local MusicXML or MIDI",
       description:
         "Read one explicitly supplied local MusicXML (.xml, .musicxml, or .mxl) or SMF MIDI (.mid or .midi) file without editing SynthV. Returns a SHA-256 file guard, 1-based selectable parts/voices/staves or tracks/channels, and a bounded monophonic note preview. URLs and .svp files are rejected; XML entities are never resolved.",
-      inputSchema: {
+      inputSchema: z.object({
         ...localScoreReadShape,
         ...localScoreSelectionShape,
         ...localScoreConversionShape,
         previewNoteLimit: z.number().int().min(1).max(512).default(64),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
+    async (input) => {
+      try {
+        const snapshot = await readLocalScoreSnapshot(input.filePath, {
+          maxFileBytes: input.maxFileBytes,
+        });
+        const inspection = inspectScoreSnapshot(snapshot, {
+          onsetBlickOffset: input.onsetBlickOffset,
+        });
+        let selectedPreview: Record<string, unknown> | undefined;
+        let previewError: ReturnType<typeof toPublicError> | undefined;
         try {
-          const snapshot = await readLocalScoreSnapshot(input.filePath, {
-            maxFileBytes: input.maxFileBytes,
-          });
-          const inspection = inspectScoreSnapshot(snapshot, {
-            onsetBlickOffset: input.onsetBlickOffset,
-          });
-          let selectedPreview: Record<string, unknown> | undefined;
-          let previewError: ReturnType<typeof toPublicError> | undefined;
-          try {
-            const selection = scoreSelection(inspection, input, false);
-            const imported = importScoreSnapshotMonophonic(
-              snapshot,
-              selection,
-              snapshot.fileFingerprint,
-              {
-                onsetBlickOffset: input.onsetBlickOffset,
-                transposeSemitones: input.transposeSemitones,
-                defaultLyric: input.defaultLyric,
-              },
-            );
-            selectedPreview = compactScoreImport(
-              imported,
-              input.previewNoteLimit,
-            );
-          } catch (error) {
-            previewError = toPublicError(asScoreBridgeError(error));
-          }
-          return {
-            ...inspection,
-            writesProject: false,
-            sourceTempoAppliedToProject: false,
-            ...(selectedPreview === undefined ? {} : { selectedPreview }),
-            ...(previewError === undefined ? {} : { previewError }),
-          };
+          const selection = scoreSelection(inspection, input, false);
+          const imported = importScoreSnapshotMonophonic(
+            snapshot,
+            selection,
+            snapshot.fileFingerprint,
+            {
+              onsetBlickOffset: input.onsetBlickOffset,
+              transposeSemitones: input.transposeSemitones,
+              defaultLyric: input.defaultLyric,
+            },
+          );
+          selectedPreview = compactScoreImport(
+            imported,
+            input.previewNoteLimit,
+          );
         } catch (error) {
-          throw asScoreBridgeError(error);
+          previewError = toPublicError(asScoreBridgeError(error));
         }
-      }),
+        return {
+          ...inspection,
+          writesProject: false,
+          sourceTempoAppliedToProject: false,
+          ...(selectedPreview === undefined ? {} : { selectedPreview }),
+          ...(previewError === undefined ? {} : { previewError }),
+        };
+      } catch (error) {
+        throw asScoreBridgeError(error);
+      }
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "get_time_axis",
     {
       title: "Get SynthV Time Axis",
       description:
         "Read bounded tempo and time-signature pages plus a full-state fingerprint for safe time-axis edits.",
-      inputSchema: {
+      inputSchema: z.object({
         tempoOffset: z.number().int().min(0).default(0),
         tempoLimit: z.number().int().min(1).max(1000).default(128),
         measureOffset: z.number().int().min(0).default(0),
         measureLimit: z.number().int().min(1).max(1000).default(128),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_time_axis", input)),
+      client.send("get_time_axis", input),
   );
 
-  server.registerTool(
+  actions.define(
     "convert_time",
     {
       title: "Convert SynthV Time",
@@ -1007,10 +956,10 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("convert_time", input)),
+    async (input) => client.send("convert_time", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_time_axis",
     {
       title: "Edit SynthV Time Axis",
@@ -1024,57 +973,57 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("set_time_axis", input)),
+    async (input) => client.send("set_time_axis", input),
   );
 
-  server.registerTool(
+  actions.define(
     "list_tracks",
     {
       title: "List SynthV Tracks",
       description:
         "List a bounded page of tracks with 1-based storage indices, display order, group counts, note counts, and mixer state.",
-      inputSchema: {
+      inputSchema: z.object({
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(128),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("list_tracks", input)),
+    async (input) => client.send("list_tracks", input),
   );
 
-  server.registerTool(
+  actions.define(
     "list_note_groups",
     {
       title: "List SynthV Note-Group Library",
       description:
         "List a bounded page of reusable note groups with UUIDs, fingerprints, note counts, pitch-control counts, and reference counts.",
-      inputSchema: {
+      inputSchema: z.object({
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(128),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("list_note_groups", input)),
+      client.send("list_note_groups", input),
   );
 
-  server.registerTool(
+  actions.define(
     "create_note_group",
     {
       title: "Create SynthV Library Note Group",
       description:
         "Create a reusable note group in the project library, optionally populated with notes, as one undo record.",
-      inputSchema: {
+      inputSchema: z.object({
         name: z.string().min(1).max(200).default("New Group"),
         suggestedIndex: indexSchema.optional(),
         notes: z.array(noteCreateSchema).max(512).default([]),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1083,22 +1032,22 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("create_note_group", input)),
+      client.send("create_note_group", input),
   );
 
-  server.registerTool(
+  actions.define(
     "clone_note_group",
     {
       title: "Clone SynthV Note Group",
       description:
         "Deep-clone either a track group or a library group into the reusable note-group library.",
-      inputSchema: {
+      inputSchema: z.object({
         ...libraryGroupLocatorShape,
         trackIndex: indexSchema.optional(),
         groupIndex: indexSchema.optional(),
         name: z.string().min(1).max(200).optional(),
         suggestedIndex: indexSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1107,16 +1056,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("clone_note_group", input)),
+      client.send("clone_note_group", input),
   );
 
-  server.registerTool(
+  actions.define(
     "delete_note_group",
     {
       title: "Delete SynthV Library Note Group",
       description:
         "Delete one fingerprint-verified library group and all references that point to it.",
-      inputSchema: libraryGroupLocatorShape,
+      inputSchema: z.object(libraryGroupLocatorShape),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1125,16 +1074,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("delete_note_group", input)),
+      client.send("delete_note_group", input),
   );
 
-  server.registerTool(
+  actions.define(
     "add_group_reference",
     {
       title: "Add SynthV Group Reference",
       description:
         "Place a reusable library group on a track with timing, transpose, mute, visible range, and voice settings.",
-      inputSchema: {
+      inputSchema: z.object({
         ...trackGuardShape,
         targetGroupUuid: groupUuidSchema.optional(),
         targetLibraryIndex: indexSchema.optional(),
@@ -1146,7 +1095,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .object({ onset: blickSchema, duration: durationSchema })
           .optional(),
         voice: z.record(z.string(), z.unknown()).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1155,16 +1104,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("add_group_reference", input)),
+      client.send("add_group_reference", input),
   );
 
-  server.registerTool(
+  actions.define(
     "clone_group_reference",
     {
       title: "Clone SynthV Group Reference",
       description:
         "Copy a vocal Group Reference to another Track with explicit linked or isolated ownership.",
-      inputSchema: {
+      inputSchema: z.object({
         cloneIntent: z.enum(["linked", "isolated"]),
         sourceTrackIndex: indexSchema,
         sourceGroupIndex: indexSchema.default(1),
@@ -1173,7 +1122,7 @@ export function createServer(config: BridgeConfig): McpServer {
         targetTrackIndex: indexSchema,
         targetTrackFingerprint: fingerprintSchema.optional(),
         name: z.string().min(1).max(200).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1182,16 +1131,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("clone_group_reference", input)),
+      client.send("clone_group_reference", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_track_notes",
     {
       title: "Get SynthV Track Notes",
       description:
         "Read one bounded Group/note page from a track, or one explicit Group. Returns private group/note guards for safe edit/delete Contexts.",
-      inputSchema: {
+      inputSchema: z.object({
         trackIndex: indexSchema.describe("1-based track storage index."),
         groupIndex: indexSchema
           .optional()
@@ -1211,39 +1160,39 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe("Maximum Groups returned when groupIndex is omitted."),
         offset: z.number().int().min(0).default(0).describe("Number of notes to skip per group."),
         limit: z.number().int().min(1).max(5000).default(64).describe("Maximum notes returned per Group."),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_track_notes", input)),
+      client.send("get_track_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_group_voice",
     {
       title: "Get SynthV Group Voice",
       description:
         "Read one vocal group's documented voice parameters, Vocal Modes, raw host properties, experimental Unison fields, and current/selected editor context. Omit all locators to use the current piano-roll Group. This does not expose or select the singer database.",
-      inputSchema: currentOrGroupLocatorShape,
+      inputSchema: z.object(currentOrGroupLocatorShape),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_group_voice", input)),
+      client.send("get_group_voice", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_note_phoneme_data",
     {
       title: "Get SynthV Note Phoneme Data",
       description:
         "Read user phoneme overrides, phoneset and per-phoneme attributes together with computed phonemes and selection state. Prefer responseMode compact with noteIndices or startSeconds/endSeconds for tuning; compact notes return short Guard Tokens.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(64),
@@ -1286,28 +1235,27 @@ export function createServer(config: BridgeConfig): McpServer {
           .optional()
           .describe("Defaults true in full mode and false in compact mode."),
         responseMode: responseModeSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const result = await client.send("get_note_phoneme_data", input);
-        return input.responseMode === "compact"
-          ? compactPhonemeGuards(result, guardTokens)
-          : result;
-      }),
+    async (input) => {
+      const result = await client.send("get_note_phoneme_data", input);
+      return input.responseMode === "compact"
+        ? compactPhonemeGuards(result, guardTokens)
+        : result;
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "get_phrase_context",
     {
       title: "Get Compact SynthV Phrase Context",
       description:
         "Read one compact, write-ready tuning context for a selected phrase or absolute time range: notes with pitch/timing/phonemes and Guard Tokens, Group voice and Vocal Modes, automation summaries with Guard Tokens, bounded phrase diagnostics, and recommendation-only review targets. If trackIndex is omitted, the current piano-roll Group is used.",
-      inputSchema: {
+      inputSchema: z.object({
         trackIndex: indexSchema
           .optional()
           .describe(
@@ -1413,45 +1361,44 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "Optional v3 projection. Omit for the complete phrase response.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const payload = resolvePhraseCursorPayload(input, guardTokens);
-        const result = await client.send("get_phrase_context", payload);
-        return compactPhraseContextGuards(result, guardTokens);
-      }),
+    async (input) => {
+      const payload = resolvePhraseCursorPayload(input, guardTokens);
+      const result = await client.send("get_phrase_context", payload);
+      return compactPhraseContextGuards(result, guardTokens);
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "get_selection",
     {
       title: "Get SynthV Selection",
       description:
         "Get selected groups, notes, Smart Pitch controls, requested automation points, and unfinished-edit state.",
-      inputSchema: {
+      inputSchema: z.object({
         automationParameters: z.array(z.string().min(1)).max(64).default([]),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_selection", input)),
+      client.send("get_selection", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_selection",
     {
       title: "Set SynthV Selection",
       description:
         "Replace, add, remove, or clear arrangement or piano-roll selections for non-main groups, notes, Smart Pitch controls, or automation points.",
-      inputSchema: {
+      inputSchema: z.object({
         scope: z.enum(["pianoRoll", "arrangement"]).default("pianoRoll"),
         operation: z.enum(["replace", "add", "remove", "clear"]),
         kind: z.enum(["all", "groups", "notes", "pitchControls", "automationPoints"]),
@@ -1488,7 +1435,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .optional(),
         parameter: z.string().min(1).optional(),
         positions: z.array(blickSchema).max(10000).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1497,16 +1444,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("set_selection", input)),
+      client.send("set_selection", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_computed_group_data",
     {
       title: "Get Computed SynthV Group Data",
       description:
         "Read SynthV's computed phoneme/rap attributes and optionally sample the rendered pitch contour for one group. Computation may still be pending.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         includeAttributes: z.boolean().default(true),
         offset: z.number().int().min(0).default(0),
@@ -1526,25 +1473,25 @@ export function createServer(config: BridgeConfig): McpServer {
             frames: z.number().int().min(1).max(10000),
           })
           .optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_computed_group_data", input)),
+      client.send("get_computed_group_data", input),
   );
 
-  server.registerTool(
+  actions.define(
     "add_track",
     {
       title: "Add SynthV Track",
       description: "Create a vocal track with a main note group.",
-      inputSchema: {
+      inputSchema: z.object({
         name: z.string().min(1).max(200).default("New Track"),
         displayColor: displayColorSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1552,21 +1499,21 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("add_track", input)),
+    async (input) => client.send("add_track", input),
   );
 
-  server.registerTool(
+  actions.define(
     "update_track",
     {
       title: "Update SynthV Track",
       description:
         "Rename or recolor a track, or control whether it is included by the Render Panel.",
-      inputSchema: {
+      inputSchema: z.object({
         ...trackGuardShape,
         name: z.string().min(1).max(200).optional(),
         displayColor: displayColorSchema.optional(),
         bounced: z.boolean().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1574,16 +1521,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("update_track", input)),
+    async (input) => client.send("update_track", input),
   );
 
-  server.registerTool(
+  actions.define(
     "clone_track",
     {
       title: "Clone SynthV Track",
       description:
         "Create an isolated Track clone whose vocal GroupContent targets are UUID-separated. Non-main vocal Groups require explicit detachment and manual Vocal review because the official API cannot read or verify their Vocal identities.",
-      inputSchema: {
+      inputSchema: z.object({
         cloneIntent: z.enum(["isolated"]),
         ...trackGuardShape,
         name: z.string().min(1).max(200).optional(),
@@ -1597,7 +1544,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "Reject tracks with non-main vocal Groups by default. detach clones their content into independent library Groups, but their Vocal assignments must be reviewed manually.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1605,16 +1552,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("clone_track", input)),
+    async (input) => client.send("clone_track", input),
   );
 
-  server.registerTool(
+  actions.define(
     "clone_track_shell",
     {
       title: "Create Vocal Template Track",
       description:
         "Clone only a source track's host-owned main Vocal context into a new empty track. Notes, pitch controls, known automation, and every non-main Group are removed before insertion. The official API cannot reveal the Vocal database identity, so the result reports host-clone inheritance without naming the Vocal.",
-      inputSchema: {
+      inputSchema: z.object({
         cloneIntent: z.enum(["shell"]),
         ...trackGuardShape,
         name: z.string().min(1).max(200).optional(),
@@ -1627,7 +1574,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "Copy the source mixer when true; otherwise reset gain, pan, mute, and solo.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1636,16 +1583,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("clone_track_shell", input)),
+      client.send("clone_track_shell", input),
   );
 
-  server.registerTool(
+  actions.define(
     "delete_track",
     {
       title: "Delete SynthV Track",
       description:
         "Delete one fingerprint-verified track. The bridge refuses to delete the project's final track.",
-      inputSchema: trackGuardShape,
+      inputSchema: z.object(trackGuardShape),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1653,16 +1600,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("delete_track", input)),
+    async (input) => client.send("delete_track", input),
   );
 
-  server.registerTool(
+  actions.define(
     "update_group",
     {
       title: "Update SynthV Group",
       description:
         "Rename a vocal note group, set its scale, or edit a vocal/instrumental reference's mute, offset, transpose, visible range, and supported voice properties.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         referenceFingerprint: fingerprintSchema.optional(),
         name: z.string().min(1).max(200).optional(),
@@ -1686,7 +1633,7 @@ export function createServer(config: BridgeConfig): McpServer {
           })
           .optional(),
         voice: z.record(z.string(), z.unknown()).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1694,16 +1641,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("update_group", input)),
+    async (input) => client.send("update_group", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_group_voice",
     {
       title: "Set SynthV Group Voice",
       description:
         "Safely update documented group voice defaults and 0..150 Vocal Mode axes without changing the singer or voice database. The official SynthV scripting API does not expose singer identity read/assignment; the response reports this capability boundary. An empty vocalModes read means no non-default values are stored, not unsupported modes. Use exact names supplied by the user or identified from their panel screenshot, batch them in one call, and do not probe guesses. If VOCAL_MODE_NOT_FOUND is returned, ask once for the current singer's exact names. Experimental Unison fields are accepted only when the host returns and retains them.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         referenceFingerprint: fingerprintSchema.describe(
           "Latest reference fingerprint from get_group_voice or get_track_notes.",
@@ -1717,7 +1664,7 @@ export function createServer(config: BridgeConfig): McpServer {
         parameters: groupVoiceParameterChangesSchema.optional(),
         vocalModes: z.array(vocalModeChangesSchema).min(1).max(64).optional(),
         experimentalUnison: experimentalUnisonChangesSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1726,10 +1673,10 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("set_group_voice", input)),
+      client.send("set_group_voice", input),
   );
 
-  server.registerTool(
+  actions.define(
     "copy_group_voice",
     {
       title: "Copy SynthV Group Voice",
@@ -1760,16 +1707,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("copy_group_voice", input)),
+      client.send("copy_group_voice", input),
   );
 
-  server.registerTool(
+  actions.define(
     "apply_group_tuning",
     {
       title: "Apply SynthV Group Tuning Batch",
       description:
         "Prevalidate and apply one same-Group tuning pass: Group Voice/Vocal Modes, fingerprint-guarded note and phoneme edits, multiple fingerprint-guarded automation curves, and Smart Pitch controls. The Lua host validates the complete batch before creating exactly one SynthV undo record; an unexpected execution failure explicitly requires one SynthV Undo.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         summary: z.string().min(1).max(1000),
         referenceFingerprint: fingerprintSchema
@@ -1842,7 +1789,7 @@ export function createServer(config: BridgeConfig): McpServer {
             },
           )
           .optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1851,19 +1798,19 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("apply_group_tuning", input)),
+      client.send("apply_group_tuning", input),
   );
 
-  server.registerTool(
+  actions.define(
     "delete_group_reference",
     {
       title: "Delete SynthV Group Reference",
       description:
         "Remove one fingerprint-verified non-main vocal or instrumental group reference. The underlying library group is preserved.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         referenceFingerprint: fingerprintSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1872,16 +1819,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("delete_group_reference", input)),
+      client.send("delete_group_reference", input),
   );
 
-  server.registerTool(
+  actions.define(
     "import_monophonic_score",
     {
       title: "Import Local Monophonic Score",
       description:
         "Convert one inspected, rights-cleared local MusicXML or SMF MIDI lane into Group-local SynthV notes and apply it through the ordinary guarded add_notes path in exactly one undo record. The SHA-256 guard must still match; ambiguous selection, overlap/polyphony, unsafe XML, more than 512 notes, URLs, and .svp files are rejected before any project write. Source tempo is reported but never silently applied to the project.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         ...localScoreReadShape,
         ...localScoreSelectionShape,
@@ -1907,7 +1854,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .default("reject"),
         expectedReferenceCount: z.number().int().min(1).optional(),
         previewNoteLimit: z.number().int().min(1).max(512).default(64),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -1915,84 +1862,83 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        try {
-          const snapshot = await readLocalScoreSnapshot(input.filePath, {
-            maxFileBytes: input.maxFileBytes,
-          });
-          const inspection = inspectScoreSnapshot(snapshot, {
+    async (input) => {
+      try {
+        const snapshot = await readLocalScoreSnapshot(input.filePath, {
+          maxFileBytes: input.maxFileBytes,
+        });
+        const inspection = inspectScoreSnapshot(snapshot, {
+          onsetBlickOffset: input.onsetBlickOffset,
+        });
+        const selection = scoreSelection(inspection, input, true);
+        const imported = importScoreSnapshotMonophonic(
+          snapshot,
+          selection,
+          input.expectedFileFingerprint,
+          {
             onsetBlickOffset: input.onsetBlickOffset,
-          });
-          const selection = scoreSelection(inspection, input, true);
-          const imported = importScoreSnapshotMonophonic(
-            snapshot,
-            selection,
-            input.expectedFileFingerprint,
+            transposeSemitones: input.transposeSemitones,
+            defaultLyric: input.defaultLyric,
+          },
+        );
+        if (imported.notes.length > MAX_IMPORTED_SCORE_NOTES) {
+          throw new BridgeError(
+            `The selected score lane contains ${imported.notes.length} notes; SynthV imports are limited to ${MAX_IMPORTED_SCORE_NOTES} notes per undo record.`,
+            "SCORE_NOTE_LIMIT_EXCEEDED",
             {
-              onsetBlickOffset: input.onsetBlickOffset,
-              transposeSemitones: input.transposeSemitones,
-              defaultLyric: input.defaultLyric,
+              noteCount: imported.notes.length,
+              maximum: MAX_IMPORTED_SCORE_NOTES,
+              requiredAction:
+                "Select a smaller source lane or split the legal source file before importing.",
             },
           );
-          if (imported.notes.length > MAX_IMPORTED_SCORE_NOTES) {
-            throw new BridgeError(
-              `The selected score lane contains ${imported.notes.length} notes; SynthV imports are limited to ${MAX_IMPORTED_SCORE_NOTES} notes per undo record.`,
-              "SCORE_NOTE_LIMIT_EXCEEDED",
-              {
-                noteCount: imported.notes.length,
-                maximum: MAX_IMPORTED_SCORE_NOTES,
-                requiredAction:
-                  "Select a smaller source lane or split the legal source file before importing.",
-              },
-            );
-          }
-          const hostResult = await client.send("add_notes", {
-            trackIndex: input.trackIndex,
-            groupIndex: input.groupIndex,
-            ...(input.groupUuid === undefined
-              ? {}
-              : { groupUuid: input.groupUuid }),
-            notes: imported.notes,
-            grouping: input.grouping,
-            ...(input.groupName === undefined
-              ? {}
-              : { groupName: input.groupName }),
-            sharedGroupPolicy: input.sharedGroupPolicy,
-            ...(input.expectedReferenceCount === undefined
-              ? {}
-              : {
-                  expectedReferenceCount: input.expectedReferenceCount,
-                }),
-          });
-          const hostRecord =
-            typeof hostResult === "object" &&
-            hostResult !== null &&
-            !Array.isArray(hostResult)
-              ? (hostResult as Record<string, unknown>)
-              : { hostResult };
-          return {
-            ...hostRecord,
-            sourceScore: compactScoreImport(
-              imported,
-              input.previewNoteLimit,
-            ),
-            sourceTempoAppliedToProject: false,
-            undoRecordCount: 1,
-          };
-        } catch (error) {
-          throw asScoreBridgeError(error);
         }
-      }),
+        const hostResult = await client.send("add_notes", {
+          trackIndex: input.trackIndex,
+          groupIndex: input.groupIndex,
+          ...(input.groupUuid === undefined
+            ? {}
+            : { groupUuid: input.groupUuid }),
+          notes: imported.notes,
+          grouping: input.grouping,
+          ...(input.groupName === undefined
+            ? {}
+            : { groupName: input.groupName }),
+          sharedGroupPolicy: input.sharedGroupPolicy,
+          ...(input.expectedReferenceCount === undefined
+            ? {}
+            : {
+                expectedReferenceCount: input.expectedReferenceCount,
+              }),
+        });
+        const hostRecord =
+          typeof hostResult === "object" &&
+          hostResult !== null &&
+          !Array.isArray(hostResult)
+            ? (hostResult as Record<string, unknown>)
+            : { hostResult };
+        return {
+          ...hostRecord,
+          sourceScore: compactScoreImport(
+            imported,
+            input.previewNoteLimit,
+          ),
+          sourceTempoAppliedToProject: false,
+          undoRecordCount: 1,
+        };
+      } catch (error) {
+        throw asScoreBridgeError(error);
+      }
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "add_notes",
     {
       title: "Add SynthV Notes",
       description:
         "Add notes to a target group. With grouping=ensureNonMain, a main-group target is replaced by a new reusable non-main group/reference so its Voice and Vocal Modes can be edited. Onset and pitch remain target-group-local. The operation is one undo record.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         notes: z.array(noteCreateSchema).min(1).max(512),
         grouping: z
@@ -2007,7 +1953,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .max(200)
           .optional()
           .describe("Optional name for an automatically created note group."),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2015,16 +1961,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("add_notes", input)),
+    async (input) => client.send("add_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "edit_notes",
     {
       title: "Edit SynthV Notes",
       description:
         "Safely edit notes in one group. Read with sv_query contextMode=writeIntent and pass that contextId; each edit then needs only noteIndex and changes.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         edits: z
           .array(
@@ -2039,7 +1985,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "The SynthV host is fragile with large note batches: keep each call at or below 60 items. One writeIntent contextId can serve multiple batches while every targeted note guard remains fresh; query again after STALE_* or an index-shifting add/delete. The 512 ceiling is a protocol bound, not a safe batch size.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2047,20 +1993,20 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("edit_notes", input)),
+    async (input) => client.send("edit_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "transform_notes",
     {
       title: "Transform SynthV Notes",
       description:
         "Apply one explicit numeric transform to a fingerprint-guarded note batch. The Bridge performs only deterministic onset, duration, and pitch mechanics; the Agent remains responsible for choosing targets and values. With MCP v3, args.target=contextNotes expands every note from a fresh writeIntent contextId without repeating note indices.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         notes: z.array(fingerprintedNoteSchema).min(1).max(512),
         transform: noteTransformSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2069,16 +2015,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("transform_notes", input)),
+      client.send("transform_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_note_phoneme_properties",
     {
       title: "Set SynthV Note Phoneme Properties",
       description:
         "Safely edit fingerprint- or Guard-verified phoneme sequences, language/phoneset overrides, syllable timing, and per-phoneme timing/strength attributes. Compact mode returns only counts and fresh Guard Tokens.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         requireCurrentEditorGroup: z
           .boolean()
@@ -2094,7 +2040,7 @@ export function createServer(config: BridgeConfig): McpServer {
           ),
         responseMode: responseModeSchema,
         edits: z.array(guardedPhonemeEditSchema).min(1).max(512),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2102,26 +2048,25 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const payload = resolvePhonemeGuardPayload(input, guardTokens);
-        const result = await client.send(
-          "set_note_phoneme_properties",
-          payload,
-        );
-        return input.responseMode === "compact"
-          ? compactPhonemeGuards(result, guardTokens)
-          : result;
-      }),
+    async (input) => {
+      const payload = resolvePhonemeGuardPayload(input, guardTokens);
+      const result = await client.send(
+        "set_note_phoneme_properties",
+        payload,
+      );
+      return input.responseMode === "compact"
+        ? compactPhonemeGuards(result, guardTokens)
+        : result;
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "delete_notes",
     {
       title: "Delete SynthV Notes",
       description:
         "Safely delete notes in one group. Read with sv_query contextMode=writeIntent and pass that contextId; each target then needs only noteIndex.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         notes: z
           .array(
@@ -2135,7 +2080,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "The SynthV host is fragile with large note batches: keep each call at or below 60 items. One writeIntent contextId can serve multiple batches while every targeted note guard remains fresh; query again after STALE_* or an index-shifting add/delete. The 512 ceiling is a protocol bound, not a safe batch size.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2143,39 +2088,39 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("delete_notes", input)),
+    async (input) => client.send("delete_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_note_retakes",
     {
       title: "Get SynthV Note Retakes",
       description:
         "Read a note's retake count and the take IDs previously generated and tracked by this bridge.",
-      inputSchema: retakeNoteShape,
+      inputSchema: z.object(retakeNoteShape),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_note_retakes", input)),
+      client.send("get_note_retakes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "generate_note_retake",
     {
       title: "Generate SynthV Note Retake",
       description:
         "Generate a fingerprint-verified AI retake with independent duration, pitch, and timbre variation controls.",
-      inputSchema: {
+      inputSchema: z.object({
         ...retakeNoteShape,
         fingerprint: contextFilledGuardSchema,
         newDuration: z.boolean().default(true),
         newPitch: z.boolean().default(true),
         newTimbre: z.boolean().default(true),
         activate: z.boolean().default(false),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2184,20 +2129,20 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("generate_note_retake", input)),
+      client.send("generate_note_retake", input),
   );
 
-  server.registerTool(
+  actions.define(
     "activate_note_retake",
     {
       title: "Activate SynthV Note Retake",
       description:
         "Activate the default take or a take ID generated and tracked by this bridge.",
-      inputSchema: {
+      inputSchema: z.object({
         ...retakeNoteShape,
         fingerprint: contextFilledGuardSchema,
         takeId: z.number().int().min(0),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2206,20 +2151,20 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("activate_note_retake", input)),
+      client.send("activate_note_retake", input),
   );
 
-  server.registerTool(
+  actions.define(
     "delete_note_retake",
     {
       title: "Delete SynthV Note Retake",
       description:
         "Delete a non-default take ID generated and tracked by this bridge.",
-      inputSchema: {
+      inputSchema: z.object({
         ...retakeNoteShape,
         fingerprint: contextFilledGuardSchema,
         takeId: z.number().int().min(1),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2228,16 +2173,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("delete_note_retake", input)),
+      client.send("delete_note_retake", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_pitch_controls",
     {
       title: "Get SynthV Smart Pitch Controls",
       description:
         "Read a bounded page of point and curve Smart Pitch controls in one vocal group with private safe-write guards.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(64),
@@ -2248,26 +2193,26 @@ export function createServer(config: BridgeConfig): McpServer {
           .min(1)
           .max(10000)
           .optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_pitch_controls", input)),
+      client.send("get_pitch_controls", input),
   );
 
-  server.registerTool(
+  actions.define(
     "add_pitch_controls",
     {
       title: "Add SynthV Smart Pitch Controls",
       description:
         "Add point or curve Smart Pitch controls to one vocal group in one undo record.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         pitchControls: z.array(pitchControlCreateSchema).min(1).max(512),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2276,16 +2221,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("add_pitch_controls", input)),
+      client.send("add_pitch_controls", input),
   );
 
-  server.registerTool(
+  actions.define(
     "edit_pitch_controls",
     {
       title: "Edit SynthV Smart Pitch Controls",
       description:
         "Edit fingerprint-verified point or curve Smart Pitch controls atomically.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         edits: z
           .array(
@@ -2297,7 +2242,7 @@ export function createServer(config: BridgeConfig): McpServer {
           )
           .min(1)
           .max(512),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2306,16 +2251,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("edit_pitch_controls", input)),
+      client.send("edit_pitch_controls", input),
   );
 
-  server.registerTool(
+  actions.define(
     "delete_pitch_controls",
     {
       title: "Delete SynthV Smart Pitch Controls",
       description:
         "Delete fingerprint-verified Smart Pitch controls from one group atomically.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         pitchControls: z
           .array(
@@ -2326,7 +2271,7 @@ export function createServer(config: BridgeConfig): McpServer {
           )
           .min(1)
           .max(512),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2335,77 +2280,75 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("delete_pitch_controls", input)),
+      client.send("delete_pitch_controls", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_automation",
     {
       title: "Get SynthV Automation",
       description:
         "Read the official definition and a compact curve summary, or the control points in one explicit closed range. The private curve fingerprint is retained only for Context/Guard creation.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         parameter: z.string().min(1),
         rangeBegin: blickSchema.optional(),
         rangeEnd: blickSchema.optional(),
         responseMode: responseModeSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const result = await client.send("get_automation", input);
-        return input.responseMode === "compact"
-          ? compactAutomationGuard(result, guardTokens)
-          : result;
-      }),
+    async (input) => {
+      const result = await client.send("get_automation", input);
+      return input.responseMode === "compact"
+        ? compactAutomationGuard(result, guardTokens)
+        : result;
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "sample_automation",
     {
       title: "Sample SynthV Automation",
       description:
         "Evaluate a group automation curve at requested positions using native or forced-linear interpolation. Compact mode returns a short Guard Token.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         parameter: z.string().min(1),
         positions: z.array(blickSchema).min(1).max(10000),
         interpolation: z.enum(["native", "linear"]).default("native"),
         responseMode: responseModeSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const result = await client.send("sample_automation", input);
-        return input.responseMode === "compact"
-          ? compactAutomationGuard(result, guardTokens)
-          : result;
-      }),
+    async (input) => {
+      const result = await client.send("sample_automation", input);
+      return input.responseMode === "compact"
+        ? compactAutomationGuard(result, guardTokens)
+        : result;
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "simplify_automation",
     {
       title: "Simplify SynthV Automation",
       description:
         "Remove insignificant automation points within a range using SynthV's official curve simplifier.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         parameter: z.string().min(1),
         expectedFingerprint: fingerprintSchema.optional(),
         beginPosition: blickSchema,
         endPosition: blickSchema,
         threshold: z.number().finite().min(0).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2414,16 +2357,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("simplify_automation", input)),
+      client.send("simplify_automation", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_automation_points",
     {
       title: "Set SynthV Automation Points",
       description:
         "Add or update group-local automation points using an expected fingerprint or compact Guard Token. Optionally clear points first or set the curve interpolation; compact mode omits the full resulting curve.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         parameter: z.string().min(1),
         expectedFingerprint: fingerprintSchema
@@ -2444,7 +2387,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .optional()
           .describe("Curve interpolation to set in the same Undo record (SynthV 2.3.0+)."),
         responseMode: responseModeSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2452,23 +2395,22 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const payload = resolveAutomationGuardPayload(input, guardTokens);
-        const result = await client.send("set_automation_points", payload);
-        return input.responseMode === "compact"
-          ? compactAutomationGuard(result, guardTokens)
-          : result;
-      }),
+    async (input) => {
+      const payload = resolveAutomationGuardPayload(input, guardTokens);
+      const result = await client.send("set_automation_points", payload);
+      return input.responseMode === "compact"
+        ? compactAutomationGuard(result, guardTokens)
+        : result;
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "clear_automation",
     {
       title: "Clear SynthV Automation",
       description:
         "Remove all automation points for a group parameter, or only points inside an inclusive blick range.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         parameter: z.string().min(1),
         expectedFingerprint: fingerprintSchema
@@ -2476,7 +2418,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe("Latest automation fingerprint from get_automation."),
         rangeBegin: blickSchema.optional(),
         rangeEnd: blickSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2485,40 +2427,40 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("clear_automation", input)),
+      client.send("clear_automation", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_editor_view",
     {
       title: "Get SynthV Editor View",
       description:
         "Read the visible time/value ranges and pixel scales of the main editor or arrangement.",
-      inputSchema: {
+      inputSchema: z.object({
         view: editorViewSchema.default("mainEditor"),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_editor_view", input)),
+      client.send("get_editor_view", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_editor_view",
     {
       title: "Set SynthV Editor View",
       description:
         "Move or scale the visible main-editor or arrangement viewport without changing project data.",
-      inputSchema: {
+      inputSchema: z.object({
         view: editorViewSchema.default("mainEditor"),
         timeLeft: z.number().finite().optional(),
         timeRight: z.number().finite().optional(),
         timeScale: z.number().finite().positive().optional(),
         valueCenter: z.number().finite().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2527,57 +2469,57 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("set_editor_view", input)),
+      client.send("set_editor_view", input),
   );
 
-  server.registerTool(
+  actions.define(
     "snap_position",
     {
       title: "Snap SynthV Position",
       description:
         "Round a blick position using the selected editor view's current snapping settings.",
-      inputSchema: {
+      inputSchema: z.object({
         view: editorViewSchema.default("mainEditor"),
         position: z.number().finite(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("snap_position", input)),
+      client.send("snap_position", input),
   );
 
-  server.registerTool(
+  actions.define(
     "convert_editor_coordinates",
     {
       title: "Convert SynthV Editor Coordinates",
       description:
         "Convert between musical time/value coordinates and on-screen x/y coordinates for an editor view.",
-      inputSchema: {
+      inputSchema: z.object({
         view: editorViewSchema.default("mainEditor"),
         time: z.number().finite().optional(),
         x: z.number().finite().optional(),
         value: z.number().finite().optional(),
         y: z.number().finite().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("convert_editor_coordinates", input)),
+      client.send("convert_editor_coordinates", input),
   );
 
-  server.registerTool(
+  actions.define(
     "script_data",
     {
       title: "Use SynthV Bridge Metadata",
       description:
         "List, read, set, or remove JSON metadata on a SynthV object. Keys are restricted to the synthv-agent-bridge namespace.",
-      inputSchema: {
+      inputSchema: z.object({
         operation: z.enum(["list", "get", "set", "remove"]),
         objectType: z.enum([
           "project",
@@ -2603,35 +2545,35 @@ export function createServer(config: BridgeConfig): McpServer {
         parameter: z.string().min(1).optional(),
         expectedFingerprint: fingerprintSchema.optional(),
         pitchControlIndex: indexSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("script_data", input)),
+    async (input) => client.send("script_data", input),
   );
 
-  server.registerTool(
+  actions.define(
     "get_track_mixer",
     {
       title: "Get SynthV Track Mixer",
       description:
         "Read gain, pan, mute, and solo state for one track, plus read-only track FX parameters (fx) on SynthV 2.3.0+.",
-      inputSchema: {
+      inputSchema: z.object({
         trackIndex: indexSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
     async (input) =>
-      runTool(async () => client.send("get_track_mixer", input)),
+      client.send("get_track_mixer", input),
   );
 
-  server.registerTool(
+  actions.define(
     "set_track_mixer",
     {
       title: "Set SynthV Track Mixer",
@@ -2646,16 +2588,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("set_track_mixer", input)),
+      client.send("set_track_mixer", input),
   );
 
-  server.registerTool(
+  actions.define(
     "apply_transaction",
     {
       title: "Apply SynthV Transaction",
       description:
         "Preflight all independent project writes, resolve dependent steps from earlier results, and execute the batch in one SynthV undo record. Independent validation failures leave the project unchanged. Dependent validation or host execution can fail after writes begin; the error reports failedStepIndex and whether one SynthV Undo is required. Optional reverse steps are stored for guarded rollback during the current Bridge session.",
-      inputSchema: {
+      inputSchema: z.object({
         summary: z.string().min(1).max(1000),
         steps: z
           .array(transactionStepSchema)
@@ -2671,7 +2613,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .describe(
             "Optional reverse steps. Payload values may use {$result:{step:1,path:['field']}} references to forward results.",
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2679,23 +2621,22 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runTool(async () => {
-        const payload = resolveTransactionGuardPayload(input, guardTokens);
-        const result = await client.send("apply_transaction", payload);
-        return compactTransactionGuards(payload, result, guardTokens);
-      }),
+    async (input) => {
+      const payload = resolveTransactionGuardPayload(input, guardTokens);
+      const result = await client.send("apply_transaction", payload);
+      return compactTransactionGuards(payload, result, guardTokens);
+    },
   );
 
-  server.registerTool(
+  actions.define(
     "rollback_transaction",
     {
       title: "Rollback SynthV Transaction",
       description:
         "Execute the guarded reverse steps stored by apply_transaction. Current fingerprints must still match, and the rollback becomes one new SynthV undo record.",
-      inputSchema: {
+      inputSchema: z.object({
         transactionId: z.string().min(1).max(300),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2704,16 +2645,16 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("rollback_transaction", input)),
+      client.send("rollback_transaction", input),
   );
 
-  server.registerTool(
+  actions.define(
     "create_harmony_track",
     {
       title: "Create SynthV Harmony Track",
       description:
         "Clone a fingerprint-verified vocal track, transpose its notes, keep pitches inside an optional voice range by octave displacement, and set the cloned track mixer in one undo record. Non-main vocal Groups require the same explicit detach-and-review policy as clone_track.",
-      inputSchema: {
+      inputSchema: z.object({
         sourceTrackIndex: indexSchema,
         sourceTrackFingerprint: fingerprintSchema,
         name: z.string().min(1).max(200).optional(),
@@ -2727,7 +2668,7 @@ export function createServer(config: BridgeConfig): McpServer {
         gainDecibel: z.number().finite().min(-24).max(24).optional(),
         pan: z.number().finite().min(-1).max(1).optional(),
         displayColor: displayColorSchema.optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2736,23 +2677,23 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("create_harmony_track", input)),
+      client.send("create_harmony_track", input),
   );
 
-  server.registerTool(
+  actions.define(
     "humanize_notes",
     {
       title: "Humanize SynthV Note Timing",
       description:
         "Apply deterministic, fingerprint-guarded onset and duration variation to a note set. Chords can share one onset offset so their internal timing remains aligned.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         notes: z.array(fingerprintedNoteSchema).min(1).max(512),
         seed: z.number().int().min(0).max(2_147_483_647).default(1),
         maxOnsetOffset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
         maxDurationOffset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
         preserveChords: z.boolean().default(true),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2760,16 +2701,16 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("humanize_notes", input)),
+    async (input) => client.send("humanize_notes", input),
   );
 
-  server.registerTool(
+  actions.define(
     "apply_expression_preset",
     {
       title: "Apply SynthV Expression Preset",
       description:
         "Apply a fingerprint-guarded scoop, falloff, vibrato, crescendo, or breathiness preset using documented note attributes and group automation.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         preset: z.enum([
           "scoop",
@@ -2785,7 +2726,7 @@ export function createServer(config: BridgeConfig): McpServer {
         strength: z.number().finite().min(0).max(2).default(1),
         startValue: z.number().finite().optional(),
         endValue: z.number().finite().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2794,22 +2735,22 @@ export function createServer(config: BridgeConfig): McpServer {
       },
     },
     async (input) =>
-      runTool(async () => client.send("apply_expression_preset", input)),
+      client.send("apply_expression_preset", input),
   );
 
-  server.registerTool(
+  actions.define(
     "fit_lyrics",
     {
       title: "Fit Lyrics to SynthV Notes",
       description:
         "Assign one supplied lyric syllable and optional phoneme sequence to each fingerprint-verified note in one undo record.",
-      inputSchema: {
+      inputSchema: z.object({
         ...groupLocatorShape,
         notes: z.array(fingerprintedNoteSchema).min(1).max(512),
         syllables: z.array(z.string().max(1000)).min(1).max(512),
         phonemes: z.array(z.string().max(4000)).max(512).optional(),
         fillRemainder: z.enum(["reject", "keep", "hyphen"]).default("reject"),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -2817,20 +2758,20 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("fit_lyrics", input)),
+    async (input) => client.send("fit_lyrics", input),
   );
 
-  server.registerTool(
+  actions.define(
     "playback",
     {
       title: "Control SynthV Playback",
       description:
         "Play, pause, stop, seek, loop, or read the current playback state. Times are in seconds.",
-      inputSchema: {
+      inputSchema: z.object({
         operation: z.enum(["status", "play", "pause", "stop", "seek", "loop"]),
         timeSeconds: z.number().finite().min(0).optional(),
         endSeconds: z.number().finite().min(0).optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -2838,14 +2779,14 @@ export function createServer(config: BridgeConfig): McpServer {
         openWorldHint: false,
       },
     },
-    async (input) => runTool(async () => client.send("playback", input)),
+    async (input) => client.send("playback", input),
   );
 
-  assertV3CommandPolicyCatalog(actionTools);
+  assertV3CommandPolicyCatalog(actions.definitions);
 
   registerV3Facade(
-    registerPublicTool,
-    actionTools,
+    server.registerTool.bind(server),
+    actions.definitions,
     guardTokens,
     async () => (await client.getStatus()).status?.sessionToken,
     async () => sidebar.getRuntimeBuildIdentity(),

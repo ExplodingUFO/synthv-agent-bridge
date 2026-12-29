@@ -1,10 +1,10 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
   McpServer,
-  RegisteredTool,
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import type { ActionDefinition, ActionToolDefinitions } from "./action-registry.js";
 import { BridgeError, BridgeProtocolError, toPublicError } from "./errors.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
@@ -39,7 +39,7 @@ import {
 type JsonRecord = Record<string, unknown>;
 type RegisterTool = McpServer["registerTool"];
 
-export type ActionToolDefinitions = ReadonlyMap<string, RegisteredTool>;
+export type { ActionToolDefinitions } from "./action-registry.js";
 
 const V3_INCLUDE_VALUES = [
   "notes",
@@ -126,82 +126,6 @@ function readJsonResult(result: CallToolResult): unknown {
   }
 }
 
-function parseActionInput(
-  tool: RegisteredTool,
-  action: string,
-  args: JsonRecord,
-): unknown {
-  const schema = tool.inputSchema as
-    | {
-        parse?: (value: unknown) => unknown;
-        safeParse?: (value: unknown) =>
-          | { readonly success: true; readonly data: unknown }
-          | {
-              readonly success: false;
-              readonly error: {
-                readonly issues: readonly {
-                  readonly code: string;
-                  readonly path: readonly PropertyKey[];
-                  readonly message: string;
-                }[];
-              };
-            };
-      }
-    | undefined;
-  let parsed: unknown = args;
-  if (typeof schema?.safeParse === "function") {
-    const validation = schema.safeParse(args);
-    if (!validation.success) {
-      throw new BridgeError(
-        `Invalid arguments for ${action}`,
-        "INVALID_ARGUMENT",
-        {
-          action,
-          issues: validation.error.issues.map(({ code, path, message }) => ({
-            code,
-            path,
-            message,
-          })),
-        },
-      );
-    }
-    parsed = validation.data;
-  } else if (typeof schema?.parse === "function") {
-    parsed = schema.parse(args);
-  }
-  if (contextExpansionForAction(action)?.sharedGroupContent !== true) {
-    return parsed;
-  }
-  const result = asRecord(parsed, `${action} args`);
-  const policy = args.sharedGroupPolicy;
-  if (
-    policy !== undefined &&
-    policy !== "reject" &&
-    policy !== "allowAllReferences"
-  ) {
-    throw new BridgeProtocolError(
-      "sharedGroupPolicy must be reject or allowAllReferences",
-    );
-  }
-  const expectedReferenceCount = args.expectedReferenceCount;
-  if (
-    expectedReferenceCount !== undefined &&
-    (!Number.isInteger(expectedReferenceCount) ||
-      (expectedReferenceCount as number) < 1)
-  ) {
-    throw new BridgeProtocolError(
-      "expectedReferenceCount must be a positive integer",
-    );
-  }
-  if (policy !== undefined) {
-    result.sharedGroupPolicy = policy;
-  }
-  if (expectedReferenceCount !== undefined) {
-    result.expectedReferenceCount = expectedReferenceCount;
-  }
-  return result;
-}
-
 async function invokeActionTool(
   definitions: ActionToolDefinitions,
   action: string,
@@ -211,18 +135,10 @@ async function invokeActionTool(
   if (tool === undefined) {
     throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
   }
-  if (typeof tool.handler !== "function") {
-    throw new BridgeProtocolError(`SynthV action ${action} is not directly callable`);
-  }
-  const parsed = parseActionInput(tool, action, args);
-  const handler = tool.handler as (
-    input: unknown,
-    extra?: unknown,
-  ) => CallToolResult | Promise<CallToolResult>;
-  return handler(parsed);
+  return jsonResult(await tool.invoke(args));
 }
 
-function isReadAction(tool: RegisteredTool): boolean {
+function isReadAction(tool: ActionDefinition): boolean {
   return tool.annotations?.readOnlyHint === true;
 }
 
@@ -1214,7 +1130,7 @@ function minimalWriteResult(
   return commandOutcome(action, root);
 }
 
-function describeActionTool(name: string, tool: RegisteredTool): JsonRecord {
+function describeActionTool(name: string, tool: ActionDefinition): JsonRecord {
   const commandPolicy = optionalCommandPolicy(name);
   const stability = describeV3CapabilityStability(name);
   const schema = tool.inputSchema;
