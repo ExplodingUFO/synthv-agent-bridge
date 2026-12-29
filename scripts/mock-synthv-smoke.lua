@@ -1048,6 +1048,27 @@ debug=nil
 dofile(assert(os.getenv("BRIDGE_SCRIPT")))
 main()
 
+-- A private process driven by the public stdio test. No live host objects.
+if arg and arg[1] == "serve" then
+    local shared = makeGroup()
+    project:addNoteGroup(shared)
+    project.tracks[1]:addGroupReference(makeReference(shared, false))
+    for _ = 2, 80 do project:addTrack(makeTrack()) end
+    project.tracks[2]:addGroupReference(makeReference(shared, false))
+    for i = 1, 8 do
+        local note = makeNote()
+        note.onset = (i - 1) * note.duration
+        shared:addNote(note)
+    end
+    while scheduled do
+        io.write(tostring(project.undo) .. "\n")
+        io.flush()
+        if not io.read("*l") then return end
+        scheduled()
+    end
+    return
+end
+
 do
     local file=assert(io.open(statusFile,"rb"))
     local status=file:read("*a")

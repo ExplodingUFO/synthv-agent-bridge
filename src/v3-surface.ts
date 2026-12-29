@@ -1,3 +1,4 @@
+import { previewCommand, previewResult } from "./command-preview.js";
 import { countOnly, fitListWindow } from "./query-window.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
@@ -1482,7 +1483,7 @@ export function registerV3InternalAdapters(
           action: actionSchema,
           args: argsSchema,
           contextId: contextIdSchema,
-          response: z.enum(["minimal", "full"]).default("minimal"),
+          response: z.enum(["minimal", "preview"]).default("minimal"),
         },
         annotations: {
           readOnlyHint: false,
@@ -1504,16 +1505,20 @@ export function registerV3InternalAdapters(
             { ...input.args },
             input.contextId,
             contexts,
-            "writeIntent",
+            input.response === "preview" ? "readOnly" : "writeIntent",
           );
           if (
             input.action === "set_note_phoneme_properties" ||
             input.action === "set_automation_points"
           ) {
-            args.responseMode = "compact";
+            args.responseMode = input.response === "preview" ? "full" : "compact";
           }
-          const result = await invokeActionTool(definitions, input.action, args);
-          if (result.isError || input.response === "full") {
+          const invoke = () => invokeActionTool(definitions, input.action, args);
+          const result = await (input.response === "preview" ? previewCommand(invoke) : invoke());
+          if (input.response === "preview" && !result.isError) {
+            return jsonResult(previewResult(input.action, asRecord(readJsonResult(result), "preview")));
+          }
+          if (result.isError) {
             return result;
           }
           return jsonResult(

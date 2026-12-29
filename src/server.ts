@@ -1929,7 +1929,6 @@ export function createServer(config: BridgeConfig): McpServer {
             input.previewNoteLimit,
           ),
           sourceTempoAppliedToProject: false,
-          undoRecordCount: 1,
         };
       } catch (error) {
         throw asScoreBridgeError(error);

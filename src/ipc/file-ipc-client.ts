@@ -1,3 +1,4 @@
+import { commandPayload } from "../command-preview.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 
@@ -120,6 +121,7 @@ export class FileIpcClient {
     action: BridgeAction,
     payload: Record<string, unknown> = {},
   ): Promise<T> {
+    payload = commandPayload(payload);
     const queuedAtMs = Date.now();
     traceStage("ipcQueued", { action });
     return this.serialExecutor.run(async () => {

@@ -473,6 +473,7 @@ export function registerV3Facade(
         action: actionSchema,
         args: argsSchema,
         contextId: contextIdSchema,
+        preview: z.boolean().optional().describe("Run host preflight without writing or opening Undo. Submit again without preview to apply."),
         expectedEffect: z
           .enum(["allowAlreadySatisfied", "mustChange"])
           .default("allowAlreadySatisfied"),
@@ -487,6 +488,9 @@ export function registerV3Facade(
     async (input) =>
       runWithTrace(async () => {
         try {
+          if ("contextId" in input.args || "preview" in input.args || "_preview" in input.args) {
+            throw new BridgeError("Pass contextId and preview at the top level of sv_command.", "INVALID_ARGUMENT");
+          }
           assertPublicCommandOperation(input.action, input.args);
           await assertCoherentExecutor(internals);
         } catch (error) {
@@ -500,6 +504,15 @@ export function registerV3Facade(
               : category === "delete"
                 ? V3_INTERNAL_ADAPTER_NAMES.delete
                 : V3_INTERNAL_ADAPTER_NAMES.edit;
+          if (input.preview) {
+            if (category !== "edit" && category !== "delete") {
+              throw new BridgeError("Preview accepts ordinary project commands.", "INVALID_ACTION");
+            }
+            return invokeCollected(internals, internalName, {
+              ...input,
+              response: "preview",
+            }, "preflighted");
+          }
           const outcome = await dispatchV3Command({
             action: input.action,
             expectedEffect: input.expectedEffect,

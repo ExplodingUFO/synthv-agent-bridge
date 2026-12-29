@@ -969,6 +969,14 @@ local function executeCommandPipeline(specification)
     end
     recordLuaStage("preflighted")
     recordLuaStage("effectPlanned")
+    if runtimeState.preview then
+        runtimeState.preview.plannedChanges = plan.changedCount
+        local impact = runtimeState.preview.impact
+        impact.notes = plan.effectiveNoteCount
+        impact.automations = plan.effectiveAutomationCount
+        impact.pitchControls = plan.pitchControlChangedCount
+        impact.voice = plan.voiceEffective
+    end
 
     if plan.changedCount == 0 then
         local result = specification.alreadySatisfied(state, plan)
@@ -1554,6 +1562,9 @@ local function validateSharedGroupWriteSafety(action, payload)
     end
 
     local referenceCount = countGroupReferences(project, group)
+    if runtimeState.preview then
+        runtimeState.preview.impact.referenceCount = referenceCount
+    end
     local expectedReferenceCount = optionalInteger(
         payload.expectedReferenceCount,
         "expectedReferenceCount",
@@ -12068,6 +12079,45 @@ local function validateTransactionStepAtUndoBoundary(step, stepIndex)
     return true
 end
 
+-- Use exactly the command preflight used by independent transaction steps.
+-- The sentinel interrupts execution at the first Undo boundary. Always clear
+-- request state, including on validation errors and already-satisfied writes.
+function runtimeState.previewCommand(action, payload)
+    if not (PROJECT_WRITE_ACTIONS[action]
+            or (action == "script_data" and (payload.operation == "set" or payload.operation == "remove")))
+        or action == "apply_transaction" or action == "rollback_transaction" then
+        raiseBridgeError("INVALID_ACTION", "Only ordinary writes support preview")
+    end
+    local result = {
+        preview = true,
+        undoRecordCount = 0,
+        target = {
+            trackIndex = payload.trackIndex,
+            groupIndex = payload.groupIndex,
+            libraryIndex = payload.libraryIndex,
+            sourceTrackIndex = payload.sourceTrackIndex,
+            targetTrackIndex = payload.targetTrackIndex,
+            noteIndex = payload.noteIndex,
+            parameter = payload.parameter,
+            beginPosition = payload.rangeBegin or payload.beginPosition,
+            endPosition = payload.rangeEnd or payload.endPosition
+        },
+        impact = {}
+    }
+    local noteTargets = payload.noteEdits or payload.edits or payload.notes
+    if type(noteTargets) == "table" then result.impact.requestedItems = #noteTargets end
+    if type(payload.points) == "table" then result.impact.requestedPoints = #payload.points end
+    result.impact.clearMode = payload.clearMode
+    runtimeState.preview = result
+    local ok, change = pcall(validateTransactionStepAtUndoBoundary,
+        {action = action, payload = payload}, 1)
+    runtimeState.preview = nil
+    if not ok then error(change, 0) end
+    result.wouldChange = change
+    if not change then result.plannedChanges = 0 end
+    return result
+end
+
 local function preflightTransaction(steps)
     local scopes = {}
     local dependentStepCount = 0
@@ -12594,6 +12644,10 @@ local function processRequestFile()
         runtimeState.currentRequestTraceId = validatedTraceId
         processedAction = action
         processedPayload = payload
+        if optionalBoolean(payload._preview, "_preview") then
+            payload._preview = nil
+            return runtimeState.previewCommand(action, payload)
+        end
         validateSharedGroupWriteSafety(action, payload)
         local result = handler(payload)
         local isScriptDataWrite = action == "script_data"
