@@ -73,8 +73,28 @@ async function session(t: TestContext, policy?: object) {
   };
   const dirs = async () =>
     (await readdir(root)).filter((n) => n.startsWith("sv-clips-"));
-  return { filePath, root, wav, call, settings, dirs };
+  const stopWrites = async () => {
+    const result = await client.callTool({
+      name: "sv_status",
+      arguments: { operation: "stopWrites" },
+    });
+    assert.ok(!result.isError);
+  };
+  return { filePath, root, wav, call, settings, dirs, stopWrites };
 }
+
+test("stopWrites blocks local exports and leaves analysis and preview available", async (t) => {
+  const { filePath, call, settings, dirs, stopWrites } = await session(t);
+  await stopWrites();
+  const source = await call("sv_query", { ...settings, filePath });
+  const args = {
+    ...settings,
+    sources: [{ filePath, expectedFileFingerprint: source.fileFingerprint }],
+  };
+  assert.equal((await call("sv_command", args, true)).outcome, "preview");
+  await call("sv_command", args, false, "ACCESS_DENIED");
+  assert.deepEqual(await dirs(), []);
+});
 
 test("MCP aligns stems with different origins, validates all guards before exporting and preserves source bytes offline", async (t) => {
   const { filePath, root, wav, call, settings, dirs } = await session(t);

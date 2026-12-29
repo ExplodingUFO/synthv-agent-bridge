@@ -167,9 +167,7 @@ export class SessionAccess {
   ): Promise<T> {
     this.check(action);
     if (!this.writesAllowed)
-      denied(
-        "Project writes have stopped, expired or reached the local budget.",
-      );
+      denied("Writes have stopped, expired or reached the local budget.");
     this.checkTarget(action, args, context);
     // Reserve synchronously so concurrent callers cannot spend the same slot.
     if (this.remaining !== undefined) this.remaining--;
