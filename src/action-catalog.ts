@@ -8,6 +8,7 @@ import { BridgeError } from "./errors.js";
 import { describeV3CapabilityStability } from "./v3-capability-stability.js";
 import {
   contextExpansionForAction,
+  contextRolesForAction,
   contextKindsForAction,
   isV3InfrastructureAction,
   optionalCommandPolicy,
@@ -65,6 +66,7 @@ function contextSources(name: string): string[] {
   const sources = new Set<string>();
   for (const kind of contextKindsForAction(name)) {
     if (kind === "track") sources.add("list_tracks");
+    if (kind === "reference") sources.add("get_track_notes");
     if (kind === "group") sources.add("get_group_voice");
     if (kind === "libraryGroup") sources.add("list_note_groups");
     if (kind === "timeAxis") sources.add("get_time_axis");
@@ -85,6 +87,20 @@ export function describeActionTool(
   delete schema.$schema;
   const properties = (schema.properties ??= {});
   const supplied = new Set<string>();
+  const roles = contextRolesForAction(name);
+  if (roles) {
+    for (const [role, target] of Object.entries(roles)) {
+      properties[role + "ContextId"] = {
+        type: "string",
+        description: `Fresh ${target.kind} writeIntent Context for the ${role}. Pass inside args.`,
+      };
+      for (const field of Object.values(target.fields)) supplied.add(field);
+    }
+  }
+  if (expansion?.libraryLocator) {
+    for (const field of ["libraryIndex", "groupUuid", "expectedFingerprint"]) supplied.add(field);
+  }
+
   if (
     expansion?.trackGuard ||
     expansion?.trackLocator ||
@@ -157,7 +173,7 @@ export function describeActionTool(
           },
         }
       : {}),
-    ...(policy && writes ? { affects: policy.targetAggregates } : {}),
+    ...(policy && writes ? { affects: policy.targetAggregates, preview: stability?.availability !== "experimentalDisabled" } : {}),
     ...(stability ? { stability } : {}),
   };
 }
@@ -187,6 +203,6 @@ export function catalog(definitions: ActionToolDefinitions): JsonRecord {
     disabled,
     experimental,
     workflow:
-      "Use sv_describe(action) for inputs. Read with contextMode=writeIntent before editing. Pass contextId at the tool root.",
+      "Use sv_describe(action) for inputs. Use sv_command(preview=true) to preflight. Read with contextMode=writeIntent before editing. Pass contextId at the tool root.",
   };
 }

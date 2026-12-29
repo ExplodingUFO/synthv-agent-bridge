@@ -1469,6 +1469,7 @@ export function createV3Runtime(
     const projected = projectQueryResult(input.action, root, {
       ...(include === undefined ? {} : { include }),
       ...(input.fields === undefined ? {} : { fields: input.fields }),
+      ...(input.noteFields ? { noteFields: input.noteFields } : {}),
       dense: input.dense,
       debug: input.debug,
       explicitlyScoped:

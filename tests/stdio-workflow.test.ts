@@ -219,6 +219,18 @@ test(
     });
     assert.equal(insertedGroup.groups[0].notes.length, 2);
     assert.equal(insertedGroup.groups[0].notes[1].onset, 120);
+    const columns = await call("sv_query", {
+      action: "get_track_notes",
+      args: { trackIndex: 1, groupIndex: inserted.groupIndex },
+      noteFields: ["onset"],
+      dense: "always",
+    });
+    assert.deepEqual([...columns.groups[0].notes.columns].sort(), ["noteIndex", "onset"]);
+    await call("sv_query", {
+      action: "get_track_notes",
+      args: { trackIndex: 1, groupIndex: inserted.groupIndex },
+      noteFields: ["notAColumn"],
+    }, "INVALID_ARGUMENT");
 
     assert.equal(
       (await ui("host_clipboard", { operation: "read" })).text,

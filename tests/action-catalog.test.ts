@@ -54,6 +54,10 @@ test("public discovery describes actual input, Context expansion and availabilit
       );
     }
   }
+  const copy = (await describe("copy_group_voice")).actions[0];
+  assert.equal(copy.inputSchema.properties.sourceContextId.type, "string");
+  assert.equal(copy.inputSchema.properties.destinationContextId.type, "string");
+  assert.ok(!copy.inputSchema.required?.includes("sourceTrackIndex"));
   const mixer = (await describe("set_track_mixer")).actions[0];
   assert.equal(mixer.tool, "sv_command");
   assert.ok(mixer.context.fills.includes("trackIndex"));

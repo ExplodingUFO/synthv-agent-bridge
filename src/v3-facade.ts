@@ -337,9 +337,11 @@ export function registerV3Facade(
           .array(z.string().min(1).max(100))
           .max(64)
           .describe(
-            "Filters top-level keys of the result root only. Nested collections such as get_track_notes groups[].notes are not column-filtered.",
+            "Filters top-level keys of the result root only.",
           )
           .optional(),
+        noteFields: z.array(z.string().min(1).max(100)).min(1).max(64).optional()
+          .describe("Columns of notes and groups[].notes. Retains noteIndex."),
         dense: z.enum(["auto", "never", "always"]).default("auto"),
         debug: z.boolean().default(false),
       },

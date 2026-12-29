@@ -135,7 +135,14 @@ local displaced = start()
 local file = assert(io.open(prefix .. ".session.json", "wb"))
 file:write('{"token":"new-owner"}')
 file:close()
-reject(restore(displaced), "SYNTHV_SESSION_CHANGED")
+-- The retired executor may no longer claim or reply on the shared channel.
+local before = playback.head
+local ok = pcall(callRaw, "playback", restore(displaced))
+assert(not ok and not io.open(responseFile,"rb"))
+local pending = assert(io.open(requestFile, "rb"))
+assert(pending:read("*a"):find(displaced, 1, true))
+pending:close()
+assert(playback.head == before and playback.status == "looping")
 assert(project.undo == 0)
 `,
   });

@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import { BridgeError } from "./errors.js";
 import {
   V3_PERFORMANCE_BUDGETS,
-  serializedUtf8ByteCount,
 } from "./v3-performance.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -255,6 +254,35 @@ function compactPhraseNotes(root: JsonRecord, keepCoordinates = false): void {
   }
 }
 
+/** Project after private guards are captured and before row encoding. */
+function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
+  const requested = new Set(["noteIndex", ...fields]);
+  const available = new Set<string>();
+  let matched = false;
+  const groups = Array.isArray(root.groups) ? root.groups.map(optionalRecord) : [];
+  for (const owner of [root, ...groups]) {
+    if (!owner || !Array.isArray(owner.notes)) continue;
+    owner.notes = owner.notes.map((value) => {
+      const note = optionalRecord(value);
+      if (!note) return value;
+      const selected: JsonRecord = {};
+      for (const key of Object.keys(note)) {
+        available.add(key);
+        if (requested.has(key)) {
+          selected[key] = note[key];
+          matched ||= key !== "noteIndex" || fields.includes(key);
+        }
+      }
+      return selected;
+    });
+  }
+  if (available.size && !matched) {
+    throw new BridgeError("No requested note column exists on this page.", "INVALID_ARGUMENT", {
+      availableNoteFields: [...available],
+    });
+  }
+}
+
 function compactTrackNoteGroups(
   root: JsonRecord,
   dense: "auto" | "never" | "always",
@@ -360,7 +388,7 @@ function fieldProjectionWarning(
     .slice(0, PROJECTION_WARNING_FIELD_SAMPLE);
   return {
     projectionWarning:
-      "No requested field exists on the result root, so only envelope fields remain. fields filters top-level keys only; nested collections such as groups[].notes are not column-filtered. Drop fields, or request one of availableFields.",
+      "No requested field exists on the result root, so only envelope fields remain. fields filters top-level keys only; use noteFields for notes. Drop fields, or request one of availableFields.",
     requestedFields: [...requested],
     availableFields: available,
   };
@@ -369,6 +397,7 @@ function fieldProjectionWarning(
 export interface QueryProjectionOptions {
   readonly include?: readonly string[];
   readonly fields?: readonly string[];
+  readonly noteFields?: readonly string[];
   readonly dense: "auto" | "never" | "always";
   readonly debug: boolean;
   readonly explicitlyScoped: boolean;
@@ -393,9 +422,17 @@ export function projectQueryResult(
   const policy = queryProjectionPolicy(action);
   if (action === "get_phrase_context") {
     projectIncludes(root, options.include);
-    compactPhraseNotes(root, options.include?.includes("coordinates"));
+    if (!options.noteFields) compactPhraseNotes(root, options.include?.includes("coordinates"));
   }
-  if (action === "get_track_notes") {
+  if (options.noteFields) {
+    selectNoteFields(root, options.noteFields);
+    if (Array.isArray(root.groups)) {
+      for (const group of root.groups) {
+        const record = optionalRecord(group);
+        if (record) denseNotes(record, options.dense);
+      }
+    }
+  } else if (action === "get_track_notes") {
     compactTrackNoteGroups(root, options.dense);
   }
   if (shouldStripDiagnostics(action, options.include, options.debug)) {
@@ -405,11 +442,18 @@ export function projectQueryResult(
   const fields = options.fields ?? DEFAULT_READ_FIELDS[action];
   const publicProjection =
     fields === undefined ? root : projectFields(root, fields);
+  if (options.fields !== undefined) {
+    const warning = fieldProjectionWarning(root, options.fields);
+    if (warning !== undefined) {
+      Object.assign(publicProjection, warning);
+    }
+  }
   const budgetProjection = owns(publicProjection, "traceId")
     ? publicProjection
     : { traceId: TRACE_ID_PLACEHOLDER, ...publicProjection };
-  const responseCharacters = JSON.stringify(budgetProjection).length;
-  const responseBytes = serializedUtf8ByteCount(budgetProjection);
+  const json = JSON.stringify(budgetProjection);
+  const responseCharacters = json.length;
+  const responseBytes = Buffer.byteLength(json, "utf8");
   const budgetClass = options.explicitlyScoped
     ? "explicitScope"
     : "ordinary";
@@ -422,12 +466,6 @@ export function projectQueryResult(
     publicProjection,
     fields,
   );
-  if (options.fields !== undefined) {
-    const warning = fieldProjectionWarning(root, options.fields);
-    if (warning !== undefined) {
-      Object.assign(publicProjection, warning);
-    }
-  }
   return {
     publicProjection,
     strategy: policy.strategy,
