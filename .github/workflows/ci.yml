@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
@@ -111,7 +111,7 @@ jobs:
           mkdir assets
           for format in zip tar.gz; do
             git archive --format="$format" --prefix="$name/" -o "assets/$name.$format" HEAD -- \
-              .npmrc package.json package-lock.json tsconfig.json Setup.command Setup.cmd \
+              .npmrc .mcp.json ':(glob).*/config.toml' package.json package-lock.json tsconfig.json Setup.command Setup.cmd \
               src legacy-sv1 scripts synthv docs LICENSE README.md README_CN.md
           done
           cd assets
