@@ -150,12 +150,18 @@ function Get-RenderPanel($Window, [string]$Folder) {
 
     $gain = @($checks | Where-Object { $_.Name -in 'Bypass Gain and Pan', 'Bypass Gain/Pan' })
     $effects = @($checks | Where-Object { $_.Name -eq 'Bypass Effects' })
+    # Windows PowerShell 5.1 cannot parse consecutive inline if expressions
+    # in a hashtable literal. Preserve unknown states as null.
+    $bypassGain = $null
+    $bypassEffects = $null
+    if ($gain.Count -eq 1) { $bypassGain = Get-BypassState $gain[0] }
+    if ($effects.Count -eq 1) { $bypassEffects = Get-BypassState $effects[0] }
     return @{
         Folder = $values[-2]
         Filename = $values[-1]
         Button = Get-ControlPattern $button
-        BypassGain = if ($gain.Count -eq 1) { Get-BypassState $gain[0] }
-        BypassEffects = if ($effects.Count -eq 1) { Get-BypassState $effects[0] }
+        BypassGain = $bypassGain
+        BypassEffects = $bypassEffects
     }
 }
 
