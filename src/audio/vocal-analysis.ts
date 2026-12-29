@@ -55,7 +55,18 @@ function summarizeFrames(
   };
 }
 
-async function readAndTrack(clip: VocalClip, options: AnalysisOptions) {
+type Wave = Awaited<ReturnType<typeof readWaveWindow>>;
+
+// One reference per server. Keep only features, never the waveform or a path.
+export interface VocalFeatureCache {
+  entry?: { key: string; value: ReturnType<typeof extractFeatures> };
+}
+
+async function readAndTrack(
+  clip: VocalClip,
+  options: AnalysisOptions,
+  cache?: VocalFeatureCache,
+) {
   const wave = await readWaveWindow(
     clip.filePath,
     clip.startSeconds - clip.fileStartSeconds,
@@ -71,9 +82,37 @@ async function readAndTrack(clip: VocalClip, options: AnalysisOptions) {
       "UNSUPPORTED_WAV_FORMAT",
     );
   }
+  // Always reopen and hash before a hit, including for paginated reads.
+  if (!cache) return { wave, ...extractFeatures(wave, clip, options) };
+  const key = JSON.stringify([
+    wave.fileFingerprint,
+    wave.startFrame,
+    wave.endFrame,
+    clip.fileStartSeconds,
+    options,
+  ]);
+  if (cache.entry?.key !== key)
+    cache.entry = { key, value: extractFeatures(wave, clip, options) };
+  return { wave, ...cache.entry.value };
+}
+
+function extractFeatures(
+  wave: Wave,
+  clip: VocalClip,
+  options: AnalysisOptions,
+) {
   const frames = trackVocalPitch(wave.pcm, wave.sampleRate, options);
   const summary = summarizeFrames(frames, options);
+  // Exact clip RMS without another full file hash or an FFT pass.
+  let energy = 0;
+  for (const channel of wave.pcm)
+    for (const value of channel) energy += value * value;
+  const rmsDbfs = energy
+    ? 10 *
+      Math.log10(energy / ((wave.endFrame - wave.startFrame) * wave.pcm.length))
+    : null;
   const descriptor = {
+    rmsDbfs,
     fileFingerprint: wave.fileFingerprint,
     clipStartSeconds: clip.fileStartSeconds + wave.startFrame / wave.sampleRate,
     clipEndSeconds: clip.fileStartSeconds + wave.endFrame / wave.sampleRate,
@@ -81,14 +120,15 @@ async function readAndTrack(clip: VocalClip, options: AnalysisOptions) {
     sampleRate: wave.sampleRate,
     ...summary,
   };
-  return { frames, descriptor, wave };
+  return { frames, descriptor };
 }
 
 export async function analyzeVocalClip(
   clip: VocalClip,
   options: AnalysisOptions,
+  cache?: VocalFeatureCache,
 ) {
-  const { frames, descriptor } = await readAndTrack(clip, options);
+  const { frames, descriptor } = await readAndTrack(clip, options, cache);
   return { frames, descriptor };
 }
 

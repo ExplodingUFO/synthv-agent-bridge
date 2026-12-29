@@ -340,3 +340,45 @@ test("a controlled parameter sweep measures render changes or accepts explicit d
       "INVALID_ARGUMENT",
     );
 });
+
+test("cached pitch features are bounded to one reference and require a fresh file hash", async (t) => {
+  const { filePath, wav } = await session(t);
+  const { analyzeVocalClip } = await import("../src/audio/vocal-analysis.js");
+  const { pitchDefaults } = await import("../src/audio/voice-types.js");
+  const pitch = { ...pitchDefaults, modulation: { minHz: 3, maxHz: 9 } };
+  const cache = {};
+  const clip = {
+    filePath,
+    fileStartSeconds: 0,
+    startSeconds: 0,
+    endSeconds: 0.5,
+  };
+  const first = await analyzeVocalClip(clip, pitch, cache);
+  const pinned = {
+    ...clip,
+    expectedFileFingerprint: first.descriptor.fileFingerprint,
+  };
+  assert.equal(
+    (await analyzeVocalClip(pinned, pitch, cache)).frames,
+    first.frames,
+  );
+  const moved = await analyzeVocalClip(
+    { ...pinned, fileStartSeconds: 1, startSeconds: 1, endSeconds: 1.5 },
+    pitch,
+    cache,
+  );
+  assert.equal(moved.descriptor.clipStartSeconds, 1);
+  const refreshed = await analyzeVocalClip(clip, pitch, cache);
+  assert.notEqual(refreshed.frames, first.frames);
+  assert.notEqual(
+    (await analyzeVocalClip(clip, { ...pitch, hopMs: 10 }, cache)).frames,
+    refreshed.frames,
+  );
+  // Even a change outside the selected window must invalidate the pinned read.
+  wav.writeInt16LE(1, wav.length - 2);
+  await writeFile(filePath, wav);
+  await assert.rejects(
+    analyzeVocalClip(pinned, { ...pitch, hopMs: 10 }, cache),
+    { code: "AUDIO_FILE_CHANGED" },
+  );
+});

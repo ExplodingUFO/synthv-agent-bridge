@@ -1,3 +1,4 @@
+import type { VocalFeatureCache } from "../audio/vocal-analysis.js";
 import { pitchDefaults, pitchLimits } from "../audio/voice-types.js";
 import { z } from "zod";
 import { BridgeError } from "../errors.js";
@@ -9,7 +10,7 @@ const band = z.strictObject({
   minHz: z.number().min(1).max(15).default(3),
   maxHz: z.number().min(1).max(15).default(9),
 });
-const pitch = z
+export const pitch = z
   .strictObject({
     minHz: z
       .number()
@@ -123,6 +124,7 @@ const experiment = z.discriminatedUnion("kind", [
 ]);
 
 export function registerVocalAnalysis({ actions }: ActionDependencies) {
+  const cache: VocalFeatureCache = {};
   actions.define(
     "detect_vocal_pitch",
     {
@@ -135,7 +137,7 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
     async ({ pitch: options, page: request, ...clip }) => {
       validatePitch(options);
       const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
-      const { frames, descriptor } = await analyzeVocalClip(clip, options);
+      const { frames, descriptor } = await analyzeVocalClip(clip, options, cache);
       return {
         ...descriptor,
         pitch: options,
@@ -177,7 +179,7 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
       validatePitch(options);
       const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
       const { comparePerformances } = await import("../audio/alignment.js");
-      const a = await analyzeVocalClip(reference, options);
+      const a = await analyzeVocalClip(reference, options, cache);
       const b = await analyzeVocalClip(candidate, options);
       const { summary, matches } = comparePerformances(a.frames, b.frames, {
         alignment,
@@ -190,7 +192,13 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
         pitch: options,
         alignment,
         maxShiftSeconds,
-        summary,
+        summary: {
+          ...summary,
+          rmsDeltaDb:
+            a.descriptor.rmsDbfs !== null && b.descriptor.rmsDbfs !== null
+              ? b.descriptor.rmsDbfs - a.descriptor.rmsDbfs
+              : null,
+        },
         matches: detailPage(matches, request),
       };
     },
