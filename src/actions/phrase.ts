@@ -114,6 +114,12 @@ export function registerPhrase({
       description:
         "Read a selected phrase or absolute time range. Defaults to the current piano-roll Group. With contextMode=writeIntent, include notes, pitchControls and automation together to edit them in one apply_group_tuning command.",
       inputSchema: z.object({
+        useArrangementSelection: z
+          .boolean()
+          .optional()
+          .describe(
+            "Read exactly one vocal Group selected in the arrangement, independently of piano-roll focus. Omit locators and Context. For later pages pass just the cursorToken.",
+          ),
         trackIndex: indexSchema
           .optional()
           .describe(

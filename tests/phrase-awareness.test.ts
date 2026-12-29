@@ -418,3 +418,52 @@ function SV:getComputedAttributesForGroup() return {{accent="",phonemes={}}, {ph
     assert.deepEqual(notes.notes[0].computedAttributes.phonemes, []);
   },
 );
+
+test(
+  "arrangement phrase follows one vocal reference without changing piano-roll focus",
+  options,
+  async (t) => {
+    const call = await mockEditor(
+      t,
+      `
+group:addNote(makeNote())
+local target=makeGroup()
+target:addNote(makeNote())
+local second=makeReference(target,false)
+project.tracks[1]:addGroupReference(second)
+arrangementSelection:selectGroup(second)
+`,
+    );
+    const phrase = {
+      action: "get_phrase_context",
+      args: { useArrangementSelection: true },
+      contextMode: "writeIntent",
+    };
+    const selected = await call("sv_query", phrase);
+    assert.equal(selected.groupIndex, 2);
+    assert.equal(selected.scope.locatorSource, "arrangement_selection");
+    const { context } = await call("sv_describe", {
+      contextId: selected.contextId,
+    });
+    assert.equal(context.groupIndex, 2);
+    const summary = await call("sv_ui", {
+      action: "get_selection",
+      args: { summary: true },
+    });
+    assert.equal(summary.current.groupIndex, 1);
+    const conflict = await call(
+      "sv_query",
+      { ...phrase, args: { ...phrase.args, trackIndex: 1 } },
+      true,
+    );
+    assert.equal(conflict.error.code, "INVALID_ARGUMENT");
+    await call("sv_ui", {
+      action: "set_selection",
+      args: { scope: "arrangement", kind: "groups", operation: "clear" },
+    });
+    assert.equal(
+      (await call("sv_query", phrase, true)).error.code,
+      "SELECTION_UNAVAILABLE",
+    );
+  },
+);

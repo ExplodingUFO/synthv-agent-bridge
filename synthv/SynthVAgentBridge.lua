@@ -6623,7 +6623,26 @@ function handlers.get_phrase_context(payload)
     local includes = phraseIncludes(phrasePayload)
 
     local locatorSource = "explicit"
-    if not isProvided(phrasePayload.trackIndex) then
+    if optionalBoolean(phrasePayload.useArrangementSelection, "useArrangementSelection") then
+        if isProvided(phrasePayload.trackIndex) or isProvided(phrasePayload.groupIndex)
+            or isProvided(phrasePayload.groupUuid) or isProvided(phrasePayload.pageCursor) then
+            raiseBridgeError("INVALID_ARGUMENT", "Use arrangement selection without explicit locators or a cursor")
+        end
+        local selection = safeCall(function() return SV:getArrangement():getSelection() end)
+        if not selection or safeCall(function() return selection:hasUnfinishedEdits() end) == true then
+            raiseBridgeError("SELECTION_UNAVAILABLE", "Wait for the arrangement edit to finish")
+        end
+        local groups = safeCall(function() return selection:getSelectedGroups() end, {})
+        local selected = #groups == 1 and locateReference(groups[1])
+        if not selected or selected.instrumental then
+            raiseBridgeError("SELECTION_UNAVAILABLE", "Select exactly one vocal Group in the arrangement")
+        end
+        phrasePayload.trackIndex = selected.trackIndex
+        phrasePayload.groupIndex = selected.groupIndex
+        phrasePayload.groupUuid = selected.groupUuid
+        if phrasePayload.preferSelectedNotes == nil then phrasePayload.preferSelectedNotes = false end
+        locatorSource = "arrangement_selection"
+    elseif not isProvided(phrasePayload.trackIndex) then
         if isProvided(phrasePayload.groupIndex)
             or isProvided(phrasePayload.groupUuid) then
             raiseBridgeError(
