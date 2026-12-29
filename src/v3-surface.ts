@@ -1,3 +1,4 @@
+import { countOnly, fitListWindow } from "./query-window.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
   McpServer,
@@ -312,7 +313,7 @@ function hasContextGuards(entry: V3ContextEntry): boolean {
 function addRootContext(
   sourceAction: string,
   root: JsonRecord,
-  contexts: V3ContextStore,
+  contexts: Pick<V3ContextStore, "issue">,
   guardTokens: GuardTokenStore,
   mode: V3ContextMode,
   sessionToken: string | undefined,
@@ -358,7 +359,7 @@ function addRootContext(
 function addNestedContexts(
   action: string,
   root: JsonRecord,
-  contexts: V3ContextStore,
+  contexts: Pick<V3ContextStore, "issue">,
   guardTokens: GuardTokenStore,
   mode: V3ContextMode = "writeIntent",
   sessionToken?: string,
@@ -1363,6 +1364,7 @@ export function registerV3InternalAdapters(
           input.action === "get_phrase_context"
             ? normalizePhraseReadInclude(input.include, rawArgs)
             : input.include;
+        if (countOnly(input.action, input.fields)) rawArgs.countOnly = true;
         const prepared = prepareQueryArguments(input.action, rawArgs);
         let args = expandContext(
           input.action,
@@ -1403,14 +1405,18 @@ export function registerV3InternalAdapters(
         if (sessionChange !== undefined) {
           root.sessionReset = sessionResetResult(sessionChange);
         }
+        const page = contexts.stagePage();
         addNestedContexts(
           input.action,
           root,
-          contexts,
+          page,
           guardTokens,
           input.contextMode,
           await getSessionToken?.(),
         );
+        if (rawArgs.limit === undefined && input.fields === undefined) {
+          fitListWindow(input.action, root, shadowSource);
+        }
         const projectionStartedAtMs = Date.now();
         const projected = projectQueryResult(
           input.action,
@@ -1437,6 +1443,7 @@ export function registerV3InternalAdapters(
           projectionStrategy: projected.strategy,
         });
         enforceQueryResponseBudget(input.action, projected);
+        page.commit(projected.publicProjection);
         const shadow = projected.shadow;
         if (shadow !== undefined) {
           traceStage("shadowProjected", {

@@ -983,6 +983,7 @@ export function createServer(config: BridgeConfig): McpServer {
       description:
         "List a bounded page of tracks with 1-based storage indices, display order, group counts, note counts, and mixer state.",
       inputSchema: z.object({
+        countOnly: z.boolean().optional().describe("Only return the total. Avoid scanning items or allocating Contexts."),
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(128),
       }),
@@ -1001,6 +1002,10 @@ export function createServer(config: BridgeConfig): McpServer {
       description:
         "List a bounded page of reusable note groups with UUIDs, fingerprints, note counts, pitch-control counts, and reference counts.",
       inputSchema: z.object({
+        countOnly: z.boolean().optional().describe("Only return the total. Avoid scanning items or allocating Contexts."),
+        includeReferences: z.boolean().optional().describe("Include the track and timeline positions sharing each Group."),
+        referenceOffset: z.number().int().nonnegative().optional(),
+        referenceLimit: z.number().int().positive().max(1000).optional(),
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(1000).default(128),
       }),
