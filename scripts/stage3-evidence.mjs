@@ -44,7 +44,19 @@ function countDelta(before, after, amount) {
   return Number.isSafeInteger(before) && after === before + amount;
 }
 
-function expectedEffect(action, before, after, fixture, args) {
+export function generatedRetakeId(before, after, acknowledgedId) {
+  const ids = after.trackedTakeIds;
+  const id = ids.at(-1);
+  if (!countDelta(before.takeCount, after.takeCount, 1) ||
+      !Number.isSafeInteger(id) || id < 1 || before.trackedTakeIds.includes(id) ||
+      !same(ids.slice(0, -1), before.trackedTakeIds) ||
+      (acknowledgedId !== undefined && id !== acknowledgedId)) {
+    throw new Error("Stage 3 did not observe the requested effect for generate_note_retake.");
+  }
+  return id;
+}
+
+function expectedEffect(action, before, after, fixture, args, outcome) {
   const track = (state, index) => state.tracks.tracks.find((item) => item.trackIndex === index);
   const libraryGroup = (state, index) => state.groups.groups.find((item) => item.libraryIndex === index);
   const group = (state) => targetGroup(state, fixture);
@@ -70,7 +82,7 @@ function expectedEffect(action, before, after, fixture, args) {
     case "delete_group_reference":
     case "clone_group_reference": {
       const delta = action === "delete_group_reference" ? -1 : 1;
-      const index = args.targetTrackIndex ?? args.trackIndex ?? fixture.scratchTrackIndex;
+      const index = action === "clone_group_reference" ? fixture.trackIndex : fixture.scratchTrackIndex;
       const id = action === "add_group_reference" ? fixture.unusedLibraryIndex : fixture.referencedLibraryIndex;
       return countDelta(track(before, index).groupCount, track(after, index).groupCount, delta) &&
         countDelta(libraryGroup(before, id).referenceCount, libraryGroup(after, id).referenceCount, delta);
@@ -114,10 +126,12 @@ function expectedEffect(action, before, after, fixture, args) {
       return changedTo(even(before), even(after), changes.evenSyllableDuration);
     }
     case "generate_note_retake":
-      return countDelta(before.retakes.takeCount, after.retakes.takeCount, 1);
+      generatedRetakeId(before.retakes, after.retakes, outcome?.generatedTakeId);
+      return true;
     case "delete_note_retake":
       return countDelta(before.retakes.takeCount, after.retakes.takeCount, -1) &&
-        before.retakes.trackedTakeIds.includes(args.takeId) && !after.retakes.trackedTakeIds.includes(args.takeId);
+        before.retakes.trackedTakeIds.includes(args.takeId) &&
+        same(before.retakes.trackedTakeIds.filter((id) => id !== args.takeId), after.retakes.trackedTakeIds);
     case "add_pitch_controls":
       return countDelta(controls(before).length, controls(after).length, 1) &&
         controls(after).some((item) => item.position === args.pitchControls[0].position &&
@@ -170,16 +184,21 @@ function expectedEffect(action, before, after, fixture, args) {
   }
 }
 
-export function verifyWriteEffect(action, before, after, fixture, args) {
+export function verifyWriteEffect(action, before, after, fixture, args, outcome) {
   const writtenDigest = digest(after);
   const changed = writtenDigest !== digest(before);
   // The public host API does not expose the active take. The rest of the
   // observed fixture must remain unchanged, even during this manual check.
   if (action === "activate_note_retake") {
     if (changed) throw new Error("Retake activation changed other observed fixture state.");
+    if (outcome?.verificationScope !== "takeCountAndTrackedIds" ||
+        outcome.activationVerified !== false || outcome.requestedTakeId !== args.takeId ||
+        !before.retakes.trackedTakeIds.includes(args.takeId)) {
+      throw new Error("Unexpected Stage 3 Retake activation receipt.");
+    }
     return { writtenDigest, manualReviewRequired: true };
   }
-  if (!changed || !expectedEffect(action, before, after, fixture, args)) {
+  if (!changed || !expectedEffect(action, before, after, fixture, args, outcome)) {
     throw new Error(`Stage 3 did not observe the requested effect for ${action}.`);
   }
   if (action !== "script_data" && !same(before.metadata, after.metadata)) {

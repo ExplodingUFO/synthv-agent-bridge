@@ -7,8 +7,16 @@ import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
 import { SERVER_VERSION } from "../src/config.js";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { createActionDefinitions } from "../src/actions/index.js";
+import { addNestedContexts } from "../src/context-capture.js";
+import { expandContext } from "../src/context-expansion.js";
+import { GuardTokenStore } from "../src/guard-token-store.js";
+import { V3ContextStore } from "../src/v3-context-store.js";
+import { queryProjectionActionNames } from "../src/v3-query-projector.js";
 
 import {
+  STAGE3_METADATA_TARGET,
   STAGE3_QUERY_ACTIONS,
   STAGE3_VERIFIED_WRITE_ACTIONS,
   createStage3ReadPlan,
@@ -18,12 +26,21 @@ import {
 
 const absoluteTestProject = path.resolve("test.svp");
 
-test("Stage 3 read plan schedules exactly 1,000 calls across all 17 Query actions", () => {
+function distribution(total: number, count: number) {
+  return Array.from({ length: count }, (_, index) =>
+    Math.floor(total / count) + Number(index < total % count));
+}
+
+test("Stage 3 read plan schedules exactly 1,000 calls across the public Query catalog", () => {
+  const catalog = queryProjectionActionNames();
+  assert.deepEqual([...STAGE3_QUERY_ACTIONS].sort(), [...catalog].sort());
+  const source = readFileSync("scripts/release-validation-v3.mjs", "utf8");
+  for (const action of catalog) assert.ok(source.includes(`case "${action}"`), action);
   const plan = createStage3ReadPlan(1_000);
 
   assert.equal(plan.length, 1_000);
   assert.deepEqual(
-    plan.slice(0, 17).map((entry) => entry.action),
+    plan.slice(0, catalog.length).map((entry) => entry.action),
     STAGE3_QUERY_ACTIONS,
   );
 
@@ -31,10 +48,10 @@ test("Stage 3 read plan schedules exactly 1,000 calls across all 17 Query action
   for (const entry of plan) {
     counts.set(entry.action, (counts.get(entry.action) ?? 0) + 1);
   }
-  assert.equal(counts.size, 17);
+  assert.equal(counts.size, catalog.length);
   assert.deepEqual(
     STAGE3_QUERY_ACTIONS.map((action) => counts.get(action)),
-    [59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 58, 58, 58],
+    distribution(plan.length, catalog.length),
   );
 });
 
@@ -54,10 +71,7 @@ test("Stage 3 write plan schedules 200 calls with at least three per verified ac
   assert.ok([...counts.values()].every((count) => count >= 3));
   assert.deepEqual(
     STAGE3_VERIFIED_WRITE_ACTIONS.map((action) => counts.get(action)),
-    [
-      ...Array.from({ length: 14 }, () => 7),
-      ...Array.from({ length: 17 }, () => 6),
-    ],
+    distribution(plan.length, STAGE3_VERIFIED_WRITE_ACTIONS.length),
   );
 });
 
@@ -78,7 +92,9 @@ test("Stage 3 write/Undo driver has one reversible fixture for every verified wr
   assert.match(source, /payload\.undoRecords !== 1/u);
   assert.match(source, /payload\.verified !== true/u);
   assert.match(source, /requiresVisibleSynthVUndo: true/u);
-  assert.match(source, /reread\.trackedTakeIds/u);
+  assert.doesNotMatch(source, /FileIpcClient/u);
+  assert.match(source, /sourceContextId: referencedGroupRead\.contextId/u);
+  assert.match(source, /destinationContextId: scratchTrackRead\.contextId/u);
   assert.match(source, /endPosition: 10_000_000_000, parameter: "tension", threshold: 4/u);
   assert.match(source, /"linked-clone-write": runWrite/u);
   assert.match(source, /30 - state\.completed\.length/u);
@@ -96,7 +112,12 @@ test("Stage 3 one-hour soak synchronizes writes, resources, reloads, and idle ti
 
   assert.match(source, /\[double\]\$DurationHours = 1/u);
   assert.match(source, /\[int\]\$WriteCount = 200/u);
-  assert.match(source, /"--iterations", "17"/u);
+  assert.match(source, /\$readDriver, "--dry-run"/u);
+  assert.match(source, /\$readsPerCycle = \[int\]\$readPlan\.actionCount/u);
+  assert.match(source, /"--iterations", \[string\]\$readsPerCycle/u);
+  assert.match(source, /\$read\.actionCounts\.\$action -ne 1/u);
+  assert.equal(source.match(/\$readCount \+= Invoke-SoakReadCycle/gu)?.length, 2);
+  assert.match(source, /\$expectedReadCount = \$WriteCount \* \$readsPerCycle/u);
   assert.match(source, /"--mode", "reload"/u);
   assert.match(source, /Invoke-VisibleUndo|stage3-visible-undo-loop/u);
   assert.match(source, /while \(\[DateTimeOffset\]::UtcNow -lt \$scheduledNext\)/u);
@@ -158,13 +179,14 @@ test("Stage 3 resource quiescence regression rejects samples crossed by later wr
 });
 
 test("release validation CLI dry-run emits a redacted plan without connecting to SynthV", () => {
+  const iterations = STAGE3_QUERY_ACTIONS.length * 2;
   const result = spawnSync(
     process.execPath,
     [
       "scripts/release-validation-v3.mjs",
       "--dry-run",
       "--iterations",
-      "34",
+      String(iterations),
     ],
     { cwd: process.cwd(), encoding: "utf8" },
   );
@@ -172,12 +194,12 @@ test("release validation CLI dry-run emits a redacted plan without connecting to
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, "");
   assert.deepEqual(JSON.parse(result.stdout), {
-    actionCount: 17,
+    actionCount: STAGE3_QUERY_ACTIONS.length,
     actionDistribution: Object.fromEntries(
       STAGE3_QUERY_ACTIONS.map((action) => [action, 2]),
     ),
     dryRun: true,
-    iterations: 34,
+    iterations,
     mode: "stage3Reads",
     projectDataIncluded: false,
   });
@@ -317,12 +339,16 @@ test("Stage 3 read runner stops on an oversized public Query response", async ()
   assert.equal(queries, 1);
 });
 
-const evidence = await import(new URL("../../scripts/stage3-evidence.mjs", import.meta.url).href);
-const validation = await import(new URL("../../scripts/stage3-client.mjs", import.meta.url).href);
+const script = (file: string) => import(pathToFileURL(path.resolve("scripts", file)).href);
+const evidence = await script("stage3-evidence.mjs");
+const validation = await script("stage3-client.mjs");
+const driver = await script("stage3-write-undo-v3.mjs");
 
 test("validation launch uses one resolved IPC directory and forwards only runtime settings", () => {
   const directory = path.resolve("临时 目录");
+  const policy = '{ "actions": ["get_script_data"], "maxWrites": 0 }';
   const env = validation.validationEnvironment({
+    SYNTHV_AGENT_BRIDGE_POLICY: policy,
     SYNTHV_AGENT_BRIDGE_DIR: directory,
     SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: "4200",
     SYNTHV_AGENT_TRACE_ENABLED: "1",
@@ -332,6 +358,135 @@ test("validation launch uses one resolved IPC directory and forwards only runtim
   assert.equal(env.SYNTHV_AGENT_BRIDGE_TIMEOUT_MS, "4200");
   assert.equal(env.SYNTHV_AGENT_TRACE_ENABLED, "0");
   assert.equal(env.PRIVATE_VALUE, undefined);
+  assert.equal(env.SYNTHV_AGENT_BRIDGE_POLICY, policy);
+  assert.ok(!Object.hasOwn(validation.validationEnvironment({}), "SYNTHV_AGENT_BRIDGE_POLICY"));
+  assert.throws(() => validation.validationEnvironment({ SYNTHV_AGENT_BRIDGE_POLICY: "private-invalid" }),
+    (error: Error) => /Invalid SYNTHV_AGENT_BRIDGE_POLICY/u.test(error.message) &&
+      !error.message.includes("private-invalid"));
+});
+
+function toolResult(payload: object) {
+  return { content: [{ type: "text", text: JSON.stringify(payload) }] };
+}
+
+test("Stage 3 compares the public metadata value without the query trace", async () => {
+  const fixture = { projectFile: absoluteTestProject, trackIndex: 1, groupIndex: 2, noteIndex: 1 };
+  const status = { projectFile: absoluteTestProject, executorBuildId: "build", sessionToken: "session" };
+  let trace = 0;
+  const value = { actionIteration: 1 };
+  const client = {
+    async callTool({ name, arguments: input }: { name: string; arguments: Record<string, unknown> }) {
+      if (name === "sv_status") return toolResult({
+        connected: true, fresh: true, status, coherence: { state: "matched", writesAllowed: true },
+      });
+      assert.equal(name, "sv_query");
+      assert.equal(input.contextMode, "readOnly");
+      if (input.action === "get_script_data") {
+        assert.deepEqual(input.args, { ...STAGE3_METADATA_TARGET, operation: "get" });
+        return toolResult({ exists: true, value, traceId: String(++trace), byteCount: 21 });
+      }
+      return toolResult({ tracks: [], traceId: String(++trace) });
+    },
+  };
+  const before = await driver.captureState(client, fixture, status);
+  const after = await driver.captureState(client, fixture, status);
+  assert.deepEqual(before.metadata, { exists: true, value });
+  assert.deepEqual(after.metadata, before.metadata);
+  assert.equal(evidence.digest(before), evidence.digest(after));
+});
+
+test("Stage 3 write fixtures expand fresh guards and satisfy the action schemas", async () => {
+  const contexts = new V3ContextStore();
+  const guardTokens = new GuardTokenStore();
+  // Only the input schemas are used. No action handler or transport runs.
+  const definitions = createActionDefinitions({ client: null!, sidebar: null!, guardTokens });
+  const state = {
+    fixture: { trackIndex: 1, groupIndex: 2, scratchTrackIndex: 3, noteIndex: 1, takeId: 8 },
+    scoreFile: path.resolve("probe.musicxml"),
+  };
+  const client = {
+    async callTool({ name, arguments: input }: {
+      name: string;
+      arguments: { action: string; args: Record<string, unknown>; contextMode: "writeIntent" | "readOnly" };
+    }) {
+      assert.equal(name, "sv_query");
+      const { action, args, contextMode } = input;
+      definitions.get(action)!.inputSchema.parse(args);
+      if (action === "inspect_score_file") return toolResult({
+        fileFingerprint: "sha256:" + "0".repeat(64), selectedPreview: { preview: { notes: [{}] } },
+      });
+      assert.equal(contextMode, "writeIntent");
+      const group = { trackIndex: args.trackIndex, groupIndex: args.groupIndex, groupUuid: "group" };
+      const responses: Record<string, Record<string, unknown>> = {
+        list_tracks: { tracks: [1, 3].map(trackIndex => ({ trackIndex, trackFingerprint: "track" + trackIndex })) },
+        list_note_groups: { groups: [{
+          name: "Stage 3 Unused Scratch", libraryIndex: 4, groupUuid: "unused", fingerprint: "library",
+        }] },
+        get_time_axis: { fingerprint: "axis" },
+        get_group_voice: { ...group, referenceFingerprint: "voice" },
+        get_track_notes: { trackIndex: args.trackIndex, groups: [{
+          ...group, referenceFingerprint: "reference", notes: [{ noteIndex: Number(args.offset) + 1, fingerprint: "note" }],
+        }] },
+        get_note_retakes: { ...group, noteIndex: args.noteIndex, noteFingerprint: "retake" },
+        get_pitch_controls: { ...group, pitchControls: [{ pitchControlIndex: 1, fingerprint: "control" }] },
+        get_automation: { ...group, parameter: args.parameter, fingerprint: "curve" },
+        get_track_mixer: {
+          trackIndex: args.trackIndex, trackFingerprint: "mixer", gainDecibel: 0, muted: false, solo: false, pan: 0,
+        },
+      };
+      const response = responses[action];
+      assert.ok(response, action);
+      addNestedContexts(action, response, contexts, guardTokens, contextMode, "session");
+      return toolResult(response);
+    },
+  };
+  for (const action of [...STAGE3_VERIFIED_WRITE_ACTIONS, "clone_group_reference"]) {
+    const built = action === "clone_group_reference"
+      ? await driver.buildLinkedClone(client, state)
+      : await driver.buildWrite(client, state, { action, actionIteration: 1 });
+    const args = expandContext(action, built.args, built.contextId, contexts, "writeIntent");
+    definitions.get(action)!.inputSchema.parse(args);
+    if (action === "add_group_reference") {
+      assert.equal(args.targetFingerprint, "library");
+      assert.equal(args.trackFingerprint, "track3");
+    }
+    if (action === "clone_group_reference") {
+      assert.equal(args.cloneIntent, "linked");
+      assert.equal(args.sourceTrackIndex, 3);
+      assert.equal(args.sourceReferenceFingerprint, "reference");
+      assert.equal(args.targetTrackFingerprint, "track1");
+    }
+    if (action.endsWith("_note_retake")) assert.equal(args.fingerprint, "retake");
+    if (action === "set_track_mixer") {
+      assert.equal(args.trackFingerprint, "mixer");
+      assert.deepEqual(args.expectedMixer, { gainDecibel: 0, muted: false, solo: false, pan: 0 });
+    }
+  }
+});
+
+test("only Retake activation uses observable evidence and still requires a changed one-Undo receipt", async () => {
+  const receipt = {
+    outcome: "changed", verified: true, undoRecords: 1, requestedTakeId: 8,
+    activationVerified: false, verificationScope: "takeCountAndTrackedIds",
+  };
+  const client = {
+    async callTool({ arguments: input }: { arguments: { expectedEffect: string; action: string } }) {
+      assert.equal(input.expectedEffect, input.action === "activate_note_retake" ? "allowAlreadySatisfied" : "mustChange");
+      return toolResult(receipt);
+    },
+  };
+  const action = "activate_note_retake";
+  const args = { takeId: 8 };
+  const before = { retakes: { trackedTakeIds: [8], takeCount: 2 } };
+  const activate = () => driver.command(client, action, args, "context");
+  await driver.command(client, "generate_note_retake", {}, "context");
+  const result = await activate();
+  const verify = (outcome: object) => evidence.verifyWriteEffect(action, before, before, {}, args, outcome);
+  assert.equal(verify(result).manualReviewRequired, true);
+  assert.throws(() => verify({ ...result, requestedTakeId: 9 }), /activation receipt/u);
+  assert.throws(() => verify({ ...result, activationVerified: true }), /activation receipt/u);
+  receipt.outcome = "alreadySatisfied";
+  await assert.rejects(activate(), /changed\/one Undo/u);
 });
 
 test("Stage 3 reads fresh project, build and session identity around observations", async () => {
@@ -375,8 +530,6 @@ test("Stage 3 needs a target change and a separate Undo observation, including m
     preparedDigest), /post-write/u);
   assert.throws(() => verifyRestoration({ ...state, pending: null }, digest(written)), /prepared fixture/u);
   assert.throws(() => assertCompleteReadback([{ hasMore: true }]), /bounded/u);
-  const manual = verifyWriteEffect("activate_note_retake", before, before, {}, {});
-  assert.equal(manual.manualReviewRequired, true);
   assert.throws(() => verifyWriteEffect("activate_note_retake", before, written, {}, {}), /other observed/u);
 });
 
@@ -408,9 +561,9 @@ test("Stage 3 checks the requested changes in each readback family", () => {
   change("delete_track", start, tracks());
   change("update_track", start, tracks("new"), { name: "new" });
   change("set_track_mixer", start, tracks("scratch", 2, 0.2), { pan: 0.2 });
-  change("add_group_reference", start, tracks("scratch", 3, 0, 1, 1), { trackIndex: 2 });
+  change("add_group_reference", start, tracks("scratch", 3, 0, 1, 1));
   change("delete_group_reference", start, tracks("scratch", 1, 0, 0));
-  change("clone_group_reference", start, tracks("scratch", 2, 0, 2), { targetTrackIndex: 1 });
+  change("clone_group_reference", start, tracks("scratch", 2, 0, 2), { cloneIntent: "linked" });
   change("delete_note_group", start, tracks("scratch", 2, 0, 1, -1));
   change("create_note_group", start, { groups: { groupCount: 3, groups: [{ name: "extra2", noteCount: 1 }] } },
     { name: "extra2", notes: [{}] });
@@ -446,6 +599,10 @@ test("Stage 3 checks the requested changes in each readback family", () => {
     { edits: [{ noteIndex: 1, changes: { evenSyllableDuration: false } }] });
   const retakes = (...ids: number[]) => ({ retakes: { takeCount: ids.length, trackedTakeIds: ids } });
   change("generate_note_retake", retakes(), retakes(1));
+  assert.equal(evidence.generatedRetakeId(retakes(9).retakes, retakes(9, 3).retakes), 3);
+  assert.throws(() => evidence.generatedRetakeId(retakes(9).retakes, retakes(9, 3).retakes, 9), /requested effect/u);
+  assert.throws(() => verifyWriteEffect("generate_note_retake", retakes(9), retakes(7, 3), fixture, {}),
+    /requested effect/u);
   change("delete_note_retake", retakes(1), retakes(), { takeId: 1 });
   const control = { pitchControlIndex: 1, position: 10, pitch: 2 };
   const pitch = (...items: object[]) => ({ pitchControls: { pitchControls: items } });

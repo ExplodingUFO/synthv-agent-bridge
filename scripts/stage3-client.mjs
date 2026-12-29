@@ -13,6 +13,9 @@ export function validationEnvironment(env, traceEnabled) {
     SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS: String(config.staleRequestMs),
     SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS: String(config.statusStaleMs),
   };
+  if (env.SYNTHV_AGENT_BRIDGE_POLICY !== undefined) {
+    result.SYNTHV_AGENT_BRIDGE_POLICY = env.SYNTHV_AGENT_BRIDGE_POLICY;
+  }
   const trace = traceEnabled === undefined ? env.SYNTHV_AGENT_TRACE_ENABLED : traceEnabled ? "1" : "0";
   if (trace !== undefined) result.SYNTHV_AGENT_TRACE_ENABLED = trace;
   return result;

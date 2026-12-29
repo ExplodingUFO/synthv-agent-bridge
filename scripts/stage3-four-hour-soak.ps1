@@ -79,6 +79,27 @@ function Invoke-JsonCommand {
     }
 }
 
+function Invoke-SoakReadCycle {
+    $read = Invoke-JsonCommand "node" @(
+        $readDriver,
+        "--live",
+        "--iterations", [string]$readsPerCycle,
+        "--project-file", $ProjectFile,
+        "--track-index", [string]$TrackIndex,
+        "--group-index", [string]$GroupIndex,
+        "--note-index", [string]$NoteIndex
+    ) -TransientBaselineAttempts 3
+    if ([int]$read.completedQueries -ne $readsPerCycle) {
+        throw "The soak read cycle did not complete its $readsPerCycle reads."
+    }
+    foreach ($action in $readActions) {
+        if ([int]$read.actionCounts.$action -ne 1) {
+            throw "The soak cycle did not complete exactly one read for $action."
+        }
+    }
+    return [int]$read.completedQueries
+}
+
 function Get-ResourceEvents {
     if (-not (Test-Path -LiteralPath $ResourceLogFile)) {
         return @()
@@ -165,6 +186,12 @@ if ($RequireResourceCheckpoints -and $WriteCount -ne 200) {
 }
 
 Set-Location $repoRoot
+$readPlan = Invoke-JsonCommand "node" @($readDriver, "--dry-run")
+$readsPerCycle = [int]$readPlan.actionCount
+$readActions = @($readPlan.actionDistribution.PSObject.Properties.Name)
+if ($readsPerCycle -lt 1 -or $readsPerCycle -ne $readActions.Count) {
+    throw "The Stage 3 read catalog is missing or inconsistent."
+}
 $priorLastCycle = $null
 if ($Resume) {
     if (-not (Test-Path -LiteralPath $LogFile)) {
@@ -182,6 +209,7 @@ if ($Resume) {
     }
     if (
         [int]$priorStart.writeCount -ne $WriteCount -or
+        [int]$priorStart.readsPerCycle -ne $readsPerCycle -or
         [int]$priorStart.reloadEvery -ne $ReloadEvery
     ) {
         throw "Resume parameters do not match the original soak plan."
@@ -256,19 +284,7 @@ try {
         if ($stateCompleted -eq ($completedWrites + 1)) {
             $recoveredCompletion = (Get-Content -LiteralPath $StateFile -Raw |
                 ConvertFrom-Json).completed | Select-Object -Last 1
-            $read = Invoke-JsonCommand "node" @(
-                $readDriver,
-                "--live",
-                "--iterations", "17",
-                "--project-file", $ProjectFile,
-                "--track-index", [string]$TrackIndex,
-                "--group-index", [string]$GroupIndex,
-                "--note-index", [string]$NoteIndex
-            ) -TransientBaselineAttempts 3
-            if ([int]$read.completedQueries -ne 17) {
-                throw "The recovered soak cycle did not complete its 17 reads."
-            }
-            $readCount += [int]$read.completedQueries
+            $readCount += Invoke-SoakReadCycle
             $completedWrites = $stateCompleted
             $reloaded = $false
             if (($completedWrites % $ReloadEvery) -eq 0) {
@@ -318,6 +334,7 @@ try {
             deadline = $deadline.ToString("o")
             durationHours = $DurationHours
             writeCount = $WriteCount
+            readsPerCycle = $readsPerCycle
             reloadEvery = $ReloadEvery
             preparedDigest = $initial.preparedDigest
         })
@@ -332,19 +349,7 @@ try {
         $writeResult = (($writeOutput -join [Environment]::NewLine) | ConvertFrom-Json)
         $completedWrites = $index
 
-        $read = Invoke-JsonCommand "node" @(
-            $readDriver,
-            "--live",
-            "--iterations", "17",
-            "--project-file", $ProjectFile,
-            "--track-index", [string]$TrackIndex,
-            "--group-index", [string]$GroupIndex,
-            "--note-index", [string]$NoteIndex
-        ) -TransientBaselineAttempts 3
-        if ([int]$read.completedQueries -ne 17) {
-            throw "The 17-action soak read cycle did not complete."
-        }
-        $readCount += [int]$read.completedQueries
+        $readCount += Invoke-SoakReadCycle
 
         $reloaded = $false
         if (($index % $ReloadEvery) -eq 0) {
@@ -411,7 +416,7 @@ try {
         "--project-file", $ProjectFile,
         "--state-file", $StateFile
     )
-    $expectedReadCount = $WriteCount * 17
+    $expectedReadCount = $WriteCount * $readsPerCycle
     $expectedReloadCount = [Math]::Floor($WriteCount / $ReloadEvery)
     if ($null -ne $final.pending) {
         throw "The final soak state still has a write awaiting visible Undo verification."

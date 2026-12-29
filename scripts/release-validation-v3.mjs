@@ -8,6 +8,7 @@ import path from "node:path";
 import { openClient, readToolPayload, bridgeBaseline } from "./stage3-client.mjs";
 
 import {
+  STAGE3_METADATA_TARGET,
   STAGE3_QUERY_ACTIONS,
   createStage3ReadPlan,
   runStage3ReadValidation,
@@ -204,6 +205,8 @@ function queryArguments(action, target, scoreFile) {
         positions: [0],
         responseMode: "compact",
       };
+    case "get_script_data":
+      return { ...STAGE3_METADATA_TARGET, operation: "get" };
     case "get_track_mixer":
       return { trackIndex: target.trackIndex };
     default:

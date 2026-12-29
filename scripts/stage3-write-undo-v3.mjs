@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { FileIpcClient } from "../dist/src/ipc/file-ipc-client.js";
-import { loadConfig } from "../dist/src/config.js";
-import { digest, assertCompleteReadback, verifyWriteEffect, verifyRestoration } from "./stage3-evidence.mjs";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { digest, assertCompleteReadback, generatedRetakeId, verifyWriteEffect, verifyRestoration } from "./stage3-evidence.mjs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,11 +11,11 @@ import process from "node:process";
 import { openClient, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stage3-client.mjs";
 
 import {
+  STAGE3_METADATA_TARGET,
   STAGE3_VERIFIED_WRITE_ACTIONS,
   createStage3WritePlan,
 } from "../dist/src/release-validation-v3.js";
 
-const METADATA_KEY = "synthv-agent-bridge.stage3-write";
 const STATE_FILE = path.join(os.tmpdir(), "synthv-agent-stage3-write-undo.json");
 const SCORE_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <score-partwise version="4.0">
@@ -86,7 +86,10 @@ async function query(client, action, args, contextMode = "readOnly") {
   );
 }
 
-async function command(client, action, args, contextId) {
+export async function command(client, action, args, contextId) {
+  // The host cannot expose a change of active take. Still require one
+  // verified Undo record and check its observable scope after saving pending.
+  const activation = action === "activate_note_retake";
   const payload = requireSuccess(
     await client.callTool({
       name: "sv_command",
@@ -94,7 +97,7 @@ async function command(client, action, args, contextId) {
         action,
         args,
         ...(contextId === undefined ? {} : { contextId }),
-        expectedEffect: "mustChange",
+        expectedEffect: activation ? "allowAlreadySatisfied" : "mustChange",
       },
     }),
     `sv_command:${action}`,
@@ -111,12 +114,10 @@ async function command(client, action, args, contextId) {
   return payload;
 }
 
-async function captureState(client, fixture, expected) {
+export async function captureState(client, fixture, expected) {
   assertStableBaseline(expected, await bridgeBaseline(client, fixture.projectFile));
-  // Only the validation fixture may read back its own namespaced key. The
-  // public command still supports set/remove exclusively.
-  const metadata = await new FileIpcClient(loadConfig()).send("script_data", {
-    operation: "get", objectType: "project", key: METADATA_KEY,
+  const metadata = await query(client, "get_script_data", {
+    ...STAGE3_METADATA_TARGET, operation: "get",
   });
   if (typeof metadata?.exists !== "boolean" || (metadata.exists && !("value" in metadata))) {
     throw new Error("Missing Stage 3 metadata readback.");
@@ -183,6 +184,7 @@ async function captureState(client, fixture, expected) {
   ]);
   assertStableBaseline(expected, await bridgeBaseline(client, fixture.projectFile));
   return {
+    // Compare only the stored state, excluding the per-query traceId.
     metadata: { exists: metadata.exists, value: metadata.value },
     automations: { breathiness, loudness, tension },
     groups,
@@ -203,6 +205,11 @@ function itemContext(items, predicate, label) {
     throw new Error(`Expected one write Context for ${label}; found ${matches.length}.`);
   }
   return matches[0];
+}
+
+async function targetTrack(client, trackIndex) {
+  const tracks = await query(client, "list_tracks", { limit: 128, offset: 0 }, "writeIntent");
+  return itemContext(tracks.tracks, (track) => track.trackIndex === trackIndex, "target Track");
 }
 
 async function targetNotes(client, fixture, noteIndex, limit = 1) {
@@ -313,8 +320,11 @@ async function prepare(options) {
     await command(
       client,
       "add_group_reference",
-      { trackIndex: scratchTrackIndex, timeOffset: 2_822_400_000 },
-      referencedGroupRead.contextId,
+      {
+        sourceContextId: referencedGroupRead.contextId,
+        destinationContextId: scratchTrackRead.contextId,
+        timeOffset: 2_822_400_000,
+      },
     );
 
     const fixture = {
@@ -339,24 +349,8 @@ async function prepare(options) {
       },
       retakeContext.contextId,
     );
-    let takeId = generated.generatedTakeId ?? generated.takeId;
-    if (!Number.isSafeInteger(takeId)) {
-      const reread = await query(client, "get_note_retakes", {
-        groupIndex: fixture.groupIndex,
-        noteIndex: fixture.noteIndex + 1,
-        trackIndex: fixture.trackIndex,
-      });
-      const ids = [
-        ...(reread.trackedTakeIds ?? []),
-        ...(reread.retakes ?? reread.takes ?? []).map((take) => take.takeId ?? take.id),
-      ].filter((value) => Number.isSafeInteger(value) && value > 0);
-      takeId = Math.max(...ids);
-    }
-    if (!Number.isSafeInteger(takeId) || takeId < 1) {
-      throw new Error("Scratch Retake setup did not expose a non-default takeId.");
-    }
-    fixture.takeId = takeId;
     const baseline = await captureState(client, fixture, status);
+    fixture.takeId = generatedRetakeId(retakeContext, baseline.retakes, generated.generatedTakeId);
     const state = {
       completed: [],
       createdAt: new Date().toISOString(),
@@ -388,7 +382,7 @@ async function loadState(stateFile) {
   return JSON.parse(await readFile(stateFile, "utf8"));
 }
 
-async function buildWrite(client, state, planEntry) {
+export async function buildWrite(client, state, planEntry) {
   const fixture = state.fixture;
   const iteration = planEntry.actionIteration;
   switch (planEntry.action) {
@@ -424,29 +418,23 @@ async function buildWrite(client, state, planEntry) {
         (group) => group.name === "Stage 3 Unused Scratch",
         "unused library Group",
       );
+      const destination = await targetTrack(client, fixture.scratchTrackIndex);
       return {
-        args: { trackIndex: fixture.scratchTrackIndex, timeOffset: 4_233_600_000 },
-        contextId: target.contextId,
+        args: {
+          sourceContextId: target.contextId,
+          destinationContextId: destination.contextId,
+          timeOffset: 4_233_600_000,
+        },
       };
     }
     case "add_track":
       return { args: { name: `Stage 3 Added ${iteration}` } };
     case "update_track": {
-      const tracks = await query(client, "list_tracks", { limit: 128, offset: 0 }, "writeIntent");
-      const target = itemContext(
-        tracks.tracks,
-        (track) => track.trackIndex === fixture.scratchTrackIndex,
-        "scratch Track",
-      );
+      const target = await targetTrack(client, fixture.scratchTrackIndex);
       return { args: { name: `Stage 3 Scratch Changed ${iteration}` }, contextId: target.contextId };
     }
     case "delete_track": {
-      const tracks = await query(client, "list_tracks", { limit: 128, offset: 0 }, "writeIntent");
-      const target = itemContext(
-        tracks.tracks,
-        (track) => track.trackIndex === fixture.scratchTrackIndex,
-        "scratch Track",
-      );
+      const target = await targetTrack(client, fixture.scratchTrackIndex);
       return { args: {}, contextId: target.contextId };
     }
     case "update_group": {
@@ -568,8 +556,7 @@ async function buildWrite(client, state, planEntry) {
     case "script_data":
       return {
         args: {
-          key: METADATA_KEY,
-          objectType: "project",
+          ...STAGE3_METADATA_TARGET,
           operation: "set",
           value: { actionIteration: iteration },
         },
@@ -632,7 +619,7 @@ async function buildWrite(client, state, planEntry) {
   }
 }
 
-async function buildLinkedClone(client, state) {
+export async function buildLinkedClone(client, state) {
   const source = await query(
     client,
     "get_track_notes",
@@ -649,15 +636,13 @@ async function buildLinkedClone(client, state) {
     (group) => group.groupIndex === 2,
     "linked-clone source Group Reference",
   );
-  await query(
-    client,
-    "list_tracks",
-    { limit: 128, offset: 0 },
-    "writeIntent",
-  );
+  const destination = await targetTrack(client, state.fixture.trackIndex);
   return {
-    args: { cloneIntent: "linked", targetTrackIndex: state.fixture.trackIndex },
-    contextId: sourceGroup.contextId,
+    args: {
+      cloneIntent: "linked",
+      sourceContextId: sourceGroup.contextId,
+      destinationContextId: destination.contextId,
+    },
   };
 }
 
@@ -702,7 +687,7 @@ async function runWrite(options) {
     await saveState(options, state);
     const written = await captureState(client, state.fixture, state);
     const evidence = verifyWriteEffect(
-      entry.action, before, written, { ...state.fixture, ...built.expected }, built.args,
+      entry.action, before, written, { ...state.fixture, ...built.expected }, built.args, outcome,
     );
     Object.assign(state.pending, evidence);
     await saveState(options, state);
@@ -819,11 +804,13 @@ const modes = {
   cleanup,
 };
 
-try {
-  const options = parseArguments(process.argv.slice(2));
-  const result = await modes[options.mode](options);
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const options = parseArguments(process.argv.slice(2));
+    const result = await modes[options.mode](options);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
 }
