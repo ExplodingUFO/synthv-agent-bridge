@@ -88,6 +88,12 @@ test(
       return payload;
     }
     assert.equal((await call("sv_status", {})).coherence.writesAllowed, true);
+    const capabilities = (await call("sv_status", { operation: "host" })).editCapabilities;
+    assert.ok(capabilities.languageOverrides.includes("english"));
+    assert.equal(capabilities.groupVoice.loudness.maximum, 12);
+    assert.equal(capabilities.vocalModeAxis.maximum, 150);
+    assert.equal(capabilities.phonemeAttributes.strength.minimum, -1);
+    assert.equal(capabilities.singerIdentityReadable, false);
     await call("sv_review", {});
     await call("sv_describe", { action: "set_track_mixer" });
     const mixer = { action: "get_track_mixer", args: { trackIndex: 1 } };

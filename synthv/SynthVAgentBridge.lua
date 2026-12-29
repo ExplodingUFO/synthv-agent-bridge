@@ -1959,21 +1959,24 @@ local function valueOrNull(value)
     return value
 end
 
+-- Report the same constraints used at preflight. No setter is probed.
+local PHONEME_ATTRIBUTE_RANGES = {
+    leftOffset = { unit = "seconds" },
+    position = { minimum = 0, maximum = 1 },
+    activity = { minimum = 0, maximum = 1 },
+    strength = { minimum = -1, maximum = 1 }
+}
+HOST_2_3.vocalModeRange = { minimum = 0, maximum = 150 }
+
 local function inspectPhonemeCapabilities(_group)
+    local ranges = sanitizeForJson(PHONEME_ATTRIBUTE_RANGES)
+    ranges.leftOffset.minimum = JSON_NULL
+    ranges.leftOffset.maximum = JSON_NULL
     return {
         strengthRetained = JSON_NULL,
         reason = "not_probed_write_verified",
         probed = false,
-        ranges = {
-            leftOffset = {
-                minimum = JSON_NULL,
-                maximum = JSON_NULL,
-                unit = "seconds"
-            },
-            position = { minimum = 0, maximum = 1 },
-            activity = { minimum = 0, maximum = 1 },
-            strength = { minimum = -1, maximum = 1 }
-        }
+        ranges = ranges
     }
 end
 
@@ -2222,7 +2225,8 @@ local function prepareGroupVoiceUpdate(reference, payload)
             for _, axis in ipairs({ "pitch", "timbre", "pronunciation" }) do
                 if isProvided(update[axis]) then
                     local value =
-                        requireFiniteNumber(update[axis], path .. "." .. axis, 0, 150)
+                        requireFiniteNumber(update[axis], path .. "." .. axis,
+                            HOST_2_3.vocalModeRange.minimum, HOST_2_3.vocalModeRange.maximum)
                     sparseMode[axis] = value
                     mergedMode[axis] = value
                     checks[#checks + 1] = {
@@ -3369,19 +3373,6 @@ local function prepareNoteChanges(note, changes, path)
     return prepared, candidate
 end
 
-local PHONEME_ATTRIBUTE_KEYS = {
-    leftOffset = true,
-    position = true,
-    activity = true,
-    strength = true
-}
-
-local PHONEME_ATTRIBUTE_RANGES = {
-    position = { minimum = 0, maximum = 1 },
-    activity = { minimum = 0, maximum = 1 },
-    strength = { minimum = -1, maximum = 1 }
-}
-
 local function preparePhonemeAttributes(value, path)
     local input = requireArray(value, path, 0, 256)
     local result = json.array()
@@ -3390,7 +3381,7 @@ local function preparePhonemeAttributes(value, path)
         local attribute = requireObject(input[index], attributePath)
         local prepared = {}
         for key, rawValue in pairs(attribute) do
-            if not PHONEME_ATTRIBUTE_KEYS[key] then
+            if not PHONEME_ATTRIBUTE_RANGES[key] then
                 raiseBridgeError("INVALID_ARGUMENT", attributePath .. " contains an unsupported field", {
                     field = key
                 })
@@ -4095,7 +4086,26 @@ function handlers.reload_bridge(payload)
 end
 
 function handlers.get_host_info(_payload)
+    local languages = json.array()
+    local version = tonumber(HOST_INFO.hostVersionNumber) or 0
+    for language, introduced in pairs(HOST_2_3.noteLanguageOverrides) do
+        if version >= introduced then languages[#languages + 1] = language end
+    end
+    table.sort(languages)
+    local parameters = {}
+    for name, definition in pairs(GROUP_VOICE_PARAMETERS) do
+        parameters[name] = { minimum = definition.minimum, maximum = definition.maximum }
+    end
     return {
+        editCapabilities = {
+            languageOverrides = languages,
+            groupVoice = parameters,
+            vocalModeAxis = HOST_2_3.vocalModeRange,
+            phonemeAttributes = inspectPhonemeCapabilities().ranges,
+            automationDefinitions = "get_phrase_context",
+            singerIdentityReadable = false,
+            singerIdentityAssignable = false
+        },
         bridgeVersion = BRIDGE_VERSION,
         executorBuildId = EXECUTOR_BUILD_ID,
         protocolVersion = PROTOCOL_VERSION,

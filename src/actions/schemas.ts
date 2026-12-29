@@ -26,31 +26,18 @@ export const groupUuidSchema = z.string().min(1);
 
 export const responseModeSchema = z.enum(["full", "compact"]).default("full");
 
-// Identifiers from SynthV's 2.3.0 phoneme reference and voice catalog. The
-// host stores any string, so the Lua executor re-checks this list and rejects
-// french/german/italian/portuguese on hosts older than 2.3.0.
-export const languageOverrideSchema = z.enum([
-  "",
-  "mandarin",
-  "japanese",
-  "english",
-  "cantonese",
-  "korean",
-  "spanish",
-  "french",
-  "german",
-  "italian",
-  "portuguese",
-]);
+export const languageOverrideSchema = z.string().describe(
+  "Use a language identifier from sv_status(operation=host).editCapabilities.languageOverrides.",
+);
 
 export const rapAccentSchema = z.enum(["", "1", "2", "3", "4", "5"]);
 
 export const phonemeAttributeSchema = z
   .object({
     leftOffset: z.number().finite().optional(),
-    position: z.number().finite().min(0).max(1).optional(),
-    activity: z.number().finite().min(0).max(1).optional(),
-    strength: z.number().finite().min(-1).max(1).optional(),
+    position: z.number().finite().optional(),
+    activity: z.number().finite().optional(),
+    strength: z.number().finite().optional(),
   })
   .refine(
     (value) => Object.values(value).some((entry) => entry !== undefined),

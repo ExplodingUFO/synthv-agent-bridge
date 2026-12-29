@@ -242,7 +242,7 @@ export function registerV3Facade(
     {
       title: "SynthV Status",
       description:
-        "Read bridge, host and build status, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes until MCP restart.",
+        "Read build status or host editCapabilities, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes until MCP restart.",
       inputSchema: {
         operation: z
           .enum(["bridge", "host", "ping", "reload", "diagnostics", "receipt", "stopWrites"])

@@ -17,11 +17,11 @@ import {
 
 const groupVoiceParameterChangesSchema = z
   .object({
-    loudness: z.number().finite().min(-48).max(12).optional(),
-    tension: z.number().finite().min(-1).max(1).optional(),
-    breathiness: z.number().finite().min(-1).max(1).optional(),
-    gender: z.number().finite().min(-1).max(1).optional(),
-    toneShift: z.number().finite().min(-1).max(1).optional(),
+    loudness: z.number().finite().optional(),
+    tension: z.number().finite().optional(),
+    breathiness: z.number().finite().optional(),
+    gender: z.number().finite().optional(),
+    toneShift: z.number().finite().optional(),
   })
   .refine(
     (value) => Object.values(value).some((entry) => entry !== undefined),
@@ -31,9 +31,9 @@ const groupVoiceParameterChangesSchema = z
 const vocalModeChangesSchema = z
   .object({
     name: z.string().min(1).max(200),
-    pitch: z.number().finite().min(0).max(150).optional(),
-    timbre: z.number().finite().min(0).max(150).optional(),
-    pronunciation: z.number().finite().min(0).max(150).optional(),
+    pitch: z.number().finite().optional(),
+    timbre: z.number().finite().optional(),
+    pronunciation: z.number().finite().optional(),
   })
   .refine(
     (value) =>
@@ -143,7 +143,7 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
     {
       title: "Set SynthV Group Voice",
       description:
-        "Safely update documented group voice defaults and 0..150 Vocal Mode axes without changing the singer or voice database. The official SynthV scripting API does not expose singer identity read/assignment; the response reports this capability boundary. An empty vocalModes read means no non-default values are stored, not unsupported modes. Use exact names supplied by the user or identified from their panel screenshot, batch them in one call, and do not probe guesses. If VOCAL_MODE_NOT_FOUND is returned, ask once for the current singer's exact names. Experimental Unison fields are accepted only when the host returns and retains them.",
+        "Safely update group voice parameters and Vocal Mode axes within sv_status(operation=host).editCapabilities without changing the singer or voice database. The official SynthV scripting API does not expose singer identity read/assignment; the response reports this capability boundary. An empty vocalModes read means no non-default values are stored, not unsupported modes. Use exact names supplied by the user or identified from their panel screenshot, batch them in one call, and do not probe guesses. If VOCAL_MODE_NOT_FOUND is returned, ask once for the current singer's exact names. Experimental Unison fields are accepted only when the host returns and retains them.",
       inputSchema: z.object({
         ...groupLocatorShape,
         referenceFingerprint: fingerprintSchema.describe(
