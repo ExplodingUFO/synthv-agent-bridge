@@ -258,7 +258,9 @@ test("sv_describe and sv_command expose only script-data writes", async (context
   );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
-  const server = createServer(loadConfig({}, directory));
+  const config = loadConfig({}, directory);
+  await writeStatus(config);
+  const server = createServer(config);
   const client = new Client({
     name: "v3-script-data-command-test",
     version: "1.0.0",
@@ -304,12 +306,12 @@ test("sv_describe and sv_command expose only script-data writes", async (context
       }),
     );
     assert.equal(rejected.outcome, "failed");
-    assert.equal(rejected.phase, "freshRead");
+    assert.equal(rejected.phase, "preflighted");
     assert.equal(rejected.wrote, false);
     assert.equal(rejected.undoRequired, false);
     assert.equal(
       (rejected.error as Record<string, unknown>).code,
-      "BRIDGE_PROTOCOL_ERROR",
+      "INVALID_ARGUMENT",
     );
   }
 });

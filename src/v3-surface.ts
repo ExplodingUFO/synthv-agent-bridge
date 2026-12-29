@@ -1,14 +1,12 @@
 import { previewCommand, previewResult } from "./command-preview.js";
 import { countOnly, fitListWindow } from "./query-window.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type {
-  McpServer,
-} from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
-
-import { assertActionCategory, catalog, describeActionTool } from "./action-catalog.js";
+import {
+  assertActionCategory,
+  catalog,
+  describeActionTool,
+} from "./action-catalog.js";
 import type { ActionToolDefinitions } from "./action-registry.js";
-import { BridgeError, BridgeProtocolError, toPublicError } from "./errors.js";
+import { BridgeError, BridgeProtocolError } from "./errors.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import { pinIpcSession } from "./ipc/request-context.js";
 import {
@@ -17,7 +15,7 @@ import {
   type V3ContextMode,
   type V3ContextTargetKind,
 } from "./v3-context-store.js";
-import { V3SnapshotCache } from "./v3-snapshot-cache.js";
+
 import {
   contextExpansionForAction,
   contextKindsForAction,
@@ -25,13 +23,8 @@ import {
   metadataTargetFor,
   optionalCommandPolicy,
 } from "./v3-command-policy.js";
-import {
-  commandOutcome,
-  traceStage,
-} from "./v3-command-kernel.js";
-import {
-  assertV3CapabilityEnabled,
-} from "./v3-capability-stability.js";
+import { commandOutcome, traceStage } from "./v3-command-kernel.js";
+import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
 import {
   enforceQueryResponseBudget,
   prepareQueryArguments,
@@ -41,7 +34,6 @@ import {
 } from "./v3-query-projector.js";
 
 type JsonRecord = Record<string, unknown>;
-type RegisterTool = McpServer["registerTool"];
 
 export type { ActionToolDefinitions } from "./action-registry.js";
 
@@ -77,10 +69,6 @@ const STATUS_OPERATIONS = {
   reload: "reload_bridge",
 } as const;
 
-const SIDEBAR_OPERATIONS = {
-  status: "sidebar_status",
-} as const;
-
 function asRecord(value: unknown, path: string): JsonRecord {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new BridgeProtocolError(`${path} must be an object`);
@@ -100,50 +88,16 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function jsonResult(value: unknown): CallToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
-  };
-}
-
-function errorResult(error: unknown): CallToolResult {
-  return {
-    isError: true,
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify({ ok: false, error: toPublicError(error) }),
-      },
-    ],
-  };
-}
-
-function readJsonResult(result: CallToolResult): unknown {
-  const block = result.content.find(
-    (value) => value.type === "text" && typeof value.text === "string",
-  );
-  if (block?.type !== "text") {
-    throw new BridgeProtocolError("The internal tool did not return JSON text");
-  }
-  try {
-    return JSON.parse(block.text) as unknown;
-  } catch (error) {
-    throw new BridgeProtocolError("The internal tool returned invalid JSON", {
-      cause: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
-
 async function invokeActionTool(
   definitions: ActionToolDefinitions,
   action: string,
   args: JsonRecord,
-): Promise<CallToolResult> {
+): Promise<JsonRecord> {
   const tool = definitions.get(action);
   if (tool === undefined) {
     throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
   }
-  return jsonResult(await tool.invoke(args));
+  return asRecord(await tool.invoke(args), "result");
 }
 
 function automationScope(
@@ -157,7 +111,10 @@ function automationScope(
     }
     return { sampledPositions };
   }
-  const range = optionalRecord(root.returnedRange ?? root.scope, "automation scope");
+  const range = optionalRecord(
+    root.returnedRange ?? root.scope,
+    "automation scope",
+  );
   if (range === undefined) return {};
   const begin = optionalInteger(range.beginPosition);
   const end = optionalInteger(range.endPosition);
@@ -204,7 +161,11 @@ function contextEntry(
   let targetKind: V3ContextTargetKind = "unknown";
   if (sourceAction === "get_time_axis" || sourceAction === "set_time_axis") {
     targetKind = "timeAxis";
-  } else if (groupIndex === undefined && libraryIndex !== undefined && expectedFingerprint !== undefined) {
+  } else if (
+    groupIndex === undefined &&
+    libraryIndex !== undefined &&
+    expectedFingerprint !== undefined
+  ) {
     targetKind = "libraryGroup";
   } else if (root.parameter !== undefined && automationFingerprints.size > 0) {
     targetKind = "automation";
@@ -223,7 +184,9 @@ function contextEntry(
     ...(trackIndex === undefined ? {} : { trackIndex }),
     ...(groupIndex === undefined ? {} : { groupIndex }),
     ...(groupUuid === undefined ? {} : { groupUuid }),
-    ...(targetKind === "libraryGroup" && libraryIndex !== undefined ? { libraryIndex } : {}),
+    ...(targetKind === "libraryGroup" && libraryIndex !== undefined
+      ? { libraryIndex }
+      : {}),
     ...(referenceCount === undefined ? {} : { referenceCount }),
     ...(automationFingerprints.size > 0 ? automationScope(root) : {}),
     ...(trackFingerprint === undefined ? {} : { trackFingerprint }),
@@ -277,9 +240,7 @@ function consumeNoteGuards(
   return fingerprints;
 }
 
-function consumePitchGuards(
-  controls: unknown,
-): Map<number, string> {
+function consumePitchGuards(controls: unknown): Map<number, string> {
   const fingerprints = new Map<number, string>();
   if (!Array.isArray(controls)) {
     return fingerprints;
@@ -438,14 +399,7 @@ function addNestedContexts(
       if (trackIndex !== undefined) {
         group.trackIndex = trackIndex;
       }
-      addRootContext(
-        action,
-        group,
-        contexts,
-        guardTokens,
-        mode,
-        sessionToken,
-      );
+      addRootContext(action, group, contexts, guardTokens, mode, sessionToken);
     }
     if (track !== undefined) {
       delete track.fingerprint;
@@ -481,14 +435,7 @@ function addNestedContexts(
     }
     return;
   }
-  addRootContext(
-    action,
-    root,
-    contexts,
-    guardTokens,
-    mode,
-    sessionToken,
-  );
+  addRootContext(action, root, contexts, guardTokens, mode, sessionToken);
 }
 
 function sameIncludeSelection(
@@ -544,10 +491,17 @@ function scopeMismatch(message: string, field: string): never {
   throw new BridgeError(message, "CONTEXT_SCOPE_MISMATCH", { field });
 }
 
-function mergeContextField(result: JsonRecord, field: string, value: unknown): void {
+function mergeContextField(
+  result: JsonRecord,
+  field: string,
+  value: unknown,
+): void {
   if (value === undefined) return;
   if (result[field] !== undefined && result[field] !== value) {
-    scopeMismatch(`${field} conflicts with the target bound to contextId`, field);
+    scopeMismatch(
+      `${field} conflicts with the target bound to contextId`,
+      field,
+    );
   }
   result[field] = value;
 }
@@ -565,8 +519,10 @@ function bindGuard(
       scopeMismatch(`contextId does not contain a guard for ${path}`, path);
     }
     mergeContextField(target, field, held);
-  } else if (optionalString(target[field]) === undefined &&
-      !(tokenField && optionalString(target[tokenField]))) {
+  } else if (
+    optionalString(target[field]) === undefined &&
+    !(tokenField && optionalString(target[tokenField]))
+  ) {
     throw new BridgeError(
       `${path} is required without a writeIntent contextId`,
       "INVALID_ARGUMENT",
@@ -584,23 +540,43 @@ function bindIndexedGuard(
   path = "fingerprint",
   acceptsToken = false,
 ): void {
-  if (item[canonical] !== undefined && item.index !== undefined &&
-      item[canonical] !== item.index) {
+  if (
+    item[canonical] !== undefined &&
+    item.index !== undefined &&
+    item[canonical] !== item.index
+  ) {
     scopeMismatch(`${canonical} conflicts with index`, canonical);
   }
-  if (item.expectedGuardToken !== undefined || (item.guardToken !== undefined && !acceptsToken)) {
-    throw new BridgeError("guardToken is not supported for this target", "INVALID_ARGUMENT");
+  if (
+    item.expectedGuardToken !== undefined ||
+    (item.guardToken !== undefined && !acceptsToken)
+  ) {
+    throw new BridgeError(
+      "guardToken is not supported for this target",
+      "INVALID_ARGUMENT",
+    );
   }
   const index = optionalInteger(item[canonical] ?? item.index);
   if (index === undefined || index < 1) {
-    throw new BridgeError(`${canonical} or index must be a 1-based integer`, "INVALID_ARGUMENT");
+    throw new BridgeError(
+      `${canonical} or index must be a 1-based integer`,
+      "INVALID_ARGUMENT",
+    );
   }
   item[canonical] = index;
   delete item.index;
-  const held = canonical === "noteIndex"
-    ? context?.noteFingerprints.get(index)
-    : context?.pitchControlFingerprints.get(index);
-  bindGuard(item, "fingerprint", context, held, path, acceptsToken ? "guardToken" : undefined);
+  const held =
+    canonical === "noteIndex"
+      ? context?.noteFingerprints.get(index)
+      : context?.pitchControlFingerprints.get(index);
+  bindGuard(
+    item,
+    "fingerprint",
+    context,
+    held,
+    path,
+    acceptsToken ? "guardToken" : undefined,
+  );
 }
 
 function expandGuardedArray(
@@ -614,7 +590,13 @@ function expandGuardedArray(
   if (!Array.isArray(items)) return;
   args[field] = items.map((value, i) => {
     const item = { ...asRecord(value, `${field}[]`) };
-    bindIndexedGuard(item, canonical, context, `${field}[${i + 1}].fingerprint`, acceptsToken);
+    bindIndexedGuard(
+      item,
+      canonical,
+      context,
+      `${field}[${i + 1}].fingerprint`,
+      acceptsToken,
+    );
     return item;
   });
 }
@@ -635,29 +617,65 @@ function bindAutomation(
   const parameter = preset
     ? PRESET_PARAMETERS.get(optionalString(update.preset) ?? "")
     : optionalString(update.parameter);
-  if (!parameter) throw new BridgeError("Unknown automation target", "INVALID_ARGUMENT");
-  if (preset && update.parameter !== undefined && update.parameter !== parameter) {
-    scopeMismatch("The supplied parameter conflicts with the preset", "parameter");
+  if (!parameter)
+    throw new BridgeError("Unknown automation target", "INVALID_ARGUMENT");
+  if (
+    preset &&
+    update.parameter !== undefined &&
+    update.parameter !== parameter
+  ) {
+    scopeMismatch(
+      "The supplied parameter conflicts with the preset",
+      "parameter",
+    );
   }
-  if (update.expectedGuardToken !== undefined && action !== "set_automation_points") {
-    throw new BridgeError("This action does not accept expectedGuardToken", "INVALID_ARGUMENT");
+  if (
+    update.expectedGuardToken !== undefined &&
+    action !== "set_automation_points"
+  ) {
+    throw new BridgeError(
+      "This action does not accept expectedGuardToken",
+      "INVALID_ARGUMENT",
+    );
   }
-  const field = preset ? "expectedAutomationFingerprint" : "expectedFingerprint";
-  bindGuard(update, field, context, context?.automationFingerprints.get(parameter),
-    field, "expectedGuardToken");
+  const field = preset
+    ? "expectedAutomationFingerprint"
+    : "expectedFingerprint";
+  bindGuard(
+    update,
+    field,
+    context,
+    context?.automationFingerprints.get(parameter),
+    field,
+    "expectedGuardToken",
+  );
 
   const ranges = context?.automationRanges;
   const samples = context?.sampledPositions;
   if (!ranges && !samples) return parameter;
   const checkRange = (begin: unknown, end: unknown) => {
-    if (typeof begin === "number" && typeof end === "number" && begin <= end &&
-        (ranges?.some(([left, right]) => begin >= left && end <= right) ||
-          (begin === end && samples?.has(begin)))) return;
-    scopeMismatch("Automation write exceeds the range read by contextId", field);
+    if (
+      typeof begin === "number" &&
+      typeof end === "number" &&
+      begin <= end &&
+      (ranges?.some(([left, right]) => begin >= left && end <= right) ||
+        (begin === end && samples?.has(begin)))
+    )
+      return;
+    scopeMismatch(
+      "Automation write exceeds the range read by contextId",
+      field,
+    );
   };
-  if (update.clearMode === "all" || update.interpolationMethod !== undefined ||
-      action === "script_data") {
-    scopeMismatch("A full automation read is required for a whole-curve change", field);
+  if (
+    update.clearMode === "all" ||
+    update.interpolationMethod !== undefined ||
+    action === "script_data"
+  ) {
+    scopeMismatch(
+      "A full automation read is required for a whole-curve change",
+      field,
+    );
   }
   if (preset || action === "simplify_automation") {
     checkRange(update.beginPosition, update.endPosition);
@@ -673,9 +691,17 @@ function bindAutomation(
   return parameter;
 }
 
-function expandTuning(args: JsonRecord, context: V3ContextEntry | undefined): void {
+function expandTuning(
+  args: JsonRecord,
+  context: V3ContextEntry | undefined,
+): void {
   if (args.voice !== undefined || args.referenceFingerprint !== undefined) {
-    bindGuard(args, "referenceFingerprint", context, context?.referenceFingerprint);
+    bindGuard(
+      args,
+      "referenceFingerprint",
+      context,
+      context?.referenceFingerprint,
+    );
   }
   if (Array.isArray(args.automations)) {
     const seen = new Set<string>();
@@ -683,7 +709,10 @@ function expandTuning(args: JsonRecord, context: V3ContextEntry | undefined): vo
       const update = { ...asRecord(value, "automations[]") };
       const parameter = bindAutomation("apply_group_tuning", update, context);
       if (seen.has(parameter)) {
-        throw new BridgeError("Duplicate automation parameter in tuning batch", "INVALID_ARGUMENT");
+        throw new BridgeError(
+          "Duplicate automation parameter in tuning batch",
+          "INVALID_ARGUMENT",
+        );
       }
       seen.add(parameter);
       return update;
@@ -692,7 +721,10 @@ function expandTuning(args: JsonRecord, context: V3ContextEntry | undefined): vo
   if (args.pitchControls !== undefined) {
     const controls = { ...asRecord(args.pitchControls, "pitchControls") };
     if (controls.add !== undefined && context?.targetKind === "automation") {
-      scopeMismatch("A curve context cannot create pitch controls", "pitchControls");
+      scopeMismatch(
+        "A curve context cannot create pitch controls",
+        "pitchControls",
+      );
     }
     for (const field of ["edits", "deletes"]) {
       expandGuardedArray(controls, field, "pitchControlIndex", context);
@@ -761,7 +793,8 @@ function expandRoles(
 
   // A single top-level handle identifies the destination for Voice copy.
   // For different endpoint kinds the handle's target kind determines its role.
-  const primary = context?.targetKind === roles.destination.kind ? "destination" : "source";
+  const primary =
+    context?.targetKind === roles.destination.kind ? "destination" : "source";
   let previous = context;
   const allowed = new Set<string>();
   for (const role of ["source", "destination"] as const) {
@@ -770,18 +803,27 @@ function expandRoles(
     let bound = role === primary ? context : undefined;
     if (id !== undefined) {
       if (typeof id !== "string" || !id) {
-        throw new BridgeError(`${role}ContextId must be a context handle`, "INVALID_ARGUMENT");
+        throw new BridgeError(
+          `${role}ContextId must be a context handle`,
+          "INVALID_ARGUMENT",
+        );
       }
       const named = contexts.resolve(id, mode);
       if (bound && bound !== named) {
-        scopeMismatch(`${role}ContextId conflicts with contextId`, `${role}ContextId`);
+        scopeMismatch(
+          `${role}ContextId conflicts with contextId`,
+          `${role}ContextId`,
+        );
       }
       bound = named;
     }
     if (bound) {
       assertContextCompatible(action, bound, [spec.kind]);
       if (previous && previous.sessionToken !== bound.sessionToken) {
-        throw new BridgeError("The targets belong to different sessions", "SYNTHV_SESSION_CHANGED");
+        throw new BridgeError(
+          "The targets belong to different sessions",
+          "SYNTHV_SESSION_CHANGED",
+        );
       }
       previous = bound;
     }
@@ -793,28 +835,44 @@ function expandRoles(
           scopeMismatch(`${role} context does not contain ${field}`, field);
         }
         mergeContextField(args, field, value);
-      } else if ((sourceId !== undefined || destinationId !== undefined) &&
-          key.endsWith("Fingerprint")) {
+      } else if (
+        (sourceId !== undefined || destinationId !== undefined) &&
+        key.endsWith("Fingerprint")
+      ) {
         // One named handle may be paired with an explicitly guarded endpoint.
         bindGuard(args, field, undefined, undefined);
       }
     }
   }
   for (const field of Object.keys(args)) {
-    if (/(?:index|uuid|fingerprint|guardToken)$/iu.test(field) && !allowed.has(field)) {
-      throw new BridgeError(`${field} is not a locator for ${action}`, "INVALID_ARGUMENT");
+    if (
+      /(?:index|uuid|fingerprint|guardToken)$/iu.test(field) &&
+      !allowed.has(field)
+    ) {
+      throw new BridgeError(
+        `${field} is not a locator for ${action}`,
+        "INVALID_ARGUMENT",
+      );
     }
   }
 }
 
-function expandMetadata(args: JsonRecord, context: V3ContextEntry | undefined): void {
+function expandMetadata(
+  args: JsonRecord,
+  context: V3ContextEntry | undefined,
+): void {
   const target = metadataTargetFor(args.objectType);
   if (!target) return;
   const field = target.guard;
-  if ((args.noteIndex !== undefined && field !== "noteIndex") ||
-      (args.pitchControlIndex !== undefined && field !== "pitchControlIndex") ||
-      (args.parameter !== undefined && field !== "automation")) {
-    throw new BridgeError("Metadata locator conflicts with objectType", "INVALID_ARGUMENT");
+  if (
+    (args.noteIndex !== undefined && field !== "noteIndex") ||
+    (args.pitchControlIndex !== undefined && field !== "pitchControlIndex") ||
+    (args.parameter !== undefined && field !== "automation")
+  ) {
+    throw new BridgeError(
+      "Metadata locator conflicts with objectType",
+      "INVALID_ARGUMENT",
+    );
   }
   if (context) {
     if (context.targetKind === "track") {
@@ -830,7 +888,12 @@ function expandMetadata(args: JsonRecord, context: V3ContextEntry | undefined): 
   } else if (field !== "expectedFingerprint" || context) {
     bindGuard(args, field, context, context?.[field]);
     if (field === "groupUuid" && args.referenceFingerprint !== undefined) {
-      bindGuard(args, "referenceFingerprint", context, context?.referenceFingerprint);
+      bindGuard(
+        args,
+        "referenceFingerprint",
+        context,
+        context?.referenceFingerprint,
+      );
     }
   }
 }
@@ -891,28 +954,55 @@ function expandContext(
       "transform_notes args.target=contextNotes requires a fresh contextId",
     );
   }
-  const mode = requiredMode === "preview" ? "readOnly" :
-    policy?.category === "edit" || policy?.category === "delete" ? "writeIntent" : requiredMode;
-  const context = contextId === undefined ? undefined : contexts.resolve(contextId, mode);
+  const mode =
+    requiredMode === "preview"
+      ? "readOnly"
+      : policy?.category === "edit" || policy?.category === "delete"
+        ? "writeIntent"
+        : requiredMode;
+  const context =
+    contextId === undefined ? undefined : contexts.resolve(contextId, mode);
   const roles = contextRolesForAction(action);
   if (roles) {
     expandRoles(action, result, context, contexts, roles, mode);
     return result;
   }
-  if (result.sourceContextId !== undefined || result.destinationContextId !== undefined) {
-    throw new BridgeError(`${action} does not accept role-specific contexts`, "INVALID_ARGUMENT");
+  if (
+    result.sourceContextId !== undefined ||
+    result.destinationContextId !== undefined
+  ) {
+    throw new BridgeError(
+      `${action} does not accept role-specific contexts`,
+      "INVALID_ARGUMENT",
+    );
   }
   if (context) {
-    assertContextCompatible(action, context, compatibleContextKinds(action, result));
+    assertContextCompatible(
+      action,
+      context,
+      compatibleContextKinds(action, result),
+    );
   }
   const expansion = contextExpansionForAction(action);
   if (expansion?.sharedGroupContent) {
-    if (result.sharedGroupPolicy === "allowAllReferences" && result.expectedReferenceCount === undefined) {
-      throw new BridgeError("allowAllReferences requires expectedReferenceCount", "INVALID_ARGUMENT");
+    if (
+      result.sharedGroupPolicy === "allowAllReferences" &&
+      result.expectedReferenceCount === undefined
+    ) {
+      throw new BridgeError(
+        "allowAllReferences requires expectedReferenceCount",
+        "INVALID_ARGUMENT",
+      );
     }
-    if (context?.referenceCount !== undefined && result.expectedReferenceCount !== undefined &&
-        context.referenceCount !== result.expectedReferenceCount) {
-      throw new BridgeError("Reference count conflicts with contextId", "STALE_GROUP_REFERENCE_COUNT");
+    if (
+      context?.referenceCount !== undefined &&
+      result.expectedReferenceCount !== undefined &&
+      context.referenceCount !== result.expectedReferenceCount
+    ) {
+      throw new BridgeError(
+        "Reference count conflicts with contextId",
+        "STALE_GROUP_REFERENCE_COUNT",
+      );
     }
   }
 
@@ -926,41 +1016,69 @@ function expandContext(
     }
     if (expansion?.trackGuard || expansion?.trackLocator) {
       mergeContextField(result, "trackIndex", context.trackIndex);
-      if (!expansion.requiredGuard && (expansion.trackGuard || result.trackFingerprint !== undefined)) {
+      if (
+        !expansion.requiredGuard &&
+        (expansion.trackGuard || result.trackFingerprint !== undefined)
+      ) {
         mergeContextField(result, "trackFingerprint", context.trackFingerprint);
       }
     }
     if (expansion?.referenceGuard && !expansion.requiredGuard) {
-      mergeContextField(result, "referenceFingerprint", context.referenceFingerprint);
+      mergeContextField(
+        result,
+        "referenceFingerprint",
+        context.referenceFingerprint,
+      );
     }
     if (expansion?.libraryLocator || action === "clone_note_group") {
       mergeContextField(result, "libraryIndex", context.libraryIndex);
       mergeContextField(result, "groupUuid", context.groupUuid);
       if (action === "clone_note_group") {
         mergeGroupLocator(result, context);
-        mergeContextField(result, "expectedFingerprint", context.expectedFingerprint);
+        mergeContextField(
+          result,
+          "expectedFingerprint",
+          context.expectedFingerprint,
+        );
       }
     }
     if (action === "create_harmony_track") {
       mergeContextField(result, "sourceTrackIndex", context.trackIndex);
-      mergeContextField(result, "sourceTrackFingerprint", context.trackFingerprint);
+      mergeContextField(
+        result,
+        "sourceTrackFingerprint",
+        context.trackFingerprint,
+      );
     }
   }
   const guard = expansion?.requiredGuard;
   if (guard) bindGuard(result, guard, context, context?.[guard]);
   if (expansion?.libraryLocator) {
     if (result.libraryIndex === undefined && result.groupUuid === undefined) {
-      throw new BridgeError("Specify a library Group locator or contextId", "INVALID_ARGUMENT");
+      throw new BridgeError(
+        "Specify a library Group locator or contextId",
+        "INVALID_ARGUMENT",
+      );
     }
     // A known shared deletion needs explicit all-reference intent. The host
     // must also re-count, even when a previous read reported zero references.
-    if ((context?.referenceCount ?? 0) > 1 && result.sharedGroupPolicy !== "allowAllReferences") {
-      throw new BridgeError("Deleting this Group removes all its references", "SHARED_GROUP_WRITE",
-        { referenceCount: context?.referenceCount });
+    if (
+      (context?.referenceCount ?? 0) > 1 &&
+      result.sharedGroupPolicy !== "allowAllReferences"
+    ) {
+      throw new BridgeError(
+        "Deleting this Group removes all its references",
+        "SHARED_GROUP_WRITE",
+        { referenceCount: context?.referenceCount },
+      );
     }
   }
 
-  if (action === "transform_notes" && result.target === "contextNotes" && context) {
+  if (
+    action === "transform_notes" &&
+    result.target === "contextNotes" &&
+    context
+  ) {
     if (result.notes !== undefined) {
       throw new BridgeProtocolError(
         "transform_notes args.target=contextNotes cannot be combined with args.notes",
@@ -970,25 +1088,46 @@ function expandContext(
       .sort((left, right) => left - right)
       .map((noteIndex) => ({ noteIndex }));
     if (notes.length === 0 || notes.length > 512) {
-      throw new BridgeProtocolError("transform_notes requires between 1 and 512 context notes");
+      throw new BridgeProtocolError(
+        "transform_notes requires between 1 and 512 context notes",
+      );
     }
     result.notes = notes;
     delete result.target;
   }
 
   if (expansion?.noteArrayField) {
-    expandGuardedArray(result, expansion.noteArrayField, "noteIndex", context,
-      action === "set_note_phoneme_properties");
+    expandGuardedArray(
+      result,
+      expansion.noteArrayField,
+      "noteIndex",
+      context,
+      action === "set_note_phoneme_properties",
+    );
   }
   if (expansion?.pitchArrayField) {
-    expandGuardedArray(result, expansion.pitchArrayField, "pitchControlIndex", context);
+    expandGuardedArray(
+      result,
+      expansion.pitchArrayField,
+      "pitchControlIndex",
+      context,
+    );
   }
   if (expansion?.retakeGuard) bindIndexedGuard(result, "noteIndex", context);
   if (action === "apply_expression_preset" && result.preset === "vibrato") {
-    if (result.parameter !== undefined || result.expectedAutomationFingerprint !== undefined) {
-      throw new BridgeError("Vibrato targets notes and cannot accept an automation guard", "INVALID_ARGUMENT");
+    if (
+      result.parameter !== undefined ||
+      result.expectedAutomationFingerprint !== undefined
+    ) {
+      throw new BridgeError(
+        "Vibrato targets notes and cannot accept an automation guard",
+        "INVALID_ARGUMENT",
+      );
     }
-  } else if (expansion?.automationGuard || action === "apply_expression_preset") {
+  } else if (
+    expansion?.automationGuard ||
+    action === "apply_expression_preset"
+  ) {
     bindAutomation(action, result, context);
   }
   if (action === "apply_group_tuning") expandTuning(result, context);
@@ -1067,18 +1206,6 @@ function minimalWriteResult(
   return receipt;
 }
 
-async function invokeV3(
-  definitions: ActionToolDefinitions,
-  action: string,
-  args: JsonRecord,
-): Promise<CallToolResult> {
-  try {
-    return await invokeActionTool(definitions, action, args);
-  } catch (error) {
-    return errorResult(error);
-  }
-}
-
 export interface V3SessionChange {
   readonly previousSessionToken: string;
   readonly currentSessionToken: string | undefined;
@@ -1092,7 +1219,9 @@ export class V3SessionTracker {
     return this.generation.signal;
   }
 
-  public observe(sessionToken: string | undefined): V3SessionChange | undefined {
+  public observe(
+    sessionToken: string | undefined,
+  ): V3SessionChange | undefined {
     sessionToken = sessionToken || undefined;
     if (this.sessionToken === undefined) {
       this.sessionToken = sessionToken;
@@ -1137,25 +1266,27 @@ async function waitForSessionTokenChange(
   }
 }
 
-export const V3_INTERNAL_ADAPTER_NAMES = {
-  status: "v3_internal_status",
-  describe: "v3_internal_describe",
-  query: "v3_internal_query",
-  edit: "v3_internal_command_edit",
-  delete: "v3_internal_command_delete",
-  transaction: "v3_internal_transaction",
-  ui: "v3_internal_ui",
-  review: "v3_internal_review",
-} as const;
+interface ActionRequest {
+  action: string;
+  args: JsonRecord;
+  contextId?: string | undefined;
+}
 
-export function registerV3InternalAdapters(
-  registerTool: RegisterTool,
+interface QueryRequest extends ActionRequest {
+  contextMode: V3ContextMode;
+  include?: readonly V3IncludeValue[] | undefined;
+  fields?: readonly string[] | undefined;
+  noteFields?: readonly string[] | undefined;
+  dense: "auto" | "never" | "always";
+  debug: boolean;
+}
+
+export function createV3Runtime(
   definitions: ActionToolDefinitions,
   guardTokens: GuardTokenStore,
   getSessionToken?: () => Promise<string | undefined>,
-): void {
+) {
   const contexts = new V3ContextStore();
-  const snapshots = new V3SnapshotCache();
   const sessionTracker = new V3SessionTracker();
   const observeSessionToken = (
     sessionToken: string | undefined,
@@ -1164,7 +1295,6 @@ export function registerV3InternalAdapters(
     if (change !== undefined) {
       contexts.clear();
       guardTokens.clear();
-      snapshots.clear();
     }
     return change;
   };
@@ -1216,462 +1346,235 @@ export function registerV3InternalAdapters(
     ...change,
     cachesCleared: true,
   });
-  const argsSchema = z.record(z.string(), z.unknown()).default({});
-  const actionSchema = z
-    .string()
-    .min(1)
-    .max(100)
-    .describe("Action name returned by sv_describe.");
-  const contextIdSchema = z
-    .string()
-    .min(20)
-    .max(128)
-    .optional()
-    .describe("Fresh contextId returned by sv_query.");
 
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.status,
-    {
-      title: "SynthV Status",
-      description: "Read Bridge/host status, ping, or hot-reload the Bridge.",
-      inputSchema: {
-        operation: z.enum(["bridge", "host", "ping", "reload"]).default("bridge"),
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      const reloadPreviousSessionToken =
-        input.operation === "reload" && getSessionToken !== undefined
-          ? await getSessionToken()
-          : undefined;
-      if (reloadPreviousSessionToken !== undefined) {
-        observeSessionToken(reloadPreviousSessionToken);
-      }
-      const result = await invokeV3(
-        definitions,
-        STATUS_OPERATIONS[input.operation],
-        {},
-      );
-      if (input.operation === "bridge" && !result.isError) {
-        const root = asRecord(readJsonResult(result), "status");
-        const status = root.status as JsonRecord | null;
-        const change = observeSessionToken(
-          root.connected === true ? optionalString(status?.sessionToken) : undefined,
-        );
-        if (change) return jsonResult({ ...root, sessionReset: sessionResetResult(change) });
-      }
-      if (
-        input.operation !== "reload" ||
-        result.isError ||
-        getSessionToken === undefined ||
-        reloadPreviousSessionToken === undefined
-      ) {
-        return result;
-      }
-      const currentSessionToken = await waitForSessionTokenChange(
-        getSessionToken,
-        reloadPreviousSessionToken,
-      );
-      if (currentSessionToken === undefined) {
-        return result;
-      }
-      const change = observeSessionToken(currentSessionToken);
-      const root = asRecord(readJsonResult(result), "result");
-      root.previousSessionToken = reloadPreviousSessionToken;
-      root.sessionToken = currentSessionToken;
-      root.cachesCleared = change !== undefined;
-      root.sessionChangeObserved = true;
-      return jsonResult(root);
-    },
-  );
-
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.describe,
-    {
-      title: "Describe SynthV Actions",
-      description:
-        "List available actions or return just-in-time schemas for up to 16 actions.",
-      inputSchema: {
-        actions: z.array(z.string().min(1).max(100)).max(16).default([]),
-      },
-      annotations: {
-        readOnlyHint: true,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      try {
-        if (input.actions.length === 0) {
-          return jsonResult(catalog(definitions));
-        }
-        return jsonResult({
-          actions: input.actions.map((action) => {
-            const tool = definitions.get(action);
-            if (tool === undefined) {
-              throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
-            }
-            return describeActionTool(action, tool);
-          }),
-        });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.query,
-    {
-      title: "Read SynthV",
-      description:
-        "Run one read action. Reuse contextId for scoped reads/writes; phrase and Group Voice reads default to compact projected data. For get_phrase_context, top-level include is canonical and args.include is promoted when supplied alone.",
-      inputSchema: {
-        action: actionSchema,
-        args: argsSchema,
-        contextId: contextIdSchema,
-        contextMode: z
-          .enum(["readOnly", "writeIntent"])
-          .default("readOnly"),
-        include: z.array(z.enum(V3_INCLUDE_VALUES)).max(V3_INCLUDE_VALUES.length).optional(),
-        fields: z
-          .array(z.string().min(1).max(100))
-          .max(64)
-          .describe(
-            "Filters top-level keys of the result root only. Nested collections such as get_track_notes groups[].notes are not column-filtered; use dense or a narrower page instead.",
-          )
-          .optional(),
-        dense: z.enum(["auto", "never", "always"]).default("auto"),
-        debug: z.boolean().default(false),
-      },
-      annotations: {
-        readOnlyHint: true,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      try {
-        assertActionCategory(definitions, input.action, "read");
-        const { sessionChange, verifiedSession } = await observeSession();
-        if (sessionChange !== undefined && input.contextId !== undefined) {
-          throw sessionChangedError(sessionChange);
-        }
-        const includeWasExplicit =
-          input.action === "get_phrase_context" &&
-          (input.include !== undefined ||
-            Object.prototype.hasOwnProperty.call(input.args, "include"));
-        const rawArgs = { ...input.args };
-        const include =
-          input.action === "get_phrase_context"
-            ? normalizePhraseReadInclude(input.include, rawArgs)
-            : input.include;
-        if (countOnly(input.action, input.fields)) rawArgs.countOnly = true;
-        const prepared = prepareQueryArguments(input.action, rawArgs);
-        let args = expandContext(
-          input.action,
-          prepared.args,
-          input.contextId,
-          contexts,
-        );
-        if (input.action === "get_phrase_context") {
-          args = {
-            ...args,
-            include,
-            automationParameters: include?.includes("automation") || include?.includes("automationDefinitions")
-              ? args.automationParameters
-              : [],
-            recommendationLimit: include?.includes("recommendations")
-              ? args.recommendationLimit
-              : 0,
-            pitchAnalysisFrames: include?.includes("pitchAnalysis")
-              ? args.pitchAnalysisFrames
-              : 0,
-          };
-        } else if (
-          input.action === "get_note_phoneme_data" ||
-          input.action === "get_automation" ||
-          input.action === "sample_automation"
-        ) {
-          args.responseMode = "compact";
-        }
-        const result = await invokeActionTool(definitions, input.action, args);
-        if (result.isError) {
-          return result;
-        }
-        const root = asRecord(readJsonResult(result), "result");
-        const shadowSource = snapshotQueryProjectionSource(
-          input.action,
-          root,
-        );
-        if (sessionChange !== undefined) {
-          root.sessionReset = sessionResetResult(sessionChange);
-        }
-        const page = contexts.stagePage();
-        addNestedContexts(
-          input.action,
-          root,
-          page,
-          guardTokens,
-          input.contextMode,
-          verifiedSession(await getSessionToken?.()),
-        );
-        if (rawArgs.limit === undefined && input.fields === undefined) {
-          fitListWindow(input.action, root, shadowSource);
-        }
-        const projectionStartedAtMs = Date.now();
-        const projected = projectQueryResult(
-          input.action,
-          root,
-          {
-            ...(include === undefined ? {} : { include }),
-            ...(input.fields === undefined ? {} : { fields: input.fields }),
-            dense: input.dense,
-            debug: input.debug,
-            explicitlyScoped:
-              prepared.explicitlyScoped ||
-              includeWasExplicit ||
-              input.fields !== undefined,
-            ...(shadowSource === undefined ? {} : { shadowSource }),
-          },
-        );
-        traceStage("queryProjected", {
-          action: input.action,
-          durationMs: Date.now() - projectionStartedAtMs,
-          responseCharacters: projected.responseCharacters,
-          responseBytes: projected.responseBytes,
-          budgetExceeded: projected.budgetExceeded,
-          budgetClass: projected.budgetClass,
-          projectionStrategy: projected.strategy,
-        });
-        enforceQueryResponseBudget(input.action, projected);
-        page.commit(projected.publicProjection);
-        const shadow = projected.shadow;
-        if (shadow !== undefined) {
-          traceStage("shadowProjected", {
-            action: input.action,
-            projectionParity: shadow.state,
-            comparedFieldCount: shadow.comparedFieldCount,
-            ...(shadow.comparedItemCount === undefined
-              ? {}
-              : { comparedItemCount: shadow.comparedItemCount }),
-            differenceCount: shadow.differenceCount,
-            privateFieldCount: shadow.privateFieldCount,
-          });
-        }
-        return jsonResult(projected.publicProjection);
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  const registerWrite = (
-    name:
-      | typeof V3_INTERNAL_ADAPTER_NAMES.edit
-      | typeof V3_INTERNAL_ADAPTER_NAMES.delete,
-    category: "edit" | "delete",
-  ): void => {
-    registerTool(
-      name,
-      {
-        title: category === "edit" ? "Edit SynthV" : "Delete SynthV Data",
-        description:
-          category === "edit"
-            ? "Run one validated project-write action. Prefer a fresh contextId; minimal acknowledgements are the default."
-            : "Run one validated delete/clear action with fresh guards. Minimal acknowledgements are the default.",
-        inputSchema: {
-          action: actionSchema,
-          args: argsSchema,
-          contextId: contextIdSchema,
-          response: z.enum(["minimal", "preview"]).default("minimal"),
-        },
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: category === "delete",
-          idempotentHint: false,
-          openWorldHint: false,
-        },
-      },
-      async (input) => {
-        try {
-          assertActionCategory(definitions, input.action, category);
-          assertV3CapabilityEnabled(input.action, input.args);
-          const { sessionChange, verifiedSession } = await observeSession(true);
-          if (sessionChange !== undefined) {
-            throw sessionChangedError(sessionChange);
-          }
-          const args = expandContext(
-            input.action,
-            { ...input.args },
-            input.contextId,
-            contexts,
-            input.response === "preview" ? "preview" : "writeIntent",
-          );
-          if (
-            input.action === "set_note_phoneme_properties" ||
-            input.action === "set_automation_points"
-          ) {
-            args.responseMode = input.response === "preview" ? "full" : "compact";
-          }
-          const invoke = () => invokeActionTool(definitions, input.action, args);
-          const result = await (input.response === "preview" ? previewCommand(invoke) : invoke());
-          if (input.response === "preview" && !result.isError) {
-            return jsonResult(previewResult(input.action, asRecord(readJsonResult(result), "preview")));
-          }
-          if (result.isError) {
-            return result;
-          }
-          return jsonResult(
-            minimalWriteResult(
-              input.action,
-              readJsonResult(result),
-              contexts,
-              guardTokens,
-              verifiedSession(await getSessionToken?.()),
-            ),
-          );
-        } catch (error) {
-          return errorResult(error);
-        }
-      },
+  async function status(operation: keyof typeof STATUS_OPERATIONS) {
+    const reloadPreviousSessionToken =
+      operation === "reload" && getSessionToken !== undefined
+        ? await getSessionToken()
+        : undefined;
+    if (reloadPreviousSessionToken !== undefined) {
+      observeSessionToken(reloadPreviousSessionToken);
+    }
+    const result = await invokeActionTool(
+      definitions,
+      STATUS_OPERATIONS[operation],
+      {},
     );
-  };
-  registerWrite(V3_INTERNAL_ADAPTER_NAMES.edit, "edit");
-  registerWrite(V3_INTERNAL_ADAPTER_NAMES.delete, "delete");
+    if (operation === "bridge") {
+      const root = result;
+      const status = root.status as JsonRecord | null;
+      const change = observeSessionToken(
+        root.connected === true
+          ? optionalString(status?.sessionToken)
+          : undefined,
+      );
+      if (change) return { ...root, sessionReset: sessionResetResult(change) };
+    }
+    if (
+      operation !== "reload" ||
+      getSessionToken === undefined ||
+      reloadPreviousSessionToken === undefined
+    ) {
+      return result;
+    }
+    const currentSessionToken = await waitForSessionTokenChange(
+      getSessionToken,
+      reloadPreviousSessionToken,
+    );
+    if (currentSessionToken === undefined) {
+      return result;
+    }
+    const change = observeSessionToken(currentSessionToken);
+    const root = result;
+    root.previousSessionToken = reloadPreviousSessionToken;
+    root.sessionToken = currentSessionToken;
+    root.cachesCleared = change !== undefined;
+    root.sessionChangeObserved = true;
 
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.transaction,
-    {
-      title: "Run SynthV Transaction",
-      description:
-        "Apply or roll back a validated transaction. Step payloads may carry contextId.",
-      inputSchema: {
-        action: z.enum(["apply_transaction", "rollback_transaction"]),
-        args: argsSchema,
-        response: z.enum(["minimal", "full"]).default("minimal"),
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      try {
-        assertActionCategory(definitions, input.action, "transaction");
-        assertV3CapabilityEnabled(input.action, input.args);
-        const { sessionChange, verifiedSession } = await observeSession(true);
-        if (sessionChange !== undefined) {
-          throw sessionChangedError(sessionChange);
-        }
-        const args =
-          input.action === "apply_transaction"
-            ? expandTransactionContexts({ ...input.args }, contexts)
-            : input.args;
-        const result = await invokeActionTool(definitions, input.action, args);
-        if (result.isError || input.response === "full") {
-          return result;
-        }
-        return jsonResult(
-          minimalWriteResult(
-            input.action,
-            readJsonResult(result),
-            contexts,
-            guardTokens,
-            verifiedSession(await getSessionToken?.()),
-          ),
-        );
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
+    return root;
+  }
 
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.ui,
-    {
-      title: "Control SynthV UI",
-      description:
-        "Run a selection, viewport, clipboard, dialog, snapping, coordinate, or playback action.",
-      inputSchema: {
-        action: actionSchema,
-        args: argsSchema,
-        contextId: contextIdSchema,
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      try {
-        assertActionCategory(definitions, input.action, "ui");
-        const { sessionChange, verifiedSession } = await observeSession();
-        if (sessionChange !== undefined && input.contextId !== undefined) {
-          throw sessionChangedError(sessionChange);
-        }
-        const result = await invokeActionTool(
-          definitions,
-          input.action,
-          expandContext(
-            input.action,
-            { ...input.args },
+  async function describe(action?: string) {
+    if (action === undefined) return catalog(definitions);
+    const tool = definitions.get(action);
+    if (!tool)
+      throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
+    return { actions: [describeActionTool(action, tool)] };
+  }
+
+  async function query(input: QueryRequest) {
+    assertActionCategory(definitions, input.action, "read");
+    const { sessionChange, verifiedSession } = await observeSession();
+    if (sessionChange !== undefined && input.contextId !== undefined) {
+      throw sessionChangedError(sessionChange);
+    }
+    const includeWasExplicit =
+      input.action === "get_phrase_context" &&
+      (input.include !== undefined ||
+        Object.prototype.hasOwnProperty.call(input.args, "include"));
+    const rawArgs = { ...input.args };
+    const include =
+      input.action === "get_phrase_context"
+        ? normalizePhraseReadInclude(input.include, rawArgs)
+        : input.include;
+    if (countOnly(input.action, input.fields)) rawArgs.countOnly = true;
+    const prepared = prepareQueryArguments(input.action, rawArgs);
+    let args = expandContext(
+      input.action,
+      prepared.args,
+      input.contextId,
+      contexts,
+    );
+    if (input.action === "get_phrase_context") {
+      args = {
+        ...args,
+        include,
+        automationParameters:
+          include?.includes("automation") ||
+          include?.includes("automationDefinitions")
+            ? args.automationParameters
+            : [],
+        recommendationLimit: include?.includes("recommendations")
+          ? args.recommendationLimit
+          : 0,
+        pitchAnalysisFrames: include?.includes("pitchAnalysis")
+          ? args.pitchAnalysisFrames
+          : 0,
+      };
+    } else if (
+      input.action === "get_note_phoneme_data" ||
+      input.action === "get_automation" ||
+      input.action === "sample_automation"
+    ) {
+      args.responseMode = "compact";
+    }
+    const root = await invokeActionTool(definitions, input.action, args);
+    const shadowSource = snapshotQueryProjectionSource(input.action, root);
+    if (sessionChange !== undefined) {
+      root.sessionReset = sessionResetResult(sessionChange);
+    }
+    const page = contexts.stagePage();
+    addNestedContexts(
+      input.action,
+      root,
+      page,
+      guardTokens,
+      input.contextMode,
+      verifiedSession(await getSessionToken?.()),
+    );
+    if (rawArgs.limit === undefined && input.fields === undefined) {
+      fitListWindow(input.action, root, shadowSource);
+    }
+    const projectionStartedAtMs = Date.now();
+    const projected = projectQueryResult(input.action, root, {
+      ...(include === undefined ? {} : { include }),
+      ...(input.fields === undefined ? {} : { fields: input.fields }),
+      dense: input.dense,
+      debug: input.debug,
+      explicitlyScoped:
+        prepared.explicitlyScoped ||
+        includeWasExplicit ||
+        input.fields !== undefined,
+      ...(shadowSource === undefined ? {} : { shadowSource }),
+    });
+    traceStage("queryProjected", {
+      action: input.action,
+      durationMs: Date.now() - projectionStartedAtMs,
+      responseCharacters: projected.responseCharacters,
+      responseBytes: projected.responseBytes,
+      budgetExceeded: projected.budgetExceeded,
+      budgetClass: projected.budgetClass,
+      projectionStrategy: projected.strategy,
+    });
+    enforceQueryResponseBudget(input.action, projected);
+    page.commit(projected.publicProjection);
+    const shadow = projected.shadow;
+    if (shadow !== undefined) {
+      traceStage("shadowProjected", {
+        action: input.action,
+        projectionParity: shadow.state,
+        comparedFieldCount: shadow.comparedFieldCount,
+        ...(shadow.comparedItemCount === undefined
+          ? {}
+          : { comparedItemCount: shadow.comparedItemCount }),
+        differenceCount: shadow.differenceCount,
+        privateFieldCount: shadow.privateFieldCount,
+      });
+    }
+
+    return projected.publicProjection;
+  }
+
+  async function command(
+    input: ActionRequest,
+    category: "edit" | "delete" | "transaction",
+    preview: boolean,
+  ) {
+    const { action } = input;
+    assertActionCategory(definitions, action, category);
+    assertV3CapabilityEnabled(action, input.args);
+    if (preview && category === "transaction") {
+      throw new BridgeError(
+        "Preview requires an ordinary command.",
+        "INVALID_ACTION",
+      );
+    }
+    const { sessionChange, verifiedSession } = await observeSession(!preview);
+    if (sessionChange) throw sessionChangedError(sessionChange);
+    const args =
+      category === "transaction"
+        ? expandTransactionContexts(input.args, contexts)
+        : expandContext(
+            action,
+            input.args,
             input.contextId,
             contexts,
-          ),
-        );
-        if (
-          result.isError ||
-          (input.action !== "get_selection" && input.action !== "set_selection")
-        ) {
-          return result;
-        }
-        const root = asRecord(readJsonResult(result), "result");
-        if (sessionChange !== undefined) {
-          root.sessionReset = sessionResetResult(sessionChange);
-        }
-        addNestedContexts(
-          "get_selection",
-          root,
-          contexts,
-          guardTokens,
-          "readOnly",
-          verifiedSession(await getSessionToken?.()),
-        );
-        queryProjectorTesting.stripDiagnostics(root);
-        return jsonResult(root);
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
+            preview ? "preview" : "writeIntent",
+          );
+    if (
+      action === "set_note_phoneme_properties" ||
+      action === "set_automation_points"
+    ) {
+      args.responseMode = preview ? "full" : "compact";
+    }
+    const invoke = () => invokeActionTool(definitions, action, args);
+    const result = await (preview ? previewCommand(invoke) : invoke());
+    const session = verifiedSession(await getSessionToken?.());
+    if (preview) return previewResult(action, result);
+    return minimalWriteResult(action, result, contexts, guardTokens, session);
+  }
 
-  registerTool(
-    V3_INTERNAL_ADAPTER_NAMES.review,
-    {
-      title: "Read SynthV Sidebar Status",
-      description: "Read the optional connection-only Sidebar runtime status.",
-      inputSchema: {
-        operation: z.literal("status").default("status"),
-      },
-      annotations: {
-        readOnlyHint: true,
-        openWorldHint: false,
-      },
-    },
-    async (input) => {
-      try {
-        const action = SIDEBAR_OPERATIONS[input.operation];
-        return await invokeActionTool(definitions, action, {});
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
+  async function ui(input: ActionRequest) {
+    assertActionCategory(definitions, input.action, "ui");
+    const { sessionChange, verifiedSession } = await observeSession();
+    if (sessionChange !== undefined && input.contextId !== undefined) {
+      throw sessionChangedError(sessionChange);
+    }
+    const result = await invokeActionTool(
+      definitions,
+      input.action,
+      expandContext(input.action, { ...input.args }, input.contextId, contexts),
+    );
+    if (input.action !== "get_selection" && input.action !== "set_selection") {
+      return result;
+    }
+    const root = result;
+    if (sessionChange !== undefined) {
+      root.sessionReset = sessionResetResult(sessionChange);
+    }
+    addNestedContexts(
+      "get_selection",
+      root,
+      contexts,
+      guardTokens,
+      "readOnly",
+      verifiedSession(await getSessionToken?.()),
+    );
+    queryProjectorTesting.stripDiagnostics(root);
+
+    return root;
+  }
+
+  const review = () => invokeActionTool(definitions, "sidebar_status", {});
+  return { status, describe, query, command, ui, review };
 }
