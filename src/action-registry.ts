@@ -6,7 +6,11 @@ import type { LocalAction } from "./local-actions.js";
 import type { BridgeAction } from "./protocol.js";
 import { contextExpansionForAction } from "./v3-command-policy.js";
 
-type ActionName = BridgeAction | LocalAction | "bridge_status" | "sidebar_status";
+type ActionName =
+  | BridgeAction
+  | LocalAction
+  | "bridge_status"
+  | "sidebar_status";
 type Args = Record<string, unknown>;
 
 const sharedContentOptions = z.object({
@@ -48,20 +52,33 @@ export class ActionRegistry {
       ...config,
       invoke: async (args) => {
         const input = parse(name, config.inputSchema, args);
-        if (shared) Object.assign(input, parse(name, sharedContentOptions, args));
+        if (shared)
+          Object.assign(input, parse(name, sharedContentOptions, args));
         return handler(input);
       },
     });
   }
 }
 
-function parse<S extends z.ZodType>(action: string, schema: S, args: Args): z.output<S> {
+function parse<S extends z.ZodType>(
+  action: string,
+  schema: S,
+  args: Args,
+): z.output<S> {
   const result = schema.safeParse(args);
   if (!result.success) {
-    throw new BridgeError(`Invalid arguments for ${action}`, "INVALID_ARGUMENT", {
-      action,
-      issues: result.error.issues.map(({ code, path, message }) => ({ code, path, message })),
-    });
+    throw new BridgeError(
+      `Invalid arguments for ${action}`,
+      "INVALID_ARGUMENT",
+      {
+        action,
+        issues: result.error.issues.map(({ code, path, message }) => ({
+          code,
+          path,
+          message,
+        })),
+      },
+    );
   }
   return result.data;
 }

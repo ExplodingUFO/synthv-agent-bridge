@@ -2518,9 +2518,9 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       title: "Use SynthV Bridge Metadata",
       description:
-        "List, read, set, or remove JSON metadata on a SynthV object. Keys are restricted to the synthv-agent-bridge namespace.",
+        "Set or remove JSON metadata on a SynthV object. Keys are restricted to the synthv-agent-bridge namespace.",
       inputSchema: z.object({
-        operation: z.enum(["list", "get", "set", "remove"]),
+        operation: z.enum(["set", "remove"]),
         objectType: z.enum([
           "project",
           "timeAxis",

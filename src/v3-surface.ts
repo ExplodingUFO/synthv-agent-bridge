@@ -4,7 +4,8 @@ import type {
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-import type { ActionDefinition, ActionToolDefinitions } from "./action-registry.js";
+import { assertActionCategory, catalog, describeActionTool } from "./action-catalog.js";
+import type { ActionToolDefinitions } from "./action-registry.js";
 import { BridgeError, BridgeProtocolError, toPublicError } from "./errors.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
@@ -17,7 +18,6 @@ import { V3SnapshotCache } from "./v3-snapshot-cache.js";
 import {
   contextExpansionForAction,
   contextKindsForAction,
-  isV3InfrastructureAction,
   optionalCommandPolicy,
 } from "./v3-command-policy.js";
 import {
@@ -26,7 +26,6 @@ import {
 } from "./v3-command-kernel.js";
 import {
   assertV3CapabilityEnabled,
-  describeV3CapabilityStability,
 } from "./v3-capability-stability.js";
 import {
   enforceQueryResponseBudget,
@@ -136,31 +135,6 @@ async function invokeActionTool(
     throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
   }
   return jsonResult(await tool.invoke(args));
-}
-
-function isReadAction(tool: ActionDefinition): boolean {
-  return tool.annotations?.readOnlyHint === true;
-}
-
-function assertActionCategory(
-  definitions: ActionToolDefinitions,
-  action: string,
-  category: "read" | "edit" | "delete" | "ui" | "transaction",
-): void {
-  const tool = definitions.get(action);
-  if (tool === undefined) {
-    throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
-  }
-  const policy = optionalCommandPolicy(action);
-  const accepted =
-    category === "read"
-      ? policy === undefined && isReadAction(tool) && !isV3InfrastructureAction(action)
-      : policy?.category === category;
-  if (!accepted) {
-    throw new BridgeProtocolError(
-      `${action} is not available through sv_${category}`,
-    );
-  }
 }
 
 function contextEntry(
@@ -1128,171 +1102,6 @@ function minimalWriteResult(
     sessionToken,
   );
   return commandOutcome(action, root);
-}
-
-function describeActionTool(name: string, tool: ActionDefinition): JsonRecord {
-  const commandPolicy = optionalCommandPolicy(name);
-  const stability = describeV3CapabilityStability(name);
-  const schema = tool.inputSchema;
-  let inputSchema: unknown = {};
-  if (schema !== undefined) {
-    try {
-      const converted = z.toJSONSchema(schema as z.ZodType);
-      delete (converted as JsonRecord).$schema;
-      inputSchema = converted;
-    } catch {
-      inputSchema = { type: "object" };
-    }
-  }
-  if (
-    contextExpansionForAction(name)?.sharedGroupContent === true &&
-    typeof inputSchema === "object" &&
-    inputSchema !== null &&
-    !Array.isArray(inputSchema)
-  ) {
-    const schemaRecord = inputSchema as JsonRecord;
-    const properties =
-      typeof schemaRecord.properties === "object" &&
-      schemaRecord.properties !== null &&
-      !Array.isArray(schemaRecord.properties)
-        ? (schemaRecord.properties as JsonRecord)
-        : {};
-    properties.sharedGroupPolicy = {
-      type: "string",
-      enum: ["reject", "allowAllReferences"],
-      default: "reject",
-      description:
-        "Reject content writes when the Note Group has multiple references. Use allowAllReferences only for an intentional linked edit and also supply expectedReferenceCount.",
-    };
-    properties.expectedReferenceCount = {
-      type: "integer",
-      minimum: 1,
-      description:
-        "Fresh referenceCount from list_note_groups. Required with sharedGroupPolicy=allowAllReferences and checked again before writing.",
-    };
-    schemaRecord.properties = properties;
-  }
-  if (
-    name === "script_data" &&
-    typeof inputSchema === "object" &&
-    inputSchema !== null &&
-    !Array.isArray(inputSchema)
-  ) {
-    const schemaRecord = inputSchema as JsonRecord;
-    const properties =
-      typeof schemaRecord.properties === "object" &&
-      schemaRecord.properties !== null &&
-      !Array.isArray(schemaRecord.properties)
-        ? (schemaRecord.properties as JsonRecord)
-        : {};
-    properties.operation = {
-      type: "string",
-      enum: ["set", "remove"],
-      description:
-        "Write or remove Bridge-owned namespaced metadata. Read-only list/get operations are not exposed through sv_command.",
-    };
-    schemaRecord.properties = properties;
-  }
-  if (
-    commandPolicy?.cloneIntents !== undefined &&
-    typeof inputSchema === "object" &&
-    inputSchema !== null &&
-    !Array.isArray(inputSchema)
-  ) {
-    const schemaRecord = inputSchema as JsonRecord;
-    const properties =
-      typeof schemaRecord.properties === "object" &&
-      schemaRecord.properties !== null &&
-      !Array.isArray(schemaRecord.properties)
-        ? (schemaRecord.properties as JsonRecord)
-        : {};
-    delete properties.deepCopy;
-    delete properties.linked;
-    properties.cloneIntent = {
-      type: "string",
-      enum: [...commandPolicy.cloneIntents],
-      description:
-        "Explicit ownership intent for this clone command. Generic deepCopy and legacy boolean clone flags are not accepted.",
-    };
-    schemaRecord.properties = properties;
-    const required = Array.isArray(schemaRecord.required)
-      ? schemaRecord.required.filter(
-          (value): value is string => typeof value === "string",
-        )
-      : [];
-    schemaRecord.required = [
-      ...required.filter((value) => value !== "linked"),
-      ...(required.includes("cloneIntent") ? [] : ["cloneIntent"]),
-    ];
-  }
-  const contextExpansion = contextExpansionForAction(name);
-  const contextHint =
-    name === "transform_notes"
-      ? "With a fresh phrase/note contextId, set args.target to contextNotes and omit notes and the Group locator; every guarded note in that exact read scope becomes a target. Alternatively supply note indices and omit fingerprints."
-      : contextExpansion?.noteArrayField !== undefined
-      ? "With sv_command contextId, use item index or noteIndex and omit item fingerprints and the Group locator."
-      : contextExpansion?.pitchArrayField !== undefined
-        ? "With contextId from get_pitch_controls, use item index or pitchControlIndex and omit item fingerprints and the Group locator."
-        : contextExpansion?.automationGuard === true
-          ? "With contextId from an automation read, omit expectedFingerprint and the Group locator."
-          : contextExpansion?.trackGuard === true
-            ? "With contextId from list_tracks, omit trackIndex and trackFingerprint."
-            : contextExpansion?.referenceGuard === true
-              ? "With contextId from a Group/voice read, omit the Group locator and referenceFingerprint."
-              : contextExpansion?.groupLocator === true
-                ? "A compatible contextId may supply trackIndex, groupIndex, and groupUuid."
-                : undefined;
-  return {
-    action: name,
-    ...(tool.title === undefined ? {} : { title: tool.title }),
-    ...(commandPolicy?.cloneIntents === undefined
-      ? tool.description === undefined
-        ? {}
-        : { description: tool.description }
-      : {
-          description:
-            name === "clone_group_reference"
-              ? "Create a linked Reference to the same GroupContent or an isolated Reference to a newly cloned Note Group, with UUID and reference-count verification."
-              : name === "clone_track_shell"
-                ? "Create one verified-empty Track shell with the host-cloned main Vocal context and no Vocal identity claim."
-                : "Create an isolated Track clone whose vocal GroupContent targets are UUID-separated and source-verified; detached non-main Vocals require manual review.",
-        }),
-    inputSchema,
-    ...(contextHint === undefined ? {} : { v3Context: contextHint }),
-    ...(stability === undefined ? {} : { stability }),
-    category:
-      commandPolicy?.category ??
-      (isReadAction(tool) ? "read" : "edit"),
-  };
-}
-
-function catalog(definitions: ActionToolDefinitions): JsonRecord {
-  const categories: Record<string, string[]> = {
-    read: [],
-    edit: [],
-    delete: [],
-    ui: [],
-    transaction: [],
-  };
-  for (const [name, tool] of definitions) {
-    if (isV3InfrastructureAction(name)) {
-      continue;
-    }
-    const category =
-      optionalCommandPolicy(name)?.category ??
-      (isReadAction(tool) ? "read" : undefined);
-    if (category === undefined) {
-      throw new BridgeProtocolError(`No v3 command policy for ${name}`);
-    }
-    categories[category]?.push(name);
-  }
-  return {
-    protocol: "mcp-v3",
-    indices: "1-based",
-    categories,
-    workflow:
-      "Describe unfamiliar actions, read fresh state, then edit with the returned contextId.",
-  };
 }
 
 async function invokeV3(
