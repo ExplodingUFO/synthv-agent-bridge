@@ -290,7 +290,7 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
     {
       title: "Apply SynthV Expression Preset",
       description:
-        "Apply a fingerprint-guarded scoop, falloff, vibrato, crescendo, or breathiness preset using documented note attributes and group automation.",
+        "Vibrato requires notes and strength. For scoop, falloff, crescendo or breathiness supply beginPosition, endPosition, startValue and endValue. The two endpoints replace the selected closed automation interval.",
       inputSchema: z.object({
         ...groupLocatorShape,
         preset: z.enum([
@@ -304,7 +304,7 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
         expectedAutomationFingerprint: fingerprintSchema.optional(),
         beginPosition: blickSchema.optional(),
         endPosition: blickSchema.optional(),
-        strength: z.number().finite().min(0).max(2).default(1),
+        strength: z.number().finite().optional().describe("Vibrato only."),
         startValue: z.number().finite().optional(),
         endValue: z.number().finite().optional(),
       }),

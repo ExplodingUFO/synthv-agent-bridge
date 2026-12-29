@@ -88,7 +88,10 @@ test(
       return payload;
     }
     assert.equal((await call("sv_status", {})).coherence.writesAllowed, true);
-    const capabilities = (await call("sv_status", { operation: "host" })).editCapabilities;
+    const host = await call("sv_status", { operation: "host" });
+    assert.equal(host.coherence.writesAllowed, true);
+    const capabilities = host.editCapabilities;
+    await call("sv_command", { action: "activate_note_retake", expectedEffect: "mustChange" }, "UNSUPPORTED_HOST_CAPABILITY");
     assert.ok(capabilities.languageOverrides.includes("english"));
     assert.equal(capabilities.groupVoice.loudness.maximum, 12);
     assert.equal(capabilities.vocalModeAxis.maximum, 150);

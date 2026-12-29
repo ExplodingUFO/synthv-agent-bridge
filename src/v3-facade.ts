@@ -105,10 +105,11 @@ function withBuildIdentity(
   value: unknown,
   sidebar: SidebarBuildIdentity,
   access: SessionAccess,
+  heartbeat: JsonRecord,
 ): JsonRecord {
   const root = asRecord(value, "status result");
   const executorBuildId = executorBuildIdFromStatus(root);
-  const executorMatched = executorBuildId === EXECUTOR_BUILD_ID;
+  const executorMatched = executorBuildId === EXECUTOR_BUILD_ID && executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
   return {
     traceId: traceIdForCurrentOperation(),
     ...root,
@@ -125,7 +126,7 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed: access.writesAllowed && executorMatched && activeSession(root) !== undefined,
+      writesAllowed: access.writesAllowed && executorMatched && activeSession(heartbeat) !== undefined,
     },
   };
 }
@@ -296,7 +297,8 @@ export function registerV3Facade(
             "PROTOCOL_MISMATCH",
           );
         }
-        return withBuildIdentity(root, await getSidebarBuildIdentity(), access);
+        const heartbeat = input.operation === "bridge" ? root : await runtime.status("bridge");
+        return withBuildIdentity(root, await getSidebarBuildIdentity(), access, heartbeat);
       }),
   );
 
@@ -400,7 +402,10 @@ export function registerV3Facade(
             );
           }
           await assertCoherentExecutor(runtime);
-          const { category } = commandPolicyFor(input.action);
+          const { category, expectedEffectPolicy } = commandPolicyFor(input.action);
+          if (input.expectedEffect === "mustChange" && expectedEffectPolicy === "observableStateOnly") {
+            throw new BridgeError("The host cannot verify a change to the active take.", "UNSUPPORTED_HOST_CAPABILITY");
+          }
           if (
             category !== "edit" &&
             category !== "delete" &&

@@ -2548,7 +2548,7 @@ local loudnessBefore=call("get_automation",'{"trackIndex":1,"groupIndex":1,"para
 local loudnessFingerprint=extractJsonString(loudnessBefore,"fingerprint")
 callWrite(
     "apply_expression_preset",
-    '{"trackIndex":1,"groupIndex":1,"preset":"crescendo","strength":1,"expectedAutomationFingerprint":"'..
+    '{"trackIndex":1,"groupIndex":1,"preset":"crescendo","expectedAutomationFingerprint":"'..
         escape(loudnessFingerprint)..'","beginPosition":0,"endPosition":1411200000,"startValue":-4,"endValue":0}'
 )
 

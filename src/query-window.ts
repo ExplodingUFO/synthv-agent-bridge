@@ -26,7 +26,9 @@ export function countOnly(action: string, fields?: readonly string[]): boolean {
  * ordinary budget error rather than returning an empty non-advancing page. */
 export function fitListWindow(action: string, root: Data, shadow?: Data): void {
   const list = lists.get(action);
-  if (!list) return;
+  // The reference cursor counts matches across this exact library page.
+  // Trimming its groups independently would invalidate that cursor.
+  if (!list || root.referencePage !== undefined) return;
   const items = root[list.items];
   if (!Array.isArray(items) || items.length < 2) return;
   const page = root.page as Data | undefined;

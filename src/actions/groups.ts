@@ -23,7 +23,7 @@ export function registerGroups({ actions, client }: ActionDependencies): void {
     {
       title: "List SynthV Note-Group Library",
       description:
-        "List a bounded page of reusable note groups with UUIDs, fingerprints, note counts, pitch-control counts, and reference counts.",
+        "List reusable groups with note, pitch-control and reference counts. Include reference positions to inspect shared impact. Keep the group page fixed when advancing referenceOffset.",
       inputSchema: z.object({
         countOnly: z
           .boolean()

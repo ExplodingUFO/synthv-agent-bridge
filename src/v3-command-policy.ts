@@ -32,6 +32,7 @@ export type V3OwnershipPolicy =
 export type V3CloneIntent = "linked" | "isolated" | "shell";
 export type V3ExpectedEffectPolicy =
   | "allowAlreadySatisfied"
+  | "observableStateOnly"
   | "notApplicable";
 export type V3PostconditionStrategy =
   | "hostReadback"
@@ -349,6 +350,7 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
     contextExpansion: { groupLocator: true, retakeGuard: true, sharedGroupContent: true },
   }),
   activate_note_retake: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
+    expectedEffectPolicy: "observableStateOnly",
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, retakeGuard: true, sharedGroupContent: true },
   }),

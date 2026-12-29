@@ -9440,8 +9440,8 @@ end
 function handlers.apply_expression_preset(payload)
     payload = requireObject(payload, "payload")
     local preset = requireString(payload.preset, "preset", false)
-    local strength = optionalNumber(payload.strength, "strength", 0, 2) or 1
     if preset == "vibrato" then
+        local strength = requireFiniteNumber(payload.strength, "strength", 0, 2)
         local targets = requireArray(payload.notes, "notes", 1, 512)
         local edits = json.array()
         for index = 1, #targets do
@@ -9477,65 +9477,18 @@ function handlers.apply_expression_preset(payload)
         "expectedAutomationFingerprint",
         false
     )
-    local parameter
-    local points = json.array()
-    if preset == "scoop" then
-        parameter = "pitchDelta"
-        points[#points + 1] = {
-            position = beginPosition,
-            value = -math.min(1200, 150 * strength)
-        }
-        points[#points + 1] = {
-            position = beginPosition + math.floor((endPosition - beginPosition) * 0.2),
-            value = 0
-        }
-    elseif preset == "falloff" then
-        parameter = "pitchDelta"
-        points[#points + 1] = {
-            position = endPosition - math.floor((endPosition - beginPosition) * 0.2),
-            value = 0
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = -math.min(1200, 150 * strength)
-        }
-    elseif preset == "crescendo" then
-        parameter = "loudness"
-        local startValue =
-            optionalNumber(payload.startValue, "startValue", -48, 12)
-                or (-3 * strength)
-        local endValue =
-            optionalNumber(payload.endValue, "endValue", -48, 12) or 0
-        points[#points + 1] = {
-            position = beginPosition,
-            value = startValue
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = endValue
-        }
-    elseif preset == "breathiness" then
-        parameter = "breathiness"
-        local startValue =
-            optionalNumber(payload.startValue, "startValue", -1, 1) or 0
-        local endValue =
-            optionalNumber(payload.endValue, "endValue", -1, 1)
-                or math.min(1, 0.3 * strength)
-        points[#points + 1] = {
-            position = beginPosition,
-            value = startValue
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = endValue
-        }
-    else
-        raiseBridgeError(
-            "INVALID_ARGUMENT",
-            "preset must be scoop, falloff, vibrato, crescendo, or breathiness"
-        )
-    end
-
+    local parameters = {
+        scoop = "pitchDelta", falloff = "pitchDelta",
+        crescendo = "loudness", breathiness = "breathiness"
+    }
+    local parameter = parameters[preset]
+    if not parameter then raiseBridgeError("INVALID_ARGUMENT", "Unknown expression preset") end
+    -- The caller specifies both endpoints. The underlying Automation action
+    -- validates against this host's fresh definition before clearing the range.
+    local points = json.array({
+        { position = beginPosition, value = requireFiniteNumber(payload.startValue, "startValue") },
+        { position = endPosition, value = requireFiniteNumber(payload.endValue, "endValue") }
+    })
     local result = handlers.set_automation_points({
         trackIndex = payload.trackIndex,
         groupIndex = payload.groupIndex,
@@ -9549,7 +9502,6 @@ function handlers.apply_expression_preset(payload)
     })
     result.semanticAction = "apply_expression_preset"
     result.preset = preset
-    result.strength = strength
     return result
 end
 

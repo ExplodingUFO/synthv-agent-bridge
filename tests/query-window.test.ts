@@ -42,6 +42,21 @@ test("automatic pages use actual UTF-8 length and advance without losing rows", 
   assert.ok(!countOnly("list_tracks", ["trackCount", "tracks"]));
 });
 
+test("a reference cursor keeps its full group window even when the byte budget is exceeded", () => {
+  const page = {
+    groups: Array.from({ length: 40 }, (_, i) => ({
+      groupIndex: i + 1,
+      name: "音组".repeat(150),
+    })),
+    page: { offset: 0, limit: 40, nextOffset: 40 },
+    referencePage: { offset: 64, limit: 64, nextOffset: 128 },
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) > V3_PERFORMANCE_BUDGETS.ordinaryQueryBytes);
+  const original = structuredClone(page);
+  fitListWindow("list_note_groups", page);
+  assert.deepEqual(page, original);
+});
+
 test("only projected Contexts become live and an oversized page is rejected as a unit", () => {
   const store = new V3ContextStore(2, 2);
   const entry = {

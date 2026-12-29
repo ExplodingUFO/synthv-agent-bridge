@@ -16,6 +16,7 @@ const TRACE_ID_PLACEHOLDER = "tr_0000000000000000";
 const QUERY_ENVELOPE_FIELDS = [
   "contextId",
   "page",
+  "referencePage",
   "hasMore",
   "sessionReset",
 ] as const;
@@ -90,7 +91,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   ),
   convert_time: queryPolicy("fixed"),
   list_tracks: queryPolicy("offsetPage", ["offset", "limit"], 128),
-  list_note_groups: queryPolicy("offsetPage", ["offset", "limit"], 128),
+  list_note_groups: queryPolicy("offsetPage", ["offset", "limit", "includeReferences", "referenceOffset", "referenceLimit"], 128),
   get_track_notes: queryPolicy(
     "offsetPage",
     ["groupIndex", "groupOffset", "groupLimit", "offset", "limit"],

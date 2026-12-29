@@ -174,6 +174,8 @@ export function describeActionTool(
           },
         }
       : {}),
+    ...(policy?.expectedEffectPolicy === "observableStateOnly"
+      ? { verificationScope: "takeCountAndTrackedIds", supportsMustChange: false } : {}),
     ...(policy && writes ? { affects: policy.targetAggregates, preview: stability?.availability !== "experimentalDisabled" } : {}),
     ...(stability ? { stability } : {}),
   };
