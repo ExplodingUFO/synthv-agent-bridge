@@ -385,14 +385,14 @@ export function registerV3Facade(
     {
       title: "Command SynthV",
       description:
-        "Apply one guarded semantic command or bounded transaction through fresh host validation, one Undo boundary and postcondition verification.",
+        "Preflight or apply an edit with one Undo boundary. Local audio export writes new files with no project changes or Undo.",
       inputSchema: {
         action: actionSchema,
         args: argsSchema,
         contextId: contextIdSchema,
         preview: z
           .boolean()
-          .optional()
+          .default(false)
           .describe(
             "Run host preflight without writing or opening Undo. Submit again without preview to apply.",
           ),
@@ -424,10 +424,12 @@ export function registerV3Facade(
               "INVALID_ARGUMENT",
             );
           }
+          const { category, expectedEffectPolicy, postconditionStrategy } =
+            commandPolicyFor(input.action);
+          if (postconditionStrategy === "fileReadback") {
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
           await assertCoherentExecutor(runtime);
-          const { category, expectedEffectPolicy } = commandPolicyFor(
-            input.action,
-          );
           if (
             input.expectedEffect === "mustChange" &&
             expectedEffectPolicy === "observableStateOnly"

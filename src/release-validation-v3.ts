@@ -2,6 +2,7 @@ export const STAGE3_QUERY_ACTIONS = [
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",
+  "analyze_audio_window",
   "get_time_axis",
   "convert_time",
   "list_tracks",

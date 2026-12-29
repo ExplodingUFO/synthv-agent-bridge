@@ -24,9 +24,17 @@ interface ActionMetadata {
   readonly annotations: ToolAnnotations;
 }
 
+export interface LocalCommandOptions {
+  readonly preview: boolean;
+  readonly signal: AbortSignal;
+}
+
 export interface ActionDefinition extends ActionMetadata {
   readonly inputSchema: z.ZodType;
-  readonly invoke: (args: Args) => Promise<unknown>;
+  readonly invoke: (
+    args: Args,
+    options?: LocalCommandOptions,
+  ) => Promise<unknown>;
 }
 
 export type ActionToolDefinitions = ReadonlyMap<string, ActionDefinition>;
@@ -42,7 +50,10 @@ export class ActionRegistry {
   define<S extends z.ZodType<Args>>(
     name: ActionName,
     config: ActionMetadata & { inputSchema: S },
-    handler: (args: z.output<S>) => Promise<unknown>,
+    handler: (
+      args: z.output<S>,
+      options?: LocalCommandOptions,
+    ) => Promise<unknown>,
   ): void {
     if (this.actions.has(name)) {
       throw new Error(`Duplicate SynthV action: ${name}`);
@@ -50,11 +61,11 @@ export class ActionRegistry {
     const shared = contextExpansionForAction(name)?.sharedGroupContent;
     this.actions.set(name, {
       ...config,
-      invoke: async (args) => {
+      invoke: async (args, options) => {
         const input = parse(name, config.inputSchema, args);
         if (shared)
           Object.assign(input, parse(name, sharedContentOptions, args));
-        return handler(input);
+        return handler(input, options);
       },
     });
   }

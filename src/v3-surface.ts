@@ -454,6 +454,30 @@ export function createV3Runtime(
     });
   }
 
+  /** Local effects use the launch policy, never project credentials or Undo. */
+  async function localCommand(
+    input: ActionRequest,
+    preview: boolean,
+    requestSignal: AbortSignal,
+  ) {
+    const { action, args } = input;
+    access.check(action);
+    if (input.contextId !== undefined)
+      throw new BridgeError(
+        "Local files do not accept a project Context.",
+        "CONTEXT_SCOPE_MISMATCH",
+      );
+    const definition = definitions.get(action);
+    if (!definition)
+      throw new BridgeProtocolError("Missing local command definition.");
+    const signal = preview
+      ? requestSignal
+      : AbortSignal.any([requestSignal, access.signal]);
+    const invoke = async () =>
+      asRecord(await definition.invoke(args, { preview, signal }), "result");
+    return preview ? invoke() : access.write(action, args, undefined, invoke);
+  }
+
   async function ui(input: ActionRequest) {
     access.check(input.action);
     assertActionCategory(definitions, input.action, "ui");
@@ -487,5 +511,5 @@ export function createV3Runtime(
   }
 
   const review = () => invokeActionTool(definitions, "sidebar_status", {});
-  return { status, describe, query, command, ui, review };
+  return { status, describe, query, command, localCommand, ui, review };
 }

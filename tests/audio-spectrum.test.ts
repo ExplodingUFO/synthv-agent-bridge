@@ -38,10 +38,17 @@ function analyze(channels: Float64Array[], sampleRate = rate) {
 }
 
 function signal(hz: number, length = rate) {
-  return Float64Array.from({ length }, (_, i) => 0.5 * Math.sin((2 * Math.PI * i * hz) / rate));
+  return Float64Array.from(
+    { length },
+    (_, i) => 0.5 * Math.sin((2 * Math.PI * i * hz) / rate),
+  );
 }
 
-function near(actual: number | null | undefined, expected: number, tolerance = 0.001) {
+function near(
+  actual: number | null | undefined,
+  expected: number,
+  tolerance = 0.001,
+) {
   assert.ok(
     typeof actual === "number" && Math.abs(actual - expected) <= tolerance,
     `expected ${expected} ± ${tolerance}, received ${actual}`,
@@ -50,7 +57,7 @@ function near(actual: number | null | undefined, expected: number, tolerance = 0
 
 function checkBandPower(levels: Levels) {
   const sum = levels.bandDbfs.reduce<number>(
-    (total, db) => db === null ? total : total + 10 ** (db / 10),
+    (total, db) => (db === null ? total : total + 10 ** (db / 10)),
     0,
   );
   near(levels.rmsDbfs, 10 * Math.log10(sum), 0.0011);
@@ -96,7 +103,10 @@ test("off-bin peaks interpolate, stereo polarity cannot cancel channel power", (
 test("a quarter-cycle stereo phase shift preserves power in either channel order", () => {
   const left = signal(750, size);
   const right = left.map((_, i) => left[(i + 16) % size]!);
-  for (const input of [[left, right], [right, left]]) {
+  for (const input of [
+    [left, right],
+    [right, left],
+  ]) {
     const result = analyze(input);
     near(result.rmsDbfs, 10 * Math.log10(0.125));
     near(result.dominantFrequenciesHz[0], 750, 0.1);
@@ -130,7 +140,9 @@ test("DC and Nyquist contribute their power once, including very short inputs", 
   assert.equal(tiny.silent, false);
   near(tiny.rmsDbfs, 20 * Math.log10(Number.MIN_VALUE));
   assert.deepEqual(tiny.dominantFrequenciesHz, []);
-  const nyquist = analyze([Float64Array.from({ length: size }, (_, i) => i % 2 ? -1 : 1)]);
+  const nyquist = analyze([
+    Float64Array.from({ length: size }, (_, i) => (i % 2 ? -1 : 1)),
+  ]);
   near(nyquist.rmsDbfs, 0);
   near(nyquist.dominantFrequenciesHz[0], rate / 2);
   near(nyquist.bandDbfs.at(-1), 0, 0.01);
@@ -176,13 +188,18 @@ test("snapshots tile an odd-length clip and preserve local silence and timing", 
   assert.equal(last.startSeconds, first.endSeconds);
   assert.equal(last.endSeconds, length / rate);
   near(last.dominantFrequenciesHz[0], 1500, 0.1);
-  near(result.rmsDbfs, last.rmsDbfs! + 10 * Math.log10((length - start) / length));
+  near(
+    result.rmsDbfs,
+    last.rmsDbfs! + 10 * Math.log10((length - start) / length),
+  );
   checkBandPower(last);
   checkBandPower(result);
 });
 
 test("two million stereo frames stay compact and retain calibrated power", () => {
-  const input = Float64Array.from({ length: 2_000_000 }, (_, i) => Math.sin((2 * Math.PI * i) / 64));
+  const input = Float64Array.from({ length: 2_000_000 }, (_, i) =>
+    Math.sin((2 * Math.PI * i) / 64),
+  );
   const result = analyze([input, input], 96_000);
   assert.equal(result.frames, input.length);
   assert.equal(result.snapshots.length, 8);
@@ -214,13 +231,23 @@ test("rejects malformed, oversized and non-normalized input", () => {
     assert.throws(() => analyzeSpectrum([one], sampleRate), RangeError);
   }
   for (const pcm of [
-    [], [one, one, one], [new Float64Array()], [one, new Float64Array(2)],
-    [new Float64Array(2_000_001)], [new Float32Array(1) as unknown as Float64Array],
+    [],
+    [one, one, one],
+    [new Float64Array()],
+    [one, new Float64Array(2)],
+    [new Float64Array(2_000_001)],
+    [new Float32Array(1) as unknown as Float64Array],
   ]) {
     assert.throws(() => analyzeSpectrum(pcm, 96_000), RangeError);
   }
-  assert.throws(() => analyzeSpectrum([new Float64Array(rate * 30 + 1)], rate), RangeError);
+  assert.throws(
+    () => analyzeSpectrum([new Float64Array(rate * 30 + 1)], rate),
+    RangeError,
+  );
   for (const sample of [NaN, Infinity, -Infinity, 1.00001, -1.00001]) {
-    assert.throws(() => analyzeSpectrum([one, Float64Array.of(sample)], rate), RangeError);
+    assert.throws(
+      () => analyzeSpectrum([one, Float64Array.of(sample)], rate),
+      RangeError,
+    );
   }
 });

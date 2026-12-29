@@ -68,6 +68,10 @@ const QUERY_PROJECTION_POLICIES: Readonly<
 > = {
   convert_pitch: queryPolicy("fixed"),
   get_project_info: queryPolicy("fixed"),
+  analyze_audio_window: queryPolicy("explicitBounded", [
+    "startSeconds",
+    "endSeconds",
+  ]),
   inspect_score_file: queryPolicy("explicitBounded", [
     "previewNoteLimit",
     "partIndex",

@@ -184,6 +184,9 @@ export function describeActionTool(
     ...(policy && writes
       ? {
           affects: policy.targetAggregates,
+          ...(policy.postconditionStrategy === "fileReadback"
+            ? { undoRecords: 0, localFilesOnly: true }
+            : {}),
           preview: stability?.availability !== "experimentalDisabled",
         }
       : {}),

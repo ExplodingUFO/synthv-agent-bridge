@@ -180,6 +180,7 @@ function toolJson(result: unknown): Record<string, unknown> {
 }
 
 const EXPECTED_QUERY_ACTIONS = [
+  "analyze_audio_window",
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",

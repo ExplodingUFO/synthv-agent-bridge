@@ -4,6 +4,8 @@
  * never be sent over the file-IPC protocol.
  */
 export const LOCAL_ACTIONS = [
+  "analyze_audio_window",
+  "export_audio_window",
   "inspect_score_file",
   "import_monophonic_score",
 ] as const;

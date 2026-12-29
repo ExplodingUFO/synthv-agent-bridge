@@ -13,6 +13,7 @@ import { registerNotes } from "./notes.js";
 import { registerPhrase } from "./phrase.js";
 import { registerTuning } from "./tuning.js";
 import { registerAutomation } from "./automation.js";
+import { registerAudio } from "./audio.js";
 
 interface Services {
   client: FileIpcClient;
@@ -36,6 +37,7 @@ export function createActionDefinitions(services: Services) {
   registerPhrase(dependencies);
   registerTuning(dependencies);
   registerAutomation(dependencies);
+  registerAudio(dependencies);
   const definitions = dependencies.actions.definitions;
   assertV3CommandPolicyCatalog(definitions);
   return definitions;

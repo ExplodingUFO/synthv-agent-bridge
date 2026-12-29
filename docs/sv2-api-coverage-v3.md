@@ -585,7 +585,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
     {"class":"NestedObject","member":"method values","observed":"host methods are callable userdata, so type(method) is not \"function\"","handling":"capability probes check presence (~= nil) instead of type"}
   ],
   "actionGroups": {
-    "pendingHostReads": ["get_script_data"],
+    "pendingHostReads": ["get_script_data", "analyze_audio_window"],
     "verifiedReads": ["convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [
@@ -605,6 +605,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
       {"action":"copy_group_voice","aggregates":["GroupReference"],"preflight":"fresh source and target Group locators plus readable source Voice","postcondition":"hostReadback","automated":"voice-copy Fake Host matrix","realHost":"experimental"},
       {"action":"apply_group_tuning","aggregates":["GroupContent","GroupReference"],"preflight":"one complete Voice/note/Automation/Smart Pitch effect plan","postcondition":"hostReadback","automated":"aggregate Fake Host matrix","realHost":"verified"},
       {"action":"delete_group_reference","aggregates":["GroupReference"],"preflight":"fresh Reference Guard","postcondition":"hostReadback","automated":"policy and Fake Host","realHost":"verified"},
+      {"action":"export_audio_window","aggregates":["LocalAudioFiles"],"preflight":"rights and full WAV fingerprint per source","postcondition":"fileReadback","automated":"local WAV windows and exclusive file verification","realHost":"notApplicable"},
       {"action":"import_monophonic_score","aggregates":["GroupContent"],"preflight":"bounded local snapshot, rights confirmation and shared policy","postcondition":"hostReadback","automated":"score import contracts and Fake Host","realHost":"verified"},
       {"action":"add_notes","aggregates":["GroupContent"],"preflight":"complete bounded note plan and shared policy","postcondition":"hostReadback","automated":"note Fake Host matrix","realHost":"verified"},
       {"action":"edit_notes","aggregates":["GroupContent"],"preflight":"fresh per-note Guards and shared policy","postcondition":"hostReadback","automated":"guarded note Fake Host matrix","realHost":"verified"},
@@ -644,6 +645,7 @@ the repository test suite.
 |---|---|---|
 | `convert_pitch` | fixed | Scalar conversion only |
 | `get_project_info` | fixed | Compact project/current-editor summary |
+| `analyze_audio_window` | explicit bounded | Local WAV, at most 30 seconds or 2,000,000 frames |
 | `inspect_score_file` | explicit bounded | Local preview limits and lane selection |
 | `get_time_axis` | offset page | 128 tempo marks and 128 measure marks |
 | `convert_time` | fixed | One supplied time value |

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import process from "node:process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -140,7 +140,25 @@ function summarizePlan(iterations) {
   };
 }
 
-function queryArguments(action, target, scoreFile) {
+function silentWave(frames = 800, rate = 8000) {
+  const dataSize = frames * 2;
+  const wav = Buffer.alloc(44 + dataSize);
+  wav.write("RIFF");
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(dataSize, 40);
+  return wav;
+}
+
+function queryArguments(action, target, scoreFile, waveFile) {
   const group = {
     groupIndex: target.groupIndex,
     trackIndex: target.trackIndex,
@@ -152,6 +170,8 @@ function queryArguments(action, target, scoreFile) {
       return {};
     case "inspect_score_file":
       return { filePath: scoreFile, previewNoteLimit: 1 };
+    case "analyze_audio_window":
+      return { filePath: waveFile, startSeconds: 0, endSeconds: 0.1, rightsConfirmed: true };
     case "get_time_axis":
       return { measureLimit: 1, tempoLimit: 1 };
     case "convert_time":
@@ -225,10 +245,12 @@ async function runLive(options) {
     path.join(os.tmpdir(), "synthv-agent-stage3-"),
   );
   const scoreFile = path.join(temporaryDirectory, "probe.musicxml");
-  await writeFile(scoreFile, SYNTHETIC_SCORE, "utf8");
+  const waveFile = path.join(await realpath(temporaryDirectory), "silence.wav");
   let client;
   const durations = [];
   try {
+    await writeFile(scoreFile, SYNTHETIC_SCORE, "utf8");
+    await writeFile(waveFile, silentWave());
     ({ client } = await openClient());
     const probeBaseline = () => bridgeBaseline(client, options.projectFile);
     const baseline = await probeBaseline();
@@ -247,7 +269,7 @@ async function runLive(options) {
         const result = await client.callTool({
           arguments: {
             action: entry.action,
-            args: queryArguments(entry.action, target, scoreFile),
+            args: queryArguments(entry.action, target, scoreFile, waveFile),
             dense: "never",
           },
           name: "sv_query",

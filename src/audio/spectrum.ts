@@ -72,7 +72,11 @@ function measure(pcm: readonly Float64Array[], start: number, end: number) {
   for (let offset = start - 3 * HOP; offset < end; offset += HOP) {
     real.fill(0);
     imag.fill(0);
-    for (let i = Math.max(start, offset); i < Math.min(end, offset + SIZE); i++) {
+    for (
+      let i = Math.max(start, offset);
+      i < Math.min(end, offset + SIZE);
+      i++
+    ) {
       const j = i - offset;
       const slot = reversed[j]!;
       real[slot] = hann[j]! * (left[i]! / peak - means[0]!);
@@ -98,7 +102,11 @@ function round(value: number): number {
   return rounded === 0 ? 0 : rounded; // Normalize negative zero for JSON.
 }
 
-function dominantFrequencies(power: Float64Array, binHz: number, frames: number) {
+function dominantFrequencies(
+  power: Float64Array,
+  binHz: number,
+  frames: number,
+) {
   // Compare two-sided bin heights so DC and Nyquist are on the same
   // scale as the interior. Reflect past Nyquist for the upper shoulder.
   function height(index: number) {
@@ -114,10 +122,15 @@ function dominantFrequencies(power: Float64Array, binHz: number, frames: number)
   for (let k = 1; k <= HALF; k++) {
     const center = height(k);
     highest = Math.max(highest, center);
-    if (k * frames < 2 * SIZE || center <= height(k - 1) || center < height(k + 1)) {
+    if (
+      k * frames < 2 * SIZE ||
+      center <= height(k - 1) ||
+      center < height(k + 1)
+    ) {
       continue;
     }
-    if (center > height(Math.max(0, k - radius)) + height(k + radius)) peaks.push(k);
+    if (center > height(Math.max(0, k - radius)) + height(k + radius))
+      peaks.push(k);
   }
 
   // Discard sidelobes below -30 dB, then interpolate maxima in log power.
@@ -156,14 +169,17 @@ function summarize(
   }
   const peakDb = peak === 0 ? null : 20 * Math.log10(peak);
   const dbfs = (value: number) =>
-    peakDb === null || value === 0 ? null : round(peakDb + 10 * Math.log10(value));
+    peakDb === null || value === 0
+      ? null
+      : round(peakDb + 10 * Math.log10(value));
   return {
     silent: peak === 0,
     peakDbfs: dbfs(1),
     rmsDbfs: dbfs(meanSquare),
     bandDbfs: bands.map(dbfs),
     centroidHz: peak === 0 ? null : round(moment / meanSquare),
-    dominantFrequenciesHz: peak === 0 ? [] : dominantFrequencies(power, binHz, frames),
+    dominantFrequenciesHz:
+      peak === 0 ? [] : dominantFrequencies(power, binHz, frames),
   };
 }
 
@@ -184,7 +200,9 @@ export function analyzeSpectrum(
   }
   const frames = pcm[0]?.length;
   if (!frames || frames > 2_000_000 || frames / sampleRate > 30) {
-    throw new RangeError("Expected 1 to 2,000,000 frames and at most 30 seconds.");
+    throw new RangeError(
+      "Expected 1 to 2,000,000 frames and at most 30 seconds.",
+    );
   }
   for (const channel of pcm) {
     if (!(channel instanceof Float64Array) || channel.length !== frames) {
@@ -193,15 +211,23 @@ export function analyzeSpectrum(
   }
 
   const nyquist = sampleRate / 2;
-  const bandEdgesHz = [0, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-    .filter((edge) => edge < nyquist);
+  const bandEdgesHz = [
+    0, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+  ].filter((edge) => edge < nyquist);
   bandEdgesHz.push(nyquist);
   // Keep at least four FFT lengths per snapshot when splitting a clip.
-  const count = Math.min(MAX_SNAPSHOTS, Math.max(1, Math.floor(frames / (4 * SIZE))));
+  const count = Math.min(
+    MAX_SNAPSHOTS,
+    Math.max(1, Math.floor(frames / (4 * SIZE))),
+  );
   const segments = Array.from({ length: count }, (_, index) => {
     const startFrame = Math.floor((index * frames) / count);
     const endFrameExclusive = Math.floor(((index + 1) * frames) / count);
-    return { startFrame, endFrameExclusive, ...measure(pcm, startFrame, endFrameExclusive) };
+    return {
+      startFrame,
+      endFrameExclusive,
+      ...measure(pcm, startFrame, endFrameExclusive),
+    };
   });
 
   const peak = Math.max(...segments.map((segment) => segment.peak));
@@ -211,9 +237,11 @@ export function analyzeSpectrum(
     const { startFrame, endFrameExclusive } = segment;
     const length = endFrameExclusive - startFrame;
     // Rescale local mean squares to the clip peak before duration weighting.
-    const weight = peak === 0 ? 0 : (length / frames) * (segment.peak / peak) ** 2;
+    const weight =
+      peak === 0 ? 0 : (length / frames) * (segment.peak / peak) ** 2;
     meanSquare += weight * segment.meanSquare;
-    for (let k = 0; k <= HALF; k++) power[k] = power[k]! + weight * segment.power[k]!;
+    for (let k = 0; k <= HALF; k++)
+      power[k] = power[k]! + weight * segment.power[k]!;
     return {
       startFrame,
       endFrameExclusive,

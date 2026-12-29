@@ -10,6 +10,7 @@ export type V3CommandCategory =
   | "runtime"
   | "review";
 export type V3TargetAggregate =
+  | "LocalAudioFiles"
   | "GroupContent"
   | "GroupReference"
   | "TrackShell"
@@ -20,6 +21,7 @@ export type V3TargetAggregate =
   | "RuntimeState"
   | "ReviewState";
 export type V3OwnershipPolicy =
+  | "newLocalFiles"
   | "sharedGroupContent"
   | "referenceLocal"
   | "trackShell"
@@ -35,6 +37,7 @@ export type V3ExpectedEffectPolicy =
   | "observableStateOnly"
   | "notApplicable";
 export type V3PostconditionStrategy =
+  | "fileReadback"
   | "hostReadback"
   | "observedUiState"
   | "transactionSummary"
@@ -294,6 +297,15 @@ export function contextRolesForAction(action: string) {
 }
 
 const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
+  export_audio_window: {
+    category: "edit",
+    targetAggregates: ["LocalAudioFiles"],
+    contextKinds: [],
+    ownershipPolicies: ["newLocalFiles"],
+    expectedEffectPolicy: "notApplicable",
+    postconditionStrategy: "fileReadback",
+    transactionEligibility: "notEligible",
+  },
   set_time_axis: projectCommand(
     "ProjectTimeline",
     TIME_AXIS_CONTEXT,
