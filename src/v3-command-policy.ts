@@ -46,6 +46,7 @@ export type V3TransactionEligibility =
 
 interface ContextExpansionPolicy {
   readonly groupLocator?: boolean;
+  readonly libraryLocator?: boolean;
   readonly trackGuard?: boolean;
   readonly trackLocator?: boolean;
   readonly referenceGuard?: boolean;
@@ -54,6 +55,7 @@ interface ContextExpansionPolicy {
   readonly noteArrayField?: string;
   readonly pitchArrayField?: string;
   readonly sharedGroupContent?: boolean;
+  readonly requiredGuard?: "trackFingerprint" | "referenceFingerprint" | "expectedFingerprint";
 }
 
 export interface V3CommandPolicy {
@@ -125,9 +127,31 @@ function uiCommand(
 }
 
 const GROUP_CONTEXT = ["group", "automation"] as const;
+const REFERENCE_CONTEXT = ["group", "reference"] as const;
 const TRACK_CONTEXT = ["track"] as const;
 const TIME_AXIS_CONTEXT = ["timeAxis"] as const;
 const LIBRARY_GROUP_CONTEXT = ["libraryGroup"] as const;
+const VOCAL_GROUP_CONTEXT = ["group"] as const;
+
+const METADATA_TARGETS = new Map<string, {
+  readonly kinds: readonly V3ContextTargetKind[];
+  readonly guard: "trackFingerprint" | "referenceFingerprint" | "groupUuid" |
+    "noteIndex" | "pitchControlIndex" | "automation" | "expectedFingerprint";
+}>([
+  ["track", { kinds: TRACK_CONTEXT, guard: "trackFingerprint" }],
+  ["mixer", { kinds: TRACK_CONTEXT, guard: "trackFingerprint" }],
+  ["reference", { kinds: REFERENCE_CONTEXT, guard: "referenceFingerprint" }],
+  ["group", { kinds: VOCAL_GROUP_CONTEXT, guard: "groupUuid" }],
+  ["note", { kinds: VOCAL_GROUP_CONTEXT, guard: "noteIndex" }],
+  ["retakes", { kinds: VOCAL_GROUP_CONTEXT, guard: "noteIndex" }],
+  ["pitchControl", { kinds: VOCAL_GROUP_CONTEXT, guard: "pitchControlIndex" }],
+  ["automation", { kinds: GROUP_CONTEXT, guard: "automation" }],
+  ["timeAxis", { kinds: TIME_AXIS_CONTEXT, guard: "expectedFingerprint" }],
+]);
+
+export function metadataTargetFor(objectType: unknown) {
+  return typeof objectType === "string" ? METADATA_TARGETS.get(objectType) : undefined;
+}
 
 const GROUP_CONTENT: PolicyOverrides = {
   transactionEligibility: "eligible",
@@ -140,17 +164,76 @@ const TRACK_SHELL: PolicyOverrides = {
   transactionEligibility: "eligible",
   contextExpansion: { trackGuard: true },
 };
+const TRACK_WRITE: PolicyOverrides = {
+  ...TRACK_SHELL,
+  contextExpansion: { trackGuard: true, requiredGuard: "trackFingerprint" },
+};
 const GROUP_REFERENCE: PolicyOverrides = {
   transactionEligibility: "eligible",
-  contextExpansion: { groupLocator: true, referenceGuard: true },
+  contextExpansion: { groupLocator: true, referenceGuard: true, requiredGuard: "referenceFingerprint" },
 };
+
+// Role names describe the caller's intent. The host uses different prefixes
+// when attaching a library Group and when copying an existing Reference.
+const SOURCE_REFERENCE = {
+  kind: "group",
+  fields: {
+    trackIndex: "sourceTrackIndex", groupIndex: "sourceGroupIndex",
+    groupUuid: "sourceGroupUuid", referenceFingerprint: "sourceReferenceFingerprint",
+  },
+} as const;
+
+type ContextRole =
+  | { readonly kind: "track"; readonly fields: Record<"trackIndex" | "trackFingerprint", string> }
+  | { readonly kind: "libraryGroup"; readonly fields: Record<"libraryIndex" | "groupUuid" | "expectedFingerprint", string> }
+  | { readonly kind: "group"; readonly fields: Record<"trackIndex" | "groupIndex" | "groupUuid" | "referenceFingerprint", string> };
+
+const CONTEXT_ROLES = new Map<string, {
+  readonly source: ContextRole;
+  readonly destination: ContextRole;
+}>([
+  ["copy_group_voice", {
+    source: SOURCE_REFERENCE,
+    destination: {
+      kind: "group",
+      fields: {
+        trackIndex: "trackIndex", groupIndex: "groupIndex",
+        groupUuid: "groupUuid", referenceFingerprint: "referenceFingerprint",
+      },
+    },
+  }],
+  ["clone_group_reference", {
+    source: SOURCE_REFERENCE,
+    destination: {
+      kind: "track",
+      fields: { trackIndex: "targetTrackIndex", trackFingerprint: "targetTrackFingerprint" },
+    },
+  }],
+  ["add_group_reference", {
+    source: {
+      kind: "libraryGroup",
+      fields: {
+        libraryIndex: "targetLibraryIndex", groupUuid: "targetGroupUuid",
+        expectedFingerprint: "targetFingerprint",
+      },
+    },
+    destination: {
+      kind: "track",
+      fields: { trackIndex: "trackIndex", trackFingerprint: "trackFingerprint" },
+    },
+  }],
+]);
+
+export function contextRolesForAction(action: string) {
+  return CONTEXT_ROLES.get(action);
+}
 
 const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
   set_time_axis: projectCommand(
     "ProjectTimeline",
     TIME_AXIS_CONTEXT,
     "projectTimeline",
-    { transactionEligibility: "eligible" },
+    { transactionEligibility: "eligible", contextExpansion: { requiredGuard: "expectedFingerprint" } },
   ),
   create_note_group: projectCommand("GroupContent", [], "sharedGroupContent", {
     transactionEligibility: "eligible",
@@ -165,7 +248,14 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
     "GroupContent",
     LIBRARY_GROUP_CONTEXT,
     "sharedGroupContent",
-    { transactionEligibility: "eligible" },
+    {
+      transactionEligibility: "eligible",
+      contextExpansion: {
+        libraryLocator: true,
+        sharedGroupContent: true,
+        requiredGuard: "expectedFingerprint",
+      },
+    },
   ),
   add_group_reference: projectCommand(
     "GroupReference",
@@ -183,7 +273,7 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
     },
   ),
   add_track: projectCommand("TrackShell", [], "trackShell", { transactionEligibility: "eligible" }),
-  update_track: projectCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_SHELL),
+  update_track: projectCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_WRITE),
   clone_track: projectCommand(
     ["GroupContent", "GroupReference", "TrackShell"],
     TRACK_CONTEXT,
@@ -196,24 +286,23 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
     "trackShell",
     { ...TRACK_SHELL, cloneIntents: ["shell"] },
   ),
-  delete_track: deleteCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_SHELL),
+  delete_track: deleteCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_WRITE),
   update_group: projectCommand(
     ["GroupContent", "GroupReference"],
-    GROUP_CONTEXT,
+    REFERENCE_CONTEXT,
     ["sharedGroupContent", "referenceLocal"],
     {
       ...GROUP_REFERENCE,
       contextExpansion: {
-        groupLocator: true,
-        referenceGuard: true,
+        ...GROUP_REFERENCE.contextExpansion,
         sharedGroupContent: true,
       },
     },
   ),
-  set_group_voice: projectCommand("GroupReference", GROUP_CONTEXT, "referenceLocal", GROUP_REFERENCE),
+  set_group_voice: projectCommand("GroupReference", VOCAL_GROUP_CONTEXT, "referenceLocal", GROUP_REFERENCE),
   copy_group_voice: projectCommand(
     "GroupReference",
-    GROUP_CONTEXT,
+    VOCAL_GROUP_CONTEXT,
     "referenceLocal",
     GROUP_REFERENCE,
   ),
@@ -231,48 +320,48 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
       },
     },
   ),
-  delete_group_reference: deleteCommand("GroupReference", GROUP_CONTEXT, "referenceLocal", GROUP_REFERENCE),
+  delete_group_reference: deleteCommand("GroupReference", REFERENCE_CONTEXT, "referenceLocal", GROUP_REFERENCE),
   import_monophonic_score: projectCommand(
     "GroupContent",
-    GROUP_CONTEXT,
+    VOCAL_GROUP_CONTEXT,
     "sharedGroupContent",
     GROUP_CONTENT_NOT_TRANSACTIONAL,
   ),
-  add_notes: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", GROUP_CONTENT),
-  edit_notes: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  add_notes: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", GROUP_CONTENT),
+  edit_notes: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "edits", sharedGroupContent: true },
   }),
-  transform_notes: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  transform_notes: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "notes", sharedGroupContent: true },
   }),
-  set_note_phoneme_properties: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  set_note_phoneme_properties: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "edits", sharedGroupContent: true },
   }),
-  delete_notes: deleteCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  delete_notes: deleteCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "notes", sharedGroupContent: true },
   }),
-  generate_note_retake: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  generate_note_retake: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, retakeGuard: true, sharedGroupContent: true },
   }),
-  activate_note_retake: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  activate_note_retake: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, retakeGuard: true, sharedGroupContent: true },
   }),
-  delete_note_retake: deleteCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  delete_note_retake: deleteCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, retakeGuard: true, sharedGroupContent: true },
   }),
-  add_pitch_controls: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", GROUP_CONTENT),
-  edit_pitch_controls: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  add_pitch_controls: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", GROUP_CONTENT),
+  edit_pitch_controls: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, pitchArrayField: "edits", sharedGroupContent: true },
   }),
-  delete_pitch_controls: deleteCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  delete_pitch_controls: deleteCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, pitchArrayField: "pitchControls", sharedGroupContent: true },
   }),
@@ -290,15 +379,15 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
   }),
   script_data: projectCommand(
     "Metadata",
-    ["track", "group", "automation", "timeAxis"],
+    ["track", "group", "reference", "automation", "timeAxis"],
     "objectMetadata",
     { contextExpansion: { sharedGroupContent: true } },
   ),
-  set_track_mixer: projectCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_SHELL),
+  set_track_mixer: projectCommand("TrackShell", TRACK_CONTEXT, "trackShell", TRACK_WRITE),
   create_harmony_track: projectCommand("TrackShell", TRACK_CONTEXT, "trackShell", {
     transactionEligibility: "eligible",
   }),
-  humanize_notes: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  humanize_notes: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "notes", sharedGroupContent: true },
   }),
@@ -306,7 +395,7 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "notes", sharedGroupContent: true },
   }),
-  fit_lyrics: projectCommand("GroupContent", GROUP_CONTEXT, "sharedGroupContent", {
+  fit_lyrics: projectCommand("GroupContent", VOCAL_GROUP_CONTEXT, "sharedGroupContent", {
     ...GROUP_CONTENT,
     contextExpansion: { groupLocator: true, noteArrayField: "notes", sharedGroupContent: true },
   }),

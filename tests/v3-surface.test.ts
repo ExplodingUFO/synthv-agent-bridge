@@ -400,10 +400,13 @@ test("list_note_groups writeIntent Context retains private library guards", () =
   assert.equal(typeof group?.contextId, "string");
   assert.equal(group?.groupUuid, undefined);
   assert.equal(group?.fingerprint, undefined);
+  assert.throws(() => v2Testing.expandContext(
+    "delete_note_group", {}, group?.contextId as string, contexts,
+  ), { code: "SHARED_GROUP_WRITE" });
   assert.deepEqual(
     v2Testing.expandContext(
       "delete_note_group",
-      {},
+      { sharedGroupPolicy: "allowAllReferences", expectedReferenceCount: 2 },
       group?.contextId as string,
       contexts,
     ),
@@ -411,6 +414,8 @@ test("list_note_groups writeIntent Context retains private library guards", () =
       libraryIndex: 3,
       groupUuid: GROUP_UUID,
       expectedFingerprint: "library-group-fingerprint",
+      sharedGroupPolicy: "allowAllReferences",
+      expectedReferenceCount: 2,
     },
   );
 });
@@ -1216,4 +1221,160 @@ test("v3 note guards fail closed in TypeScript without a Context", () => {
       contexts,
     ),
   );
+});
+
+test("a new non-main Group stays editable without acquiring library deletion rights", () => {
+  const contexts = new V2ContextStore();
+  for (const action of ["add_notes", "import_monophonic_score"]) {
+    const root: Record<string, unknown> = {
+      trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+      createdGroup: true, libraryIndex: 3, referenceFingerprint: "ref",
+      notes: [{ noteIndex: 1, fingerprint: "n1" }],
+    };
+    v2Testing.addNestedContexts(action, root, contexts, new GuardTokenStore());
+    const id = root.contextId as string;
+    assert.equal(contexts.resolve(id).targetKind, "group");
+    const result = v2Testing.expandContext("edit_notes", {
+      edits: [{ index: 1, changes: { pitch: 65 } }],
+    }, id, contexts);
+    assert.deepEqual(result.edits, [{ noteIndex: 1, fingerprint: "n1", changes: { pitch: 65 } }]);
+    assert.throws(() => v2Testing.expandContext("delete_note_group", {}, id, contexts),
+      { code: "CONTEXT_INCOMPATIBLE" });
+  }
+});
+
+test("instrumental references authorize reference operations only", () => {
+  const contexts = new V2ContextStore();
+  const group: Record<string, unknown> = {
+    groupIndex: 2, instrumental: true, referenceFingerprint: "instrument",
+  };
+  v2Testing.addNestedContexts("get_track_notes", { trackIndex: 4, groups: [group] },
+    contexts, new GuardTokenStore());
+  const id = group.contextId as string;
+  assert.deepEqual(v2Testing.expandContext("delete_group_reference", {}, id, contexts), {
+    trackIndex: 4, groupIndex: 2, referenceFingerprint: "instrument",
+  });
+  assert.throws(() => v2Testing.expandContext("add_notes", {}, id, contexts),
+    { code: "CONTEXT_INCOMPATIBLE" });
+});
+
+test("explicit guards cannot extend a Context or override a conflicting index alias", () => {
+  const contexts = new V2ContextStore();
+  const id = contexts.issue({
+    targetKind: "group", trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    noteFingerprints: new Map([[1, "n1"]]),
+    pitchControlFingerprints: new Map([[1, "p1"]]),
+    automationFingerprints: new Map(),
+  });
+  for (const [action, args] of [
+    ["delete_notes", { notes: [{ noteIndex: 1, index: 2 }] }],
+    ["delete_notes", { notes: [{ noteIndex: 2, fingerprint: "n2" }] }],
+    ["activate_note_retake", { noteIndex: 2, fingerprint: "n2" }],
+    ["edit_pitch_controls", { edits: [{ pitchControlIndex: 1, index: 2 }] }],
+    ["delete_pitch_controls", { pitchControls: [{ index: 2, fingerprint: "p2" }] }],
+    ["apply_group_tuning", { pitchControls: { deletes: [{ index: 2, fingerprint: "p2" }] } }],
+    ["script_data", { objectType: "note", noteIndex: 2, fingerprint: "n2" }],
+    ["script_data", { objectType: "pitchControl", pitchControlIndex: 2, fingerprint: "p2" }],
+  ] as const) {
+    assert.throws(() => v2Testing.expandContext(action, args, id, contexts),
+      { code: "CONTEXT_SCOPE_MISMATCH" }, action);
+  }
+  assert.throws(() => v2Testing.expandContext("delete_notes", {
+    notes: [{ index: 1, noteIndex: 2, fingerprint: "n2" }],
+  }, undefined, contexts), { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => v2Testing.expandContext("edit_notes", {
+    edits: [{ index: 1, guardToken: "bogus" }],
+  }, id, contexts), { code: "INVALID_ARGUMENT" });
+});
+
+test("presets and metadata use the guards of the affected objects", () => {
+  const contexts = new V2ContextStore();
+  const id = contexts.issue({
+    targetKind: "group", trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    noteFingerprints: new Map([[7, "note"]]),
+    pitchControlFingerprints: new Map([[4, "control"]]),
+    automationFingerprints: new Map([
+      ["pitchDelta", "pitch"], ["loudness", "volume"], ["breathiness", "air"],
+    ]),
+  });
+  for (const [preset, fingerprint] of [
+    ["scoop", "pitch"], ["falloff", "pitch"], ["crescendo", "volume"], ["breathiness", "air"],
+  ]) {
+    const result = v2Testing.expandContext("apply_expression_preset", { preset }, id, contexts);
+    assert.equal(result.expectedAutomationFingerprint, fingerprint);
+  }
+  const vibrato = v2Testing.expandContext("apply_expression_preset",
+    { preset: "vibrato", notes: [{ index: 7 }] }, id, contexts);
+  assert.equal(vibrato.expectedAutomationFingerprint, undefined);
+  assert.deepEqual(vibrato.notes, [{ noteIndex: 7, fingerprint: "note" }]);
+  assert.throws(() => v2Testing.expandContext("apply_expression_preset",
+    { preset: "falloff", parameter: "loudness" }, id, contexts),
+  { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => v2Testing.expandContext("script_data",
+    { objectType: "note", noteIndex: 7, pitchControlIndex: 4 }, id, contexts),
+  { code: "INVALID_ARGUMENT" });
+  for (const [args, field, expected] of [
+    [{ objectType: "note", noteIndex: 7 }, "fingerprint", "note"],
+    [{ objectType: "retakes", noteIndex: 7 }, "fingerprint", "note"],
+    [{ objectType: "pitchControl", pitchControlIndex: 4 }, "fingerprint", "control"],
+    [{ objectType: "automation", parameter: "loudness" }, "expectedFingerprint", "volume"],
+  ] as const) {
+    const result = v2Testing.expandContext("script_data", { operation: "remove", ...args }, id, contexts);
+    assert.equal(result[field], expected);
+  }
+});
+
+test("named reference endpoints are independent and conflicts hide private values", () => {
+  const contexts = new V2ContextStore();
+  function reference(trackIndex: number, sessionToken = "A") {
+    const root: Record<string, unknown> = {
+      trackIndex, groupIndex: 2, groupUuid: `private-uuid-${trackIndex}`,
+      referenceFingerprint: `private-ref-${trackIndex}`,
+    };
+    v2Testing.addNestedContexts("get_group_voice", root, contexts,
+      new GuardTokenStore(), "writeIntent", sessionToken);
+    return root.contextId as string;
+  }
+  const sourceContextId = reference(1);
+  const destinationContextId = reference(2);
+  const pair = { sourceContextId, destinationContextId };
+  const expected = {
+    sourceTrackIndex: 1, sourceGroupIndex: 2, sourceGroupUuid: "private-uuid-1",
+    sourceReferenceFingerprint: "private-ref-1", trackIndex: 2, groupIndex: 2,
+    groupUuid: "private-uuid-2", referenceFingerprint: "private-ref-2",
+  };
+  assert.deepEqual(v2Testing.expandContext("copy_group_voice", pair, undefined, contexts), expected);
+  assert.deepEqual(v2Testing.expandContext("copy_group_voice", { sourceContextId },
+    destinationContextId, contexts), expected);
+  assert.throws(() => v2Testing.expandContext("copy_group_voice", {
+    ...pair, sourceReferenceFingerprint: "private-conflict",
+  }, undefined, contexts), (error: unknown) => {
+    assert.equal((error as { code: string }).code, "CONTEXT_SCOPE_MISMATCH");
+    assert.doesNotMatch(JSON.stringify(error), /private-|ctx_/u);
+    return true;
+  });
+  assert.throws(() => v2Testing.expandContext("copy_group_voice", pair,
+    sourceContextId, contexts), { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => v2Testing.expandContext("copy_group_voice", {
+    sourceContextId, destinationContextId: reference(2, "B"),
+  }, undefined, contexts), { code: "SYNTHV_SESSION_CHANGED" });
+  assert.throws(() => v2Testing.expandContext("delete_track", pair,
+    undefined, contexts), { code: "INVALID_ARGUMENT" });
+});
+
+test("multi-range phrase automation preserves gaps in Group-local coordinates", () => {
+  const contexts = new V2ContextStore();
+  const root: Record<string, unknown> = {
+    trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    scope: { beginPosition: 0, endPosition: 40 },
+    ranges: [{ startPosition: 90, endPosition: 110 }, { startPosition: 130, endPosition: 140 }],
+    automation: [{ parameter: "tension", fingerprint: "curve" }],
+  };
+  v2Testing.addNestedContexts("get_phrase_context", root, contexts, new GuardTokenStore());
+  const id = root.contextId as string;
+  const expand = (rangeBegin: number, rangeEnd: number) =>
+    v2Testing.expandContext("clear_automation", { parameter: "tension", rangeBegin, rangeEnd }, id, contexts);
+  assert.equal(expand(0, 10).expectedFingerprint, "curve");
+  assert.equal(expand(30, 40).expectedFingerprint, "curve");
+  assert.throws(() => expand(10, 30), { code: "CONTEXT_SCOPE_MISMATCH" });
 });

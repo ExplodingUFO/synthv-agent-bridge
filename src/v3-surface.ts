@@ -21,6 +21,8 @@ import { V3SnapshotCache } from "./v3-snapshot-cache.js";
 import {
   contextExpansionForAction,
   contextKindsForAction,
+  contextRolesForAction,
+  metadataTargetFor,
   optionalCommandPolicy,
 } from "./v3-command-policy.js";
 import {
@@ -140,6 +142,36 @@ async function invokeActionTool(
   return jsonResult(await tool.invoke(args));
 }
 
+function automationScope(
+  root: JsonRecord,
+): Pick<V3ContextEntry, "automationRanges" | "sampledPositions"> {
+  if (Array.isArray(root.samples)) {
+    const sampledPositions = new Set<number>();
+    for (const sample of root.samples) {
+      const position = optionalInteger(asRecord(sample, "samples[]").position);
+      if (position !== undefined) sampledPositions.add(position);
+    }
+    return { sampledPositions };
+  }
+  const range = optionalRecord(root.returnedRange ?? root.scope, "automation scope");
+  if (range === undefined) return {};
+  const begin = optionalInteger(range.beginPosition);
+  const end = optionalInteger(range.endPosition);
+  if (begin === undefined || end === undefined) return { automationRanges: [] };
+  if (!Array.isArray(root.ranges)) return { automationRanges: [[begin, end]] };
+
+  // Phrase ranges are absolute, while scope.endPosition is the last end in
+  // Group coordinates. Preserve gaps between disjoint requested ranges.
+  const ranges = root.ranges.map((value) => asRecord(value, "ranges[]"));
+  const offset = Math.max(...ranges.map((r) => Number(r.endPosition))) - end;
+  return {
+    automationRanges: ranges.map((r) => [
+      Math.max(0, Number(r.startPosition) - offset),
+      Math.max(0, Number(r.endPosition) - offset),
+    ]),
+  };
+}
+
 function contextEntry(
   sourceAction: string,
   root: JsonRecord,
@@ -164,21 +196,21 @@ function contextEntry(
   const expectedFingerprint = optionalString(
     root.expectedFingerprint ?? root.fingerprint,
   );
-  const targetKind: V3ContextTargetKind =
-    sourceAction === "get_time_axis" || sourceAction === "set_time_axis"
-      ? "timeAxis"
-      : sourceAction === "list_note_groups" ||
-          libraryIndex !== undefined
-        ? "libraryGroup"
-        : automationFingerprints.size > 0 ||
-            sourceAction === "get_automation" ||
-            sourceAction === "sample_automation"
-          ? "automation"
-          : groupUuid !== undefined
-            ? "group"
-            : trackFingerprint !== undefined
-              ? "track"
-              : "unknown";
+  const referenceCount = optionalInteger(root.referenceCount);
+  let targetKind: V3ContextTargetKind = "unknown";
+  if (sourceAction === "get_time_axis" || sourceAction === "set_time_axis") {
+    targetKind = "timeAxis";
+  } else if (groupIndex === undefined && libraryIndex !== undefined && expectedFingerprint !== undefined) {
+    targetKind = "libraryGroup";
+  } else if (root.parameter !== undefined && automationFingerprints.size > 0) {
+    targetKind = "automation";
+  } else if (groupUuid !== undefined) {
+    targetKind = "group";
+  } else if (referenceFingerprint !== undefined) {
+    targetKind = "reference";
+  } else if (trackFingerprint !== undefined) {
+    targetKind = "track";
+  }
   return {
     mode,
     ...(sessionToken === undefined ? {} : { sessionToken }),
@@ -187,7 +219,9 @@ function contextEntry(
     ...(trackIndex === undefined ? {} : { trackIndex }),
     ...(groupIndex === undefined ? {} : { groupIndex }),
     ...(groupUuid === undefined ? {} : { groupUuid }),
-    ...(libraryIndex === undefined ? {} : { libraryIndex }),
+    ...(targetKind === "libraryGroup" && libraryIndex !== undefined ? { libraryIndex } : {}),
+    ...(referenceCount === undefined ? {} : { referenceCount }),
+    ...(automationFingerprints.size > 0 ? automationScope(root) : {}),
     ...(trackFingerprint === undefined ? {} : { trackFingerprint }),
     ...(referenceFingerprint === undefined ? {} : { referenceFingerprint }),
     ...(expectedFingerprint === undefined ? {} : { expectedFingerprint }),
@@ -498,128 +532,166 @@ function normalizePhraseReadInclude(
   return topLevelInclude ?? nestedInclude;
 }
 
-function normalizeItemIndex(
-  item: JsonRecord,
-  canonical: "noteIndex" | "pitchControlIndex",
-): number {
-  const value = item[canonical] ?? item.index;
-  if (!Number.isInteger(value)) {
-    throw new BridgeProtocolError(
-      `${canonical} or index must be a 1-based integer`,
-    );
-  }
-  item[canonical] = value;
-  delete item.index;
-  return value as number;
+function scopeMismatch(message: string, field: string): never {
+  // Never return a private guard, locator value, or context handle in a conflict.
+  throw new BridgeError(message, "CONTEXT_SCOPE_MISMATCH", { field });
 }
 
-function assertGuardArrayResolved(
-  args: JsonRecord,
+function mergeContextField(result: JsonRecord, field: string, value: unknown): void {
+  if (value === undefined) return;
+  if (result[field] !== undefined && result[field] !== value) {
+    scopeMismatch(`${field} conflicts with the target bound to contextId`, field);
+  }
+  result[field] = value;
+}
+
+function bindGuard(
+  target: JsonRecord,
   field: string,
-  canonical: "noteIndex" | "pitchControlIndex",
+  context: V3ContextEntry | undefined,
+  held: string | undefined,
+  path = field,
+  tokenField?: string,
 ): void {
-  if (!Array.isArray(args[field])) {
-    return;
-  }
-  args[field].forEach((value, position) => {
-    const item = optionalRecord(value, `${field}[]`);
-    if (item === undefined || item.fingerprint !== undefined) {
-      return;
+  if (context !== undefined) {
+    if (held === undefined) {
+      scopeMismatch(`contextId does not contain a guard for ${path}`, path);
     }
-    throw new BridgeProtocolError(
-      `${field}[${position + 1}].fingerprint is required without a writeIntent contextId`,
-      { field: `${field}[].fingerprint`, canonical },
+    mergeContextField(target, field, held);
+  } else if (optionalString(target[field]) === undefined &&
+      !(tokenField && optionalString(target[tokenField]))) {
+    throw new BridgeError(
+      `${path} is required without a writeIntent contextId`,
+      "INVALID_ARGUMENT",
+      { field: path },
     );
-  });
+  }
 }
 
-function assertGuardsResolved(action: string, args: JsonRecord): void {
-  const contextExpansion = contextExpansionForAction(action);
-  if (contextExpansion === undefined) {
-    return;
+type ObjectIndex = "noteIndex" | "pitchControlIndex";
+
+function bindIndexedGuard(
+  item: JsonRecord,
+  canonical: ObjectIndex,
+  context: V3ContextEntry | undefined,
+  path = "fingerprint",
+  acceptsToken = false,
+): void {
+  if (item[canonical] !== undefined && item.index !== undefined &&
+      item[canonical] !== item.index) {
+    scopeMismatch(`${canonical} conflicts with index`, canonical);
   }
-  if (contextExpansion.noteArrayField !== undefined) {
-    assertGuardArrayResolved(args, contextExpansion.noteArrayField, "noteIndex");
+  if (item.expectedGuardToken !== undefined || (item.guardToken !== undefined && !acceptsToken)) {
+    throw new BridgeError("guardToken is not supported for this target", "INVALID_ARGUMENT");
   }
-  if (contextExpansion.pitchArrayField !== undefined) {
-    assertGuardArrayResolved(
-      args,
-      contextExpansion.pitchArrayField,
-      "pitchControlIndex",
-    );
+  const index = optionalInteger(item[canonical] ?? item.index);
+  if (index === undefined || index < 1) {
+    throw new BridgeError(`${canonical} or index must be a 1-based integer`, "INVALID_ARGUMENT");
   }
-  if (contextExpansion.retakeGuard === true && args.fingerprint === undefined) {
-    throw new BridgeProtocolError(
-      "fingerprint is required without a writeIntent contextId",
-      { field: "fingerprint" },
-    );
-  }
-  if (!Array.isArray(args.pitchControls)) {
-    const pitchControls = optionalRecord(args.pitchControls, "pitchControls");
-    if (pitchControls !== undefined) {
-      for (const field of ["edits", "deletes"] as const) {
-        assertGuardArrayResolved(pitchControls, field, "pitchControlIndex");
-      }
-    }
-  }
+  item[canonical] = index;
+  delete item.index;
+  const held = canonical === "noteIndex"
+    ? context?.noteFingerprints.get(index)
+    : context?.pitchControlFingerprints.get(index);
+  bindGuard(item, "fingerprint", context, held, path, acceptsToken ? "guardToken" : undefined);
 }
 
 function expandGuardedArray(
   args: JsonRecord,
   field: string,
-  canonical: "noteIndex" | "pitchControlIndex",
-  fingerprints: ReadonlyMap<number, string>,
+  canonical: ObjectIndex,
+  context: V3ContextEntry | undefined,
+  acceptsToken = false,
 ): void {
-  if (!Array.isArray(args[field])) {
-    return;
-  }
-  for (const value of args[field]) {
-    const item = asRecord(value, `${field}[]`);
-    const index = normalizeItemIndex(item, canonical);
-    if (item.fingerprint === undefined) {
-      const fingerprint = fingerprints.get(index);
-      if (fingerprint === undefined) {
-        throw new BridgeProtocolError(
-          `contextId does not contain a guard for ${canonical} ${index}`,
-        );
-      }
-      item.fingerprint = fingerprint;
-    } else {
-      const fingerprint = fingerprints.get(index);
-      if (fingerprint !== undefined && item.fingerprint !== fingerprint) {
-        throw new BridgeError(
-          `The explicit ${canonical} guard conflicts with contextId`,
-          "CONTEXT_SCOPE_MISMATCH",
-          { field: `${field}[].fingerprint`, index },
-        );
-      }
-    }
-  }
+  const items = args[field];
+  if (!Array.isArray(items)) return;
+  args[field] = items.map((value, i) => {
+    const item = { ...asRecord(value, `${field}[]`) };
+    bindIndexedGuard(item, canonical, context, `${field}[${i + 1}].fingerprint`, acceptsToken);
+    return item;
+  });
 }
 
-function mergeContextField(
-  result: JsonRecord,
-  field: string,
-  contextValue: unknown,
-  contextId: string,
-): void {
-  if (contextValue === undefined) {
-    return;
+const PRESET_PARAMETERS = new Map([
+  ["scoop", "pitchDelta"],
+  ["falloff", "pitchDelta"],
+  ["crescendo", "loudness"],
+  ["breathiness", "breathiness"],
+]);
+
+function bindAutomation(
+  action: string,
+  update: JsonRecord,
+  context: V3ContextEntry | undefined,
+): string {
+  const preset = action === "apply_expression_preset";
+  const parameter = preset
+    ? PRESET_PARAMETERS.get(optionalString(update.preset) ?? "")
+    : optionalString(update.parameter);
+  if (!parameter) throw new BridgeError("Unknown automation target", "INVALID_ARGUMENT");
+  if (preset && update.parameter !== undefined && update.parameter !== parameter) {
+    scopeMismatch("The supplied parameter conflicts with the preset", "parameter");
   }
-  const explicitValue = result[field];
-  if (explicitValue !== undefined && explicitValue !== contextValue) {
-    throw new BridgeError(
-      `${field} conflicts with the target bound to contextId`,
-      "CONTEXT_SCOPE_MISMATCH",
-      {
-        contextId,
-        field,
-        expected: contextValue,
-        actual: explicitValue,
-      },
-    );
+  if (update.expectedGuardToken !== undefined && action !== "set_automation_points") {
+    throw new BridgeError("This action does not accept expectedGuardToken", "INVALID_ARGUMENT");
   }
-  result[field] ??= contextValue;
+  const field = preset ? "expectedAutomationFingerprint" : "expectedFingerprint";
+  bindGuard(update, field, context, context?.automationFingerprints.get(parameter),
+    field, "expectedGuardToken");
+
+  const ranges = context?.automationRanges;
+  const samples = context?.sampledPositions;
+  if (!ranges && !samples) return parameter;
+  const checkRange = (begin: unknown, end: unknown) => {
+    if (typeof begin === "number" && typeof end === "number" && begin <= end &&
+        (ranges?.some(([left, right]) => begin >= left && end <= right) ||
+          (begin === end && samples?.has(begin)))) return;
+    scopeMismatch("Automation write exceeds the range read by contextId", field);
+  };
+  if (update.clearMode === "all" || update.interpolationMethod !== undefined ||
+      action === "script_data") {
+    scopeMismatch("A full automation read is required for a whole-curve change", field);
+  }
+  if (preset || action === "simplify_automation") {
+    checkRange(update.beginPosition, update.endPosition);
+  } else if (action === "clear_automation" || update.clearMode === "range") {
+    checkRange(update.rangeBegin, update.rangeEnd);
+  }
+  if (Array.isArray(update.points)) {
+    for (const value of update.points) {
+      const { position } = asRecord(value, "points[]");
+      checkRange(position, position);
+    }
+  }
+  return parameter;
+}
+
+function expandTuning(args: JsonRecord, context: V3ContextEntry | undefined): void {
+  if (args.voice !== undefined || args.referenceFingerprint !== undefined) {
+    bindGuard(args, "referenceFingerprint", context, context?.referenceFingerprint);
+  }
+  if (Array.isArray(args.automations)) {
+    const seen = new Set<string>();
+    args.automations = args.automations.map((value) => {
+      const update = { ...asRecord(value, "automations[]") };
+      const parameter = bindAutomation("apply_group_tuning", update, context);
+      if (seen.has(parameter)) {
+        throw new BridgeError("Duplicate automation parameter in tuning batch", "INVALID_ARGUMENT");
+      }
+      seen.add(parameter);
+      return update;
+    });
+  }
+  if (args.pitchControls !== undefined) {
+    const controls = { ...asRecord(args.pitchControls, "pitchControls") };
+    if (controls.add !== undefined && context?.targetKind === "automation") {
+      scopeMismatch("A curve context cannot create pitch controls", "pitchControls");
+    }
+    for (const field of ["edits", "deletes"]) {
+      expandGuardedArray(controls, field, "pitchControlIndex", context);
+    }
+    args.pitchControls = controls;
+  }
 }
 
 function compatibleContextKinds(
@@ -627,24 +699,7 @@ function compatibleContextKinds(
   args: JsonRecord,
 ): readonly V3ContextTargetKind[] {
   if (action === "script_data") {
-    const objectType = optionalString(args.objectType);
-    if (objectType === "track" || objectType === "mixer") {
-      return ["track"];
-    }
-    if (
-      objectType === "group" ||
-      objectType === "reference" ||
-      objectType === "note" ||
-      objectType === "retakes" ||
-      objectType === "automation" ||
-      objectType === "pitchControl"
-    ) {
-      return ["group", "automation"];
-    }
-    if (objectType === "timeAxis") {
-      return ["timeAxis"];
-    }
-    return [];
+    return metadataTargetFor(args.objectType)?.kinds ?? [];
   }
   if (action === "set_selection") {
     const scope = optionalString(args.scope) ?? "pianoRoll";
@@ -668,29 +723,117 @@ function compatibleContextKinds(
 
 function assertContextCompatible(
   action: string,
-  args: JsonRecord,
-  contextId: string,
   context: V3ContextEntry,
+  accepted: readonly V3ContextTargetKind[],
 ): void {
-  const accepted = compatibleContextKinds(action, args);
-  if (
-    context.targetKind !== undefined &&
-    accepted.includes(context.targetKind)
-  ) {
-    return;
-  }
+  if (context.targetKind && accepted.includes(context.targetKind)) return;
   throw new BridgeError(
     `contextId from ${context.sourceAction ?? "another read"} cannot target ${action}`,
     "CONTEXT_INCOMPATIBLE",
     {
-      contextId,
       action,
       sourceAction: context.sourceAction,
       targetKind: context.targetKind,
       acceptedTargetKinds: accepted,
-      untypedContext: context.targetKind === undefined,
     },
   );
+}
+
+function expandRoles(
+  action: string,
+  args: JsonRecord,
+  context: V3ContextEntry | undefined,
+  contexts: V3ContextStore,
+  roles: NonNullable<ReturnType<typeof contextRolesForAction>>,
+): void {
+  const sourceId = args.sourceContextId;
+  const destinationId = args.destinationContextId;
+  delete args.sourceContextId;
+  delete args.destinationContextId;
+
+  // A single top-level handle identifies the destination for Voice copy.
+  // For different endpoint kinds the handle's target kind determines its role.
+  const primary = context?.targetKind === roles.destination.kind ? "destination" : "source";
+  let previous = context;
+  const allowed = new Set<string>();
+  for (const role of ["source", "destination"] as const) {
+    const spec = roles[role];
+    const id = role === "source" ? sourceId : destinationId;
+    let bound = role === primary ? context : undefined;
+    if (id !== undefined) {
+      if (typeof id !== "string" || !id) {
+        throw new BridgeError(`${role}ContextId must be a context handle`, "INVALID_ARGUMENT");
+      }
+      const named = contexts.resolve(id, "writeIntent");
+      if (bound && bound !== named) {
+        scopeMismatch(`${role}ContextId conflicts with contextId`, `${role}ContextId`);
+      }
+      bound = named;
+    }
+    if (bound) {
+      assertContextCompatible(action, bound, [spec.kind]);
+      if (previous && previous.sessionToken !== bound.sessionToken) {
+        throw new BridgeError("The targets belong to different sessions", "SYNTHV_SESSION_CHANGED");
+      }
+      previous = bound;
+    }
+    for (const [key, field] of Object.entries(spec.fields)) {
+      allowed.add(field);
+      if (bound) {
+        const value = bound[key as keyof V3ContextEntry];
+        if (value === undefined) {
+          scopeMismatch(`${role} context does not contain ${field}`, field);
+        }
+        mergeContextField(args, field, value);
+      } else if ((sourceId !== undefined || destinationId !== undefined) &&
+          key.endsWith("Fingerprint")) {
+        // One named handle may be paired with an explicitly guarded endpoint.
+        bindGuard(args, field, undefined, undefined);
+      }
+    }
+  }
+  for (const field of Object.keys(args)) {
+    if (/(?:index|uuid|fingerprint|guardToken)$/iu.test(field) && !allowed.has(field)) {
+      throw new BridgeError(`${field} is not a locator for ${action}`, "INVALID_ARGUMENT");
+    }
+  }
+}
+
+function expandMetadata(args: JsonRecord, context: V3ContextEntry | undefined): void {
+  const target = metadataTargetFor(args.objectType);
+  if (!target) return;
+  const field = target.guard;
+  if ((args.noteIndex !== undefined && field !== "noteIndex") ||
+      (args.pitchControlIndex !== undefined && field !== "pitchControlIndex") ||
+      (args.parameter !== undefined && field !== "automation")) {
+    throw new BridgeError("Metadata locator conflicts with objectType", "INVALID_ARGUMENT");
+  }
+  if (context) {
+    if (context.targetKind === "track") {
+      mergeContextField(args, "trackIndex", context.trackIndex);
+    } else if (context.targetKind !== "timeAxis") {
+      mergeGroupLocator(args, context);
+    }
+  }
+  if (field === "noteIndex" || field === "pitchControlIndex") {
+    bindIndexedGuard(args, field, context);
+  } else if (field === "automation") {
+    bindAutomation("script_data", args, context);
+  } else if (field !== "expectedFingerprint" || context) {
+    bindGuard(args, field, context, context?.[field]);
+    if (field === "groupUuid" && args.referenceFingerprint !== undefined) {
+      bindGuard(args, "referenceFingerprint", context, context?.referenceFingerprint);
+    }
+  }
+}
+
+function mergeGroupLocator(result: JsonRecord, context: V3ContextEntry): void {
+  if (context.targetKind === "reference" && result.groupUuid !== undefined) {
+    scopeMismatch("The reference does not hold a Group UUID", "groupUuid");
+  }
+  mergeContextField(result, "trackIndex", context.trackIndex);
+  mergeContextField(result, "groupIndex", context.groupIndex);
+  mergeContextField(result, "groupUuid", context.groupUuid);
 }
 
 function expandContext(
@@ -701,7 +844,8 @@ function expandContext(
   requiredMode?: V3ContextMode,
 ): JsonRecord {
   const result = { ...args };
-  const cloneIntents = optionalCommandPolicy(action)?.cloneIntents;
+  const policy = optionalCommandPolicy(action);
+  const cloneIntents = policy?.cloneIntents;
   if (cloneIntents !== undefined) {
     if (Object.prototype.hasOwnProperty.call(result, "deepCopy")) {
       throw new BridgeProtocolError(
@@ -739,301 +883,107 @@ function expandContext(
       "transform_notes args.target=contextNotes requires a fresh contextId",
     );
   }
-  if (contextId === undefined) {
-    assertGuardsResolved(action, result);
+  const mode = policy?.category === "edit" || policy?.category === "delete"
+    ? "writeIntent" : requiredMode;
+  const context = contextId === undefined ? undefined : contexts.resolve(contextId, mode);
+  const roles = contextRolesForAction(action);
+  if (roles) {
+    expandRoles(action, result, context, contexts, roles);
     return result;
   }
-  const context = contexts.resolve(contextId, requiredMode);
-  assertContextCompatible(action, result, contextId, context);
-  const contextExpansion = contextExpansionForAction(action);
+  if (result.sourceContextId !== undefined || result.destinationContextId !== undefined) {
+    throw new BridgeError(`${action} does not accept role-specific contexts`, "INVALID_ARGUMENT");
+  }
+  if (context) {
+    assertContextCompatible(action, context, compatibleContextKinds(action, result));
+  }
+  const expansion = contextExpansionForAction(action);
+  if (expansion?.sharedGroupContent) {
+    if (result.sharedGroupPolicy === "allowAllReferences" && result.expectedReferenceCount === undefined) {
+      throw new BridgeError("allowAllReferences requires expectedReferenceCount", "INVALID_ARGUMENT");
+    }
+    if (context?.referenceCount !== undefined && result.expectedReferenceCount !== undefined &&
+        context.referenceCount !== result.expectedReferenceCount) {
+      throw new BridgeError("Reference count conflicts with contextId", "STALE_GROUP_REFERENCE_COUNT");
+    }
+  }
 
-  if (action === "transform_notes" && result.target === "contextNotes") {
+  if (action === "script_data") {
+    expandMetadata(result, context);
+    return result;
+  }
+  if (context) {
+    if (expansion?.groupLocator || action === "set_selection") {
+      mergeGroupLocator(result, context);
+    }
+    if (expansion?.trackGuard || expansion?.trackLocator) {
+      mergeContextField(result, "trackIndex", context.trackIndex);
+      if (!expansion.requiredGuard && (expansion.trackGuard || result.trackFingerprint !== undefined)) {
+        mergeContextField(result, "trackFingerprint", context.trackFingerprint);
+      }
+    }
+    if (expansion?.referenceGuard && !expansion.requiredGuard) {
+      mergeContextField(result, "referenceFingerprint", context.referenceFingerprint);
+    }
+    if (expansion?.libraryLocator || action === "clone_note_group") {
+      mergeContextField(result, "libraryIndex", context.libraryIndex);
+      mergeContextField(result, "groupUuid", context.groupUuid);
+      if (action === "clone_note_group") {
+        mergeGroupLocator(result, context);
+        mergeContextField(result, "expectedFingerprint", context.expectedFingerprint);
+      }
+    }
+    if (action === "create_harmony_track") {
+      mergeContextField(result, "sourceTrackIndex", context.trackIndex);
+      mergeContextField(result, "sourceTrackFingerprint", context.trackFingerprint);
+    }
+  }
+  const guard = expansion?.requiredGuard;
+  if (guard) bindGuard(result, guard, context, context?.[guard]);
+  if (expansion?.libraryLocator) {
+    if (result.libraryIndex === undefined && result.groupUuid === undefined) {
+      throw new BridgeError("Specify a library Group locator or contextId", "INVALID_ARGUMENT");
+    }
+    // A known shared deletion needs explicit all-reference intent. The host
+    // must also re-count, even when a previous read reported zero references.
+    if ((context?.referenceCount ?? 0) > 1 && result.sharedGroupPolicy !== "allowAllReferences") {
+      throw new BridgeError("Deleting this Group removes all its references", "SHARED_GROUP_WRITE",
+        { referenceCount: context?.referenceCount });
+    }
+  }
+
+  if (action === "transform_notes" && result.target === "contextNotes" && context) {
     if (result.notes !== undefined) {
       throw new BridgeProtocolError(
         "transform_notes args.target=contextNotes cannot be combined with args.notes",
       );
     }
-    const notes = [...context.noteFingerprints.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([noteIndex, fingerprint]) => ({ noteIndex, fingerprint }));
-    if (notes.length === 0) {
-      throw new BridgeProtocolError(
-        "contextId does not contain any note guards for transform_notes",
-      );
-    }
-    if (notes.length > 512) {
-      throw new BridgeProtocolError(
-        "transform_notes accepts at most 512 context notes",
-      );
+    const notes = [...context.noteFingerprints.keys()]
+      .sort((left, right) => left - right)
+      .map((noteIndex) => ({ noteIndex }));
+    if (notes.length === 0 || notes.length > 512) {
+      throw new BridgeProtocolError("transform_notes requires between 1 and 512 context notes");
     }
     result.notes = notes;
     delete result.target;
   }
 
-  if (
-    contextExpansion?.groupLocator === true ||
-    (action === "set_selection" &&
-      compatibleContextKinds(action, result).length > 0)
-  ) {
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-    mergeContextField(result, "groupIndex", context.groupIndex, contextId);
-    mergeContextField(result, "groupUuid", context.groupUuid, contextId);
+  if (expansion?.noteArrayField) {
+    expandGuardedArray(result, expansion.noteArrayField, "noteIndex", context,
+      action === "set_note_phoneme_properties");
   }
-  if (contextExpansion?.trackGuard === true) {
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-    mergeContextField(
-      result,
-      "trackFingerprint",
-      context.trackFingerprint,
-      contextId,
-    );
+  if (expansion?.pitchArrayField) {
+    expandGuardedArray(result, expansion.pitchArrayField, "pitchControlIndex", context);
   }
-  if (contextExpansion?.trackLocator === true) {
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-  }
-  if (contextExpansion?.referenceGuard === true) {
-    mergeContextField(
-      result,
-      "referenceFingerprint",
-      context.referenceFingerprint,
-      contextId,
-    );
-  }
-  if (action === "set_time_axis") {
-    mergeContextField(
-      result,
-      "expectedFingerprint",
-      context.expectedFingerprint,
-      contextId,
-    );
-  }
-  if (action === "delete_note_group") {
-    mergeContextField(result, "libraryIndex", context.libraryIndex, contextId);
-    mergeContextField(result, "groupUuid", context.groupUuid, contextId);
-    mergeContextField(
-      result,
-      "expectedFingerprint",
-      context.expectedFingerprint,
-      contextId,
-    );
-  }
-  if (action === "clone_note_group") {
-    mergeContextField(result, "libraryIndex", context.libraryIndex, contextId);
-    mergeContextField(result, "groupUuid", context.groupUuid, contextId);
-    mergeContextField(
-      result,
-      "expectedFingerprint",
-      context.expectedFingerprint,
-      contextId,
-    );
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-    mergeContextField(result, "groupIndex", context.groupIndex, contextId);
-  }
-  if (action === "add_group_reference") {
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-    mergeContextField(
-      result,
-      "trackFingerprint",
-      context.trackFingerprint,
-      contextId,
-    );
-    if (context.libraryIndex !== undefined) {
-      mergeContextField(
-        result,
-        "targetLibraryIndex",
-        context.libraryIndex,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "targetGroupUuid",
-        context.groupUuid,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "targetFingerprint",
-        context.expectedFingerprint,
-        contextId,
-      );
+  if (expansion?.retakeGuard) bindIndexedGuard(result, "noteIndex", context);
+  if (action === "apply_expression_preset" && result.preset === "vibrato") {
+    if (result.parameter !== undefined || result.expectedAutomationFingerprint !== undefined) {
+      throw new BridgeError("Vibrato targets notes and cannot accept an automation guard", "INVALID_ARGUMENT");
     }
+  } else if (expansion?.automationGuard || action === "apply_expression_preset") {
+    bindAutomation(action, result, context);
   }
-  if (action === "clone_group_reference") {
-    if (context.referenceFingerprint !== undefined) {
-      mergeContextField(
-        result,
-        "sourceTrackIndex",
-        context.trackIndex,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "sourceGroupIndex",
-        context.groupIndex,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "sourceGroupUuid",
-        context.groupUuid,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "sourceReferenceFingerprint",
-        context.referenceFingerprint,
-        contextId,
-      );
-    } else {
-      mergeContextField(
-        result,
-        "targetTrackIndex",
-        context.trackIndex,
-        contextId,
-      );
-      mergeContextField(
-        result,
-        "targetTrackFingerprint",
-        context.trackFingerprint,
-        contextId,
-      );
-    }
-  }
-  if (action === "create_harmony_track") {
-    mergeContextField(
-      result,
-      "sourceTrackIndex",
-      context.trackIndex,
-      contextId,
-    );
-    mergeContextField(
-      result,
-      "sourceTrackFingerprint",
-      context.trackFingerprint,
-      contextId,
-    );
-  }
-  if (action === "script_data") {
-    mergeContextField(result, "trackIndex", context.trackIndex, contextId);
-    mergeContextField(result, "groupIndex", context.groupIndex, contextId);
-    mergeContextField(result, "groupUuid", context.groupUuid, contextId);
-    const objectType = optionalString(result.objectType);
-    if (objectType === "track" || objectType === "mixer") {
-      mergeContextField(
-        result,
-        "trackFingerprint",
-        context.trackFingerprint,
-        contextId,
-      );
-    } else if (objectType === "reference") {
-      mergeContextField(
-        result,
-        "referenceFingerprint",
-        context.referenceFingerprint,
-        contextId,
-      );
-    } else if (objectType === "timeAxis" || objectType === "automation") {
-      mergeContextField(
-        result,
-        "expectedFingerprint",
-        context.expectedFingerprint,
-        contextId,
-      );
-    }
-  }
-
-  const noteField = contextExpansion?.noteArrayField;
-  if (noteField !== undefined) {
-    expandGuardedArray(
-      result,
-      noteField,
-      "noteIndex",
-      context.noteFingerprints,
-    );
-  }
-  if (contextExpansion?.retakeGuard === true) {
-    const noteIndex = normalizeItemIndex(result, "noteIndex");
-    mergeContextField(
-      result,
-      "fingerprint",
-      context.noteFingerprints.get(noteIndex),
-      contextId,
-    );
-  }
-  const pitchField = contextExpansion?.pitchArrayField;
-  if (pitchField !== undefined) {
-    expandGuardedArray(
-      result,
-      pitchField,
-      "pitchControlIndex",
-      context.pitchControlFingerprints,
-    );
-  }
-  if (contextExpansion?.automationGuard === true) {
-    const parameter = optionalString(result.parameter);
-    if (parameter !== undefined) {
-      mergeContextField(
-        result,
-        "expectedFingerprint",
-        context.automationFingerprints.get(parameter),
-        contextId,
-      );
-    }
-  }
-  if (action === "apply_expression_preset") {
-    const parameter =
-      result.preset === "breathiness" ? "breathiness" : "loudness";
-    mergeContextField(
-      result,
-      "expectedAutomationFingerprint",
-      context.automationFingerprints.get(parameter),
-      contextId,
-    );
-  }
-  if (action === "apply_group_tuning" && Array.isArray(result.automations)) {
-    for (const value of result.automations) {
-      const update = asRecord(value, "automations[]");
-      const parameter = optionalString(update.parameter);
-      if (
-        parameter !== undefined &&
-        update.expectedFingerprint === undefined
-      ) {
-        update.expectedFingerprint =
-          context.automationFingerprints.get(parameter);
-      } else if (parameter !== undefined) {
-        const fingerprint = context.automationFingerprints.get(parameter);
-        if (
-          fingerprint !== undefined &&
-          update.expectedFingerprint !== fingerprint
-        ) {
-          throw new BridgeError(
-            "An automation guard conflicts with contextId",
-            "CONTEXT_SCOPE_MISMATCH",
-            { contextId, parameter },
-          );
-        }
-      }
-    }
-  }
-  if (action === "apply_group_tuning") {
-    const pitchControls = optionalRecord(
-      result.pitchControls,
-      "pitchControls",
-    );
-    if (pitchControls !== undefined) {
-      for (const field of ["edits", "deletes"] as const) {
-        if (Array.isArray(pitchControls[field])) {
-          expandGuardedArray(
-            pitchControls,
-            field,
-            "pitchControlIndex",
-            context.pitchControlFingerprints,
-          );
-        }
-      }
-    }
-  }
-  assertGuardsResolved(action, result);
+  if (action === "apply_group_tuning") expandTuning(result, context);
   return result;
 }
 

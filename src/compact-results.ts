@@ -37,7 +37,7 @@ function addGuardToken(
   const { fingerprint: _fingerprint, ...rest } = value;
   return {
     ...rest,
-    guardToken: store.issue(fingerprint, binding),
+    guardToken: store.issueForTransfer(fingerprint, binding),
   };
 }
 

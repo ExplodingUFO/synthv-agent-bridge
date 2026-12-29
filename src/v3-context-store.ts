@@ -6,6 +6,7 @@ export type V3ContextTargetKind =
   | "automation"
   | "group"
   | "libraryGroup"
+  | "reference"
   | "timeAxis"
   | "track"
   | "unknown";
@@ -24,6 +25,10 @@ export interface V3ContextEntry {
   readonly trackFingerprint?: string;
   readonly referenceFingerprint?: string;
   readonly expectedFingerprint?: string;
+  readonly referenceCount?: number;
+  /** Closed Group-local intervals. Omitted for a full curve read. */
+  readonly automationRanges?: readonly (readonly [number, number])[];
+  readonly sampledPositions?: ReadonlySet<number>;
   readonly noteFingerprints: ReadonlyMap<number, string>;
   readonly pitchControlFingerprints: ReadonlyMap<number, string>;
   readonly automationFingerprints: ReadonlyMap<string, string>;
@@ -106,7 +111,9 @@ export class V3ContextStore {
       1 +
       entry.noteFingerprints.size +
       entry.pitchControlFingerprints.size +
-      entry.automationFingerprints.size;
+      entry.automationFingerprints.size +
+      (entry.automationRanges?.length ?? 0) +
+      (entry.sampledPositions?.size ?? 0);
     return { ...entry, mode: entry.mode ?? "writeIntent", token, weight };
   }
 
@@ -142,14 +149,12 @@ export class V3ContextStore {
       throw new BridgeError(
         "The v3 context is unknown or expired; query the target again.",
         "UNKNOWN_CONTEXT",
-        { contextId: normalized },
       );
     }
     if (requiredMode === "writeIntent" && entry.mode !== "writeIntent") {
       throw new BridgeError(
         "This context is read-only; query the target again with contextMode=writeIntent.",
         "CONTEXT_NOT_WRITE_CAPABLE",
-        { contextId: normalized },
       );
     }
     this.entries.delete(normalized);

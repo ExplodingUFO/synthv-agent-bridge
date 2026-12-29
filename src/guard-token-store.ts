@@ -48,7 +48,7 @@ export interface GuardTokenResolution {
 
 interface GuardTokenEntry extends GuardTokenResolution {
   readonly token: string;
-  readonly reverseKey: string;
+  readonly reverseKey: string | undefined;
 }
 
 function bindingKey(binding: GuardBinding): string {
@@ -121,9 +121,6 @@ export class GuardTokenStore {
   }
 
   public issue(fingerprint: string, binding: GuardBinding): string {
-    if (fingerprint.length === 0) {
-      throw new Error("Cannot issue a Guard Token for an empty fingerprint");
-    }
     const reverseKey = `${bindingKey(binding)}\0${fingerprint}`;
     const existingToken = this.reverse.get(reverseKey);
     if (existingToken !== undefined) {
@@ -136,6 +133,19 @@ export class GuardTokenStore {
       this.reverse.delete(reverseKey);
     }
 
+    return this.create(fingerprint, binding, reverseKey);
+  }
+
+  // A compact result transfers its guards exactly once into its own Context.
+  // Concurrent reads of identical content must not consume each other's token.
+  public issueForTransfer(fingerprint: string, binding: GuardBinding): string {
+    return this.create(fingerprint, binding);
+  }
+
+  private create(fingerprint: string, binding: GuardBinding, reverseKey?: string): string {
+    if (fingerprint.length === 0) {
+      throw new Error("Cannot issue a Guard Token for an empty fingerprint");
+    }
     const prefix =
       binding.kind === "note"
         ? "ng_"
@@ -149,7 +159,7 @@ export class GuardTokenStore {
 
     const entry = { token, fingerprint, binding, reverseKey };
     this.entries.set(token, entry);
-    this.reverse.set(reverseKey, token);
+    if (reverseKey !== undefined) this.reverse.set(reverseKey, token);
     this.evictIfNeeded();
     return token;
   }
@@ -163,14 +173,13 @@ export class GuardTokenStore {
       throw new BridgeError(
         "The Guard Token is unknown or expired; read the target again.",
         "UNKNOWN_GUARD_TOKEN",
-        { guardToken: token },
       );
     }
     if (!expectationMatches(entry.binding, expectation)) {
       throw new BridgeError(
         "The Guard Token does not belong to the requested SynthV target.",
         "GUARD_TOKEN_SCOPE_MISMATCH",
-        { guardToken: token, expectedKind: expectation.kind },
+        { expectedKind: expectation.kind },
       );
     }
     this.entries.delete(token);
@@ -185,7 +194,7 @@ export class GuardTokenStore {
     const resolution = this.resolve(token, expectation);
     const entry = this.entries.get(token);
     this.entries.delete(token);
-    if (entry !== undefined) {
+    if (entry?.reverseKey !== undefined) {
       this.reverse.delete(entry.reverseKey);
     }
     return resolution;
@@ -204,7 +213,7 @@ export class GuardTokenStore {
       }
       const oldestEntry = this.entries.get(oldestToken);
       this.entries.delete(oldestToken);
-      if (oldestEntry !== undefined) {
+      if (oldestEntry?.reverseKey !== undefined) {
         this.reverse.delete(oldestEntry.reverseKey);
       }
     }
