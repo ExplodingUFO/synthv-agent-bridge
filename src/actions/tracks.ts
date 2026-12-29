@@ -20,6 +20,9 @@ const displayColorSchema = z
 const trackMixerInputSchema = z
   .object({
     ...trackGuardShape,
+    expectedMixer: z.object({
+      gainDecibel: z.number(), pan: z.number(), muted: z.boolean(), solo: z.boolean(),
+    }).optional().describe("Filled by a mixer Context. Omit when passing contextId."),
     gainDecibel: z.number().min(-24).max(24).optional(),
     pan: z.number().min(-1).max(1).optional(),
     muted: z.boolean().optional(),
@@ -199,7 +202,7 @@ export function registerTracks({ actions, client }: ActionDependencies): void {
     {
       title: "Set SynthV Track Mixer",
       description:
-        "Set one or more mixer fields. Gain is limited to -24..24 dB and pan to -1..1. Copy trackFingerprint from the latest track read.",
+        "Set one or more mixer fields. Gain is limited to -24..24 dB and pan to -1..1. Use a fresh get_track_mixer Context to detect subsequent manual adjustments.",
       inputSchema: trackMixerInputSchema,
       annotations: {
         readOnlyHint: false,

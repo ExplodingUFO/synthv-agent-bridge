@@ -23,6 +23,7 @@ export interface V3ContextEntry {
   readonly groupUuid?: string;
   readonly libraryIndex?: number;
   readonly trackFingerprint?: string;
+  readonly mixer?: { gainDecibel: number; pan: number; solo: boolean; muted: boolean };
   readonly referenceFingerprint?: string;
   readonly expectedFingerprint?: string;
   readonly referenceCount?: number;

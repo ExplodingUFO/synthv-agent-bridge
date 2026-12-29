@@ -135,6 +135,10 @@ test(
       contextId: write.contextId,
     });
     assert.equal(updated.outcome, "changed");
+    assert.ok(updated.contextId);
+    await call("sv_command", { ...command, contextId: write.contextId, args: { muted: false } }, "STALE_MIXER");
+    const current = await call("sv_command", { ...command, contextId: updated.contextId });
+    assert.equal(current.outcome, "alreadySatisfied");
     const check = await call("sv_query", mixer);
     assert.equal(check.muted, true);
     assert.equal(undo, 1);

@@ -134,6 +134,14 @@ function automationScope(
   };
 }
 
+function mixerSnapshot(track: JsonRecord): V3ContextEntry["mixer"] {
+  const {gainDecibel, pan, solo, muted} = optionalRecord(track.mixer, "result.mixer") ?? track;
+  if (typeof gainDecibel === "number" && typeof pan === "number" &&
+      typeof solo === "boolean" && typeof muted === "boolean") {
+    return {gainDecibel, pan, solo, muted};
+  }
+}
+
 function contextEntry(
   sourceAction: string,
   root: JsonRecord,
@@ -158,6 +166,7 @@ function contextEntry(
   const expectedFingerprint = optionalString(
     root.expectedFingerprint ?? root.fingerprint,
   );
+  const mixer = trackFingerprint ? mixerSnapshot(root) : undefined;
   const referenceCount = optionalInteger(root.referenceCount);
   let targetKind: V3ContextTargetKind = "unknown";
   if (sourceAction === "get_time_axis" || sourceAction === "set_time_axis") {
@@ -191,6 +200,7 @@ function contextEntry(
     ...(referenceCount === undefined ? {} : { referenceCount }),
     ...(automationFingerprints.size > 0 ? automationScope(root) : {}),
     ...(trackFingerprint === undefined ? {} : { trackFingerprint }),
+    ...(mixer ? { mixer } : {}),
     ...(referenceFingerprint === undefined ? {} : { referenceFingerprint }),
     ...(expectedFingerprint === undefined ? {} : { expectedFingerprint }),
     noteFingerprints,
@@ -1014,6 +1024,12 @@ function expandContext(
   if (context) {
     if (expansion?.groupLocator || action === "set_selection") {
       mergeGroupLocator(result, context);
+    }
+    if (action === "set_track_mixer" && context.mixer) {
+      if (result.expectedMixer !== undefined) {
+        scopeMismatch("The Context already supplies expectedMixer", "expectedMixer");
+      }
+      result.expectedMixer = context.mixer;
     }
     if (expansion?.trackGuard || expansion?.trackLocator) {
       mergeContextField(result, "trackIndex", context.trackIndex);

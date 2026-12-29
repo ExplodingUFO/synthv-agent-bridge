@@ -58,6 +58,7 @@ export function assertActionCategory(
 
 function contextSources(name: string): string[] {
   const expansion = contextExpansionForAction(name);
+  if (name === "set_track_mixer") return ["get_track_mixer", "list_tracks"];
   if (expansion?.noteArrayField || name === "apply_group_tuning")
     return ["get_phrase_context"];
   if (expansion?.pitchArrayField) return ["get_pitch_controls"];

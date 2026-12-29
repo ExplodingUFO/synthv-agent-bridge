@@ -483,9 +483,13 @@ local function writeFileAtomically(filePath, content)
         return false, writeError
     end
 
-    -- Lua's os.rename does not replace an existing destination on Windows.
-    removeFile(filePath)
+    -- Prefer one atomic replacement. Only Windows needs an unlink fallback.
     local renamed, renameError = os.rename(temporary, filePath)
+    if not renamed and PATH_SEPARATOR == "\\"
+        and fileExists(filePath) then
+        removeFile(filePath)
+        renamed, renameError = os.rename(temporary, filePath)
+    end
     if not renamed then
         removeFile(temporary)
         return false, renameError
@@ -12006,6 +12010,18 @@ function handlers.set_track_mixer(payload)
                 before = serializeMixer(state.track),
                 changedCount = 0
             }
+            if isProvided(payload.expectedMixer) then
+                local expected = requireObject(payload.expectedMixer, "expectedMixer")
+                for field, actual in pairs(plan.before) do
+                    local matches = actual == expected[field]
+                    if type(actual) == "number" and type(expected[field]) == "number" then
+                        matches = numbersMatch(actual, expected[field])
+                    end
+                    if not matches then
+                        raiseBridgeError("STALE_MIXER", "The Track mixer changed after it was read", { field = field })
+                    end
+                end
+            end
             if plan.gain == nil and plan.pan == nil
                 and plan.muted == nil and plan.solo == nil then
                 raiseBridgeError(
@@ -12034,6 +12050,7 @@ function handlers.set_track_mixer(payload)
         end,
         alreadySatisfied = function(state, plan)
             local result = plan.before
+            result.trackFingerprint = makeTrackFingerprint(state.track)
             result.trackIndex = state.trackIndex
             result.trackName = state.track:getName()
             result.changedCount = 0
@@ -12078,6 +12095,7 @@ function handlers.set_track_mixer(payload)
                     { field = verificationError }
                 )
             end
+            result.trackFingerprint = makeTrackFingerprint(state.track)
             result.trackIndex = state.trackIndex
             result.trackName = state.track:getName()
             result.changedCount = plan.changedCount

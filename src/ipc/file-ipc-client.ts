@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { commandPayload } from "../command-preview.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -75,6 +76,10 @@ export class FileIpcClient {
   }
 
   public async getStatus(): Promise<BridgeStatusSnapshot> {
+    return this.readHeartbeat(true);
+  }
+
+  private async readHeartbeat(retryMissing: boolean): Promise<BridgeStatusSnapshot> {
     try {
       const raw = await fs.readFile(this.config.paths.statusFile, "utf8");
       const parsedJson: unknown = JSON.parse(raw);
@@ -103,6 +108,11 @@ export class FileIpcClient {
       };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
+      // Windows may momentarily expose a missing destination while replacing a file.
+      if (code === "ENOENT" && retryMissing) {
+        await delay(this.config.pollIntervalMs);
+        return this.readHeartbeat(false);
+      }
       return {
         connected: false,
         fresh: false,
