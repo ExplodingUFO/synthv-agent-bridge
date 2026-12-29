@@ -301,6 +301,34 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
   });
 });
 
+test("late receipts preserve the scope of Retake verification and evidence of incomplete writes", async (t) => {
+  const f = await fixture(t);
+  const ipc = new FileIpcClient(f.config);
+  async function lateReceipt(result: Json) {
+    const controller = new AbortController();
+    const pending = runWithIpcRequest(controller.signal, () =>
+      ipc.send("activate_note_retake"),
+    );
+    const request = await f.claim();
+    controller.abort();
+    await assert.rejects(pending, { code: "BRIDGE_CANCELLED" });
+    await f.reply(request, result);
+    return f.receipt(request.traceId);
+  }
+  const activated = await lateReceipt({
+    ...changed,
+    activationVerified: false,
+    verificationScope: "takeCountAndTrackedIds",
+    trackedTakeIds: ["private"],
+  });
+  assert.equal(activated.activationVerified, false);
+  assert.equal(activated.verificationScope, "takeCountAndTrackedIds");
+  assert.doesNotMatch(JSON.stringify(activated), /private/);
+  const incomplete = await lateReceipt({ ...changed, verified: false });
+  assert.equal(incomplete.outcome, "partial");
+  assert.equal(incomplete.undoRequired, true);
+});
+
 test("receipt lookup can recover a late no-op without consuming the response file", async (t) => {
   const f = await fixture(t, 220);
   const pending = f.add();
@@ -437,6 +465,13 @@ test("Lua refuses an old session before resolving or mutating the project", asyn
   const response = JSON.parse(result.stdout);
   assert.equal(response.e.code, "SYNTHV_SESSION_CHANGED");
   assert.equal(response.e.details.undoRequired, false);
+});
+
+test("allowing only disabled writes never advertises project write access", async (t) => {
+  const f = await fixture(t, 1500, { actions: ["list_tracks", "clone_track"] });
+  const status = await f.call("sv_status", {});
+  assert.equal((status.access as Json).writesAllowed, false);
+  assert.equal((status.coherence as Json).writesAllowed, false);
 });
 
 test("local permissions bind destinations, limit concurrent commands and allow preview with no budget", async (t) => {

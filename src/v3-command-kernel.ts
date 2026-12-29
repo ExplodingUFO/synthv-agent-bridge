@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 
+import { readVerifiedEffect } from "./command-effect.js";
 import {
   BridgeProtocolError,
   toPublicError,
@@ -276,15 +277,9 @@ function copyDurableIdentifiers(source: JsonRecord, target: JsonRecord): void {
 }
 
 export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
-  const { changedCount, undoRecordCount, verified } = result;
-  if (
-    typeof changedCount !== "number" ||
-    !Number.isSafeInteger(changedCount) ||
-    changedCount < 0 ||
-    undoRecordCount !== (changedCount === 0 ? 0 : 1) ||
-    verified !== true
-  ) {
-    const knownUndo = undoRecordCount === 1;
+  const effect = readVerifiedEffect(result);
+  if (!effect) {
+    const knownUndo = result.undoRecordCount === 1;
     throw new BridgeProtocolError(
       "The executor did not return a consistent, verified command receipt.",
       {
@@ -296,27 +291,18 @@ export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
     );
   }
   const projected: JsonRecord = {
-    outcome: changedCount === 0 ? "alreadySatisfied" : "changed",
+    ...effect,
     traceId: traceIdForCurrentOperation(),
     action,
-    changedCount,
-    undoRecords: undoRecordCount,
-    verified,
   };
   for (const key of [
     "voiceChanged",
     "noteEditedCount",
     "automationChangedCount",
     "pitchControlChangedCount",
-    "verificationScope",
-    "activationVerified",
   ]) {
     const value = result[key];
-    if (
-      typeof value === "boolean" ||
-      typeof value === "number" ||
-      (typeof value === "string" && value.length <= 128)
-    )
+    if (typeof value === "boolean" || typeof value === "number")
       projected[key] = value;
   }
   copyDurableIdentifiers(result, projected);

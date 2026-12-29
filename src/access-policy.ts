@@ -2,6 +2,7 @@ import { z } from "zod";
 import { BridgeError } from "./errors.js";
 import type { V3ContextEntry } from "./v3-context-store.js";
 import type { ActionToolDefinitions } from "./action-registry.js";
+import { describeV3CapabilityStability } from "./v3-capability-stability.js";
 import {
   contextRolesForAction,
   optionalCommandPolicy,
@@ -72,7 +73,10 @@ export class SessionAccess {
       [...definitions.keys()].some((name) => {
         const category = optionalCommandPolicy(name)?.category;
         return (
-          this.allows(name) && (category === "edit" || category === "delete")
+          this.allows(name) &&
+          (category === "edit" || category === "delete") &&
+          describeV3CapabilityStability(name)?.availability !==
+            "experimentalDisabled"
         );
       });
     this.remaining = policy?.maxWrites;

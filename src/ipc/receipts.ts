@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { EXECUTOR_BUILD_ID } from "../build-info.js";
+import { readVerifiedEffect } from "../command-effect.js";
 import {
   parseBridgeResponse,
   type BridgeRequest,
@@ -20,6 +21,8 @@ type Receipt = {
     | "partial"
     | "failed";
   readonly verified?: boolean;
+  readonly verificationScope?: string;
+  readonly activationVerified?: boolean;
   readonly changedCount?: number;
   readonly undoRecords?: number;
   readonly undoRequired?: boolean;
@@ -82,25 +85,12 @@ function completion(
       undoRequired,
     };
   }
-  const result = response.result as Record<string, unknown> | null;
-  const count = result?.changedCount;
-  const undo = result?.undoRecordCount;
-  if (
-    result?.verified !== true ||
-    typeof count !== "number" ||
-    !Number.isSafeInteger(count) ||
-    count < 0 ||
-    typeof undo !== "number" ||
-    undo !== (count === 0 ? 0 : 1)
-  ) {
-    return { outcome: "unknown", verified: false };
-  }
-  return {
-    outcome: count === 0 ? "alreadySatisfied" : "changed",
-    verified: true,
-    changedCount: count,
-    undoRecords: undo,
-  };
+  const effect = readVerifiedEffect(response.result);
+  if (effect) return effect;
+  const raw = response.result as Record<string, unknown> | null;
+  return raw?.undoRecordCount === 1
+    ? { outcome: "partial", verified: false, undoRequired: true }
+    : { outcome: "unknown", verified: false };
 }
 
 export function recordResponse(
