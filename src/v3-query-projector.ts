@@ -207,6 +207,10 @@ function projectIncludes(
     ["recommendations", "recommendations"],
     ["pitchAnalysis", "pitchAnalysis"],
     ["selection", "selectionContext"],
+    ["coordinates", "coordinates"],
+    ["pitchControls", "pitchControls"],
+    ["automationDefinitions", "automationDefinitions"],
+    ["computationState", "computationState"],
   ];
   for (const [option, field] of fields) {
     if (!selected.has(option)) {
@@ -215,7 +219,7 @@ function projectIncludes(
   }
 }
 
-function compactPhraseNotes(root: JsonRecord): void {
+function compactPhraseNotes(root: JsonRecord, keepCoordinates = false): void {
   if (!Array.isArray(root.notes)) {
     return;
   }
@@ -225,13 +229,16 @@ function compactPhraseNotes(root: JsonRecord): void {
     if (note === undefined) {
       continue;
     }
-    delete note.absoluteEnd;
-    delete note.absoluteEndSeconds;
-    delete note.absoluteOnset;
+    if (!keepCoordinates) {
+      delete note.absoluteEnd;
+      delete note.absoluteEndSeconds;
+      delete note.absoluteOnset;
+    }
     delete note.durationQuarters;
     delete note.endPosition;
     delete note.onsetQuarters;
     if (
+      !keepCoordinates &&
       typeof note.absolutePitch === "number" &&
       note.absolutePitch === note.pitch
     ) {
@@ -385,7 +392,7 @@ export function projectQueryResult(
   const policy = queryProjectionPolicy(action);
   if (action === "get_phrase_context") {
     projectIncludes(root, options.include);
-    compactPhraseNotes(root);
+    compactPhraseNotes(root, options.include?.includes("coordinates"));
   }
   if (action === "get_track_notes") {
     compactTrackNoteGroups(root, options.dense);

@@ -45,7 +45,7 @@ type RegisterTool = McpServer["registerTool"];
 
 export type { ActionToolDefinitions } from "./action-registry.js";
 
-const V3_INCLUDE_VALUES = [
+export const V3_INCLUDE_VALUES = [
   "notes",
   "voice",
   "automation",
@@ -54,6 +54,10 @@ const V3_INCLUDE_VALUES = [
   "pitchAnalysis",
   "selection",
   "diagnostics",
+  "coordinates",
+  "pitchControls",
+  "automationDefinitions",
+  "computationState",
 ] as const;
 
 type V3IncludeValue = (typeof V3_INCLUDE_VALUES)[number];
@@ -507,9 +511,12 @@ function normalizePhraseReadInclude(
   if (nestedValue === undefined) {
     return topLevelInclude ?? DEFAULT_PHRASE_INCLUDE;
   }
-  if (!Array.isArray(nestedValue) || nestedValue.length > 8) {
+  if (
+    !Array.isArray(nestedValue) ||
+    nestedValue.length > V3_INCLUDE_VALUES.length
+  ) {
     throw new BridgeProtocolError(
-      "get_phrase_context args.include must be an array of at most 8 projection names; prefer the top-level sv_query.include field",
+      `get_phrase_context args.include must be an array of at most ${V3_INCLUDE_VALUES.length} projection names; prefer the top-level sv_query.include field`,
     );
   }
   const nestedInclude = nestedValue.map((value, index) => {
@@ -745,6 +752,7 @@ function expandRoles(
   context: V3ContextEntry | undefined,
   contexts: V3ContextStore,
   roles: NonNullable<ReturnType<typeof contextRolesForAction>>,
+  mode: V3ContextMode | undefined,
 ): void {
   const sourceId = args.sourceContextId;
   const destinationId = args.destinationContextId;
@@ -764,7 +772,7 @@ function expandRoles(
       if (typeof id !== "string" || !id) {
         throw new BridgeError(`${role}ContextId must be a context handle`, "INVALID_ARGUMENT");
       }
-      const named = contexts.resolve(id, "writeIntent");
+      const named = contexts.resolve(id, mode);
       if (bound && bound !== named) {
         scopeMismatch(`${role}ContextId conflicts with contextId`, `${role}ContextId`);
       }
@@ -841,7 +849,7 @@ function expandContext(
   args: JsonRecord,
   contextId: string | undefined,
   contexts: V3ContextStore,
-  requiredMode?: V3ContextMode,
+  requiredMode?: V3ContextMode | "preview",
 ): JsonRecord {
   const result = { ...args };
   const policy = optionalCommandPolicy(action);
@@ -883,12 +891,12 @@ function expandContext(
       "transform_notes args.target=contextNotes requires a fresh contextId",
     );
   }
-  const mode = policy?.category === "edit" || policy?.category === "delete"
-    ? "writeIntent" : requiredMode;
+  const mode = requiredMode === "preview" ? "readOnly" :
+    policy?.category === "edit" || policy?.category === "delete" ? "writeIntent" : requiredMode;
   const context = contextId === undefined ? undefined : contexts.resolve(contextId, mode);
   const roles = contextRolesForAction(action);
   if (roles) {
-    expandRoles(action, result, context, contexts, roles);
+    expandRoles(action, result, context, contexts, roles, mode);
     return result;
   }
   if (result.sourceContextId !== undefined || result.destinationContextId !== undefined) {
@@ -1328,7 +1336,7 @@ export function registerV3InternalAdapters(
         contextMode: z
           .enum(["readOnly", "writeIntent"])
           .default("readOnly"),
-        include: z.array(z.enum(V3_INCLUDE_VALUES)).max(8).optional(),
+        include: z.array(z.enum(V3_INCLUDE_VALUES)).max(V3_INCLUDE_VALUES.length).optional(),
         fields: z
           .array(z.string().min(1).max(100))
           .max(64)
@@ -1500,7 +1508,7 @@ export function registerV3InternalAdapters(
             { ...input.args },
             input.contextId,
             contexts,
-            input.response === "preview" ? "readOnly" : "writeIntent",
+            input.response === "preview" ? "preview" : "writeIntent",
           );
           if (
             input.action === "set_note_phoneme_properties" ||

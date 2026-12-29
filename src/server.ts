@@ -35,6 +35,7 @@ import {
 } from "./score-import.js";
 import { SidebarStatusMonitor } from "./sidebar-status-monitor.js";
 import { registerV3Facade } from "./v3-facade.js";
+import { V3_INCLUDE_VALUES } from "./v3-surface.js";
 import {
   assertV3CommandPolicyCatalog,
   transactionEligibleActionNames,
@@ -170,6 +171,7 @@ const groupLocatorShape = {
 };
 
 const copyGroupVoiceSourceShape = {
+  sourceReferenceFingerprint: fingerprintSchema.optional(),
   sourceTrackIndex: indexSchema.describe("1-based source track storage index."),
   sourceGroupIndex: indexSchema
     .default(1)
@@ -1233,7 +1235,7 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       title: "Get Compact SynthV Phrase Context",
       description:
-        "Read one compact, write-ready tuning context for a selected phrase or absolute time range: notes with pitch/timing/phonemes and Guard Tokens, Group voice and Vocal Modes, automation summaries with Guard Tokens, bounded phrase diagnostics, and recommendation-only review targets. If trackIndex is omitted, the current piano-roll Group is used.",
+        "Read a selected phrase or absolute time range. Defaults to the current piano-roll Group. With contextMode=writeIntent, include notes, pitchControls and automation together to edit them in one apply_group_tuning command.",
       inputSchema: z.object({
         trackIndex: indexSchema
           .optional()
@@ -1291,7 +1293,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .boolean()
           .default(true)
           .describe(
-            "When no explicit notes or time range are supplied, use selected notes in the current target Group.",
+            "Without explicit notes or ranges, page the current Group's selected notes by offset and limit. Compare page.selectionRevision across reads.",
           ),
         includeComputedPhonemes: z
           .boolean()
@@ -1304,7 +1306,7 @@ export function createServer(config: BridgeConfig): McpServer {
           .max(8)
           .default(["loudness", "tension", "breathiness"])
           .describe(
-            "Automation curves to summarize over the phrase and return as compact Guard Tokens.",
+            "Parameters for automation summaries and automationDefinitions. Use automation with writeIntent to guard curve edits.",
           ),
         pitchAnalysisFrames: z
           .number()
@@ -1323,22 +1325,11 @@ export function createServer(config: BridgeConfig): McpServer {
           .default(0.18),
         recommendationLimit: z.number().int().min(0).max(32).default(12),
         include: z
-          .array(
-            z.enum([
-              "notes",
-              "voice",
-              "automation",
-              "analysis",
-              "recommendations",
-              "pitchAnalysis",
-              "selection",
-              "diagnostics",
-            ]),
-          )
-          .max(8)
+          .array(z.enum(V3_INCLUDE_VALUES))
+          .max(V3_INCLUDE_VALUES.length)
           .optional()
           .describe(
-            "Optional v3 projection. Omit for the complete phrase response.",
+            "Defaults to notes, voice and analysis. coordinates adds project and Group times, reference offsets and tempo. pitchControls selects anchors inside the sampled windows. automationDefinitions returns host parameter definitions. computationState reports coverage of requested data, not synthesis freshness. Include pitchAnalysis with pitchAnalysisFrames to sample pitch.",
           ),
       }),
       annotations: {
@@ -1358,8 +1349,17 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       title: "Get SynthV Selection",
       description:
-        "Get selected groups, notes, Smart Pitch controls, requested automation points, and unfinished-edit state.",
+        "Read the current selection and playback. Summary returns counts without object contents. Selection callbacks are hints only. An unknown unfinished-edit state is null.",
       inputSchema: z.object({
+        summary: z.boolean().default(false),
+        sinceRevision: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe(
+            "Previous selectionRevision in this session. A matching revision with active observers skips selection lists. Current playback and unfinished edits are still read.",
+          ),
         automationParameters: z.array(z.string().min(1)).max(64).default([]),
       }),
       annotations: {

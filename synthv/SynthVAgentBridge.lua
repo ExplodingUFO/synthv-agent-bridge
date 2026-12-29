@@ -2996,7 +2996,7 @@ local function locateReference(reference)
             return {
                 trackIndex = trackIndex,
                 groupIndex = groupIndex,
-                groupUuid = reference:isInstrumental() and nil or reference:getTarget():getUUID(),
+                groupUuid = not reference:isInstrumental() and reference:getTarget():getUUID() or nil,
                 instrumental = reference:isInstrumental(),
                 main = reference:isMain()
             }
@@ -3012,7 +3012,7 @@ local function locateReference(reference)
                 return {
                     trackIndex = trackIndex,
                     groupIndex = groupIndex,
-                    groupUuid = candidate:isInstrumental() and nil or candidate:getTarget():getUUID(),
+                    groupUuid = not candidate:isInstrumental() and candidate:getTarget():getUUID() or nil,
                     instrumental = candidate:isInstrumental(),
                     main = candidate:isMain()
                 }
@@ -3766,9 +3766,9 @@ local function registerSelectionObservers()
         return
     end
     local function attach(selection, source)
-        if not selection then return end
-        safeCall(function()
-            selection:registerSelectionCallback(function(selectionType, isSelected)
+        if not selection then return false end
+        local selectedOk, selectedResult = pcall(function()
+            return selection:registerSelectionCallback(function(selectionType, isSelected)
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3779,8 +3779,8 @@ local function registerSelectionObservers()
                 }
             end)
         end)
-        safeCall(function()
-            selection:registerClearCallback(function(selectionType)
+        local clearedOk, clearedResult = pcall(function()
+            return selection:registerClearCallback(function(selectionType)
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3790,9 +3790,16 @@ local function registerSelectionObservers()
                 }
             end)
         end)
+        return selectedOk and selectedResult ~= false and clearedOk and clearedResult ~= false
     end
-    attach(SV:getMainEditor():getSelection(), "pianoRoll")
-    attach(SV:getArrangement():getSelection(), "arrangement")
+    local piano = attach(safeCall(function()
+        return SV:getMainEditor():getSelection()
+    end), "pianoRoll")
+    local arrangement = attach(safeCall(function()
+        return SV:getArrangement():getSelection()
+    end), "arrangement")
+    -- Only a complete set of callbacks can support conditional reads.
+    runtimeState.selectionObserversActive = piano and arrangement
     runtimeState.selectionObserversRegistered = true
 end
 
@@ -5298,6 +5305,8 @@ function handlers.get_group_voice(payload)
     return result
 end
 
+-- Keep the read helpers scoped to their handlers. Lua limits active chunk locals.
+do
 local function requestedRangeMatch(payload)
     local rangeMatch =
         optionalString(payload.rangeMatch, "rangeMatch", false) or "overlap"
@@ -5334,7 +5343,21 @@ local function findOnsetRange(group, timeOffset, startBlick, endBlick, count, in
     return first, last, inspectedCount
 end
 
-function handlers.get_note_phoneme_data(payload)
+local function computationCoverage(requested, received, valid)
+    local state = requested == 0 and "notRequested"
+        or received == nil and "unavailable"
+        or received == 0 and "pending"
+        or received < requested and "partial"
+        or "ready"
+    return {
+        state = state,
+        requestedCount = requested,
+        receivedCount = received or 0,
+        validCount = valid
+    }
+end
+
+local function readNotePhonemeData(payload, selectionContext, selectedNoteIndices)
     payload = requireObject(payload, "payload")
     local mode = responseMode(payload)
     local project, _track, trackIndex, reference, group, groupIndex = resolveGroup(payload)
@@ -5409,16 +5432,18 @@ function handlers.get_note_phoneme_data(payload)
         table.sort(requestedNoteIndices)
     end
 
-    local computedPhonemes = json.array()
+    local computedPhonemes
     if includeComputedPhonemes then
-        computedPhonemes = SV:getPhonemesForGroup(reference)
+        computedPhonemes = safeCall(function() return SV:getPhonemesForGroup(reference) end)
     end
+    local receivedPhonemes, validPhonemes = 0, 0
     local computedAttributes = json.array()
     if includeComputedAttributes then
         computedAttributes = SV:getComputedAttributesForGroup(reference)
     end
-    local selectionContext, selectedNoteIndices =
-        getTargetSelectionContext(reference, group)
+    if not selectionContext then
+        selectionContext, selectedNoteIndices = getTargetSelectionContext(reference, group)
+    end
     local notes = json.array()
     local matchedNoteCount = 0
     local scannedNoteCount = 0
@@ -5476,8 +5501,10 @@ function handlers.get_note_phoneme_data(payload)
             phonemeAttributes = phonemeAttributes
         }
         if includeComputedPhonemes then
-            serialized.computedPhonemes =
-                valueOrNull(computedPhonemes[noteIndex])
+            local value = computedPhonemes and computedPhonemes[noteIndex]
+            serialized.computedPhonemes = valueOrNull(value)
+            if value ~= nil then receivedPhonemes = receivedPhonemes + 1 end
+            if type(value) == "string" then validPhonemes = validPhonemes + 1 end
         end
         if includeRawAttributes then
             serialized.attributes = sanitizedAttributes
@@ -5563,6 +5590,11 @@ function handlers.get_note_phoneme_data(payload)
         end
     end
 
+    local coverage = computationCoverage(
+        includeComputedPhonemes and #notes or 0,
+        computedPhonemes and receivedPhonemes,
+        validPhonemes
+    )
     return {
         trackIndex = trackIndex,
         groupIndex = groupIndex,
@@ -5574,9 +5606,7 @@ function handlers.get_note_phoneme_data(payload)
         returnedNoteCount = #notes,
         hasMore = matchedNoteCount > offset + #notes,
         computedPhonemesIncluded = includeComputedPhonemes,
-        phonemesPending = includeComputedPhonemes
-            and noteCount > 0
-            and #computedPhonemes == 0,
+        phonemesPending = coverage.state == "pending" or coverage.state == "partial",
         attributesPending = includeComputedAttributes
             and noteCount > 0
             and #computedAttributes == 0,
@@ -5590,7 +5620,17 @@ function handlers.get_note_phoneme_data(payload)
             hasStartSeconds and rangeMatch == "onset" or false,
         responseMode = mode,
         notes = notes
-    }
+    }, coverage, hasStartSeconds and {
+        startPosition = startBlick,
+        endPosition = endBlick,
+        startSeconds = startSeconds,
+        endSeconds = endSeconds
+    } or nil
+end
+
+function handlers.get_note_phoneme_data(payload)
+    local data = readNotePhonemeData(payload)
+    return data
 end
 
 local function roundedMetric(value)
@@ -5603,15 +5643,16 @@ local function roundedMetric(value)
     return math.ceil(value * 10000 - 0.5) / 10000
 end
 
-local function compactPhraseNoteDefaults(notes)
+local function compactPhraseNoteDefaults(notes, keepCoordinates)
     for index = 1, #notes do
         local note = notes[index]
-        note.absoluteOnsetSeconds =
-            roundedMetric(note.absoluteOnsetSeconds)
-        note.absoluteEndSeconds =
-            roundedMetric(note.absoluteEndSeconds)
-        note.absoluteDurationSeconds =
-            roundedMetric(note.absoluteDurationSeconds)
+        if keepCoordinates then
+            note.absoluteEnd = note.absoluteOnset + note.duration
+        else
+            note.absoluteOnsetSeconds = roundedMetric(note.absoluteOnsetSeconds)
+            note.absoluteEndSeconds = roundedMetric(note.absoluteEndSeconds)
+            note.absoluteDurationSeconds = roundedMetric(note.absoluteDurationSeconds)
+        end
         if note.selected == false then
             note.selected = nil
         end
@@ -5814,12 +5855,9 @@ local function serializePhraseVoice(reference, trackIndex, groupIndex)
     }
 end
 
-local function summarizePhraseAutomationRange(
-    automation,
-    serialized,
-    beginPosition,
-    endPosition
-)
+local function summarizePhraseAutomationRange(automation, window)
+    if not window then return { included = false } end
+    local beginPosition, endPosition = window.beginGroupPosition, window.endGroupPosition
     local rawPoints = automation:getPoints(beginPosition, endPosition)
     local middlePosition = math.floor((beginPosition + endPosition) / 2)
     local startValue = automation:get(beginPosition)
@@ -5832,10 +5870,6 @@ local function summarizePhraseAutomationRange(
         maximumValue = math.max(maximumValue, rawPoints[index][2])
     end
     return {
-        parameter = serialized.parameter,
-        interpolation = serialized.interpolation,
-        fingerprint = serialized.fingerprint,
-        totalPointCount = serialized.pointCount,
         pointCountInRange = #rawPoints,
         samples = {
             start = roundedMetric(startValue),
@@ -5848,74 +5882,124 @@ local function summarizePhraseAutomationRange(
     }
 end
 
-local function summarizePhraseAutomation(
-    group,
-    parameterName,
-    beginPosition,
-    endPosition
-)
-    local automation, serialized = serializeAutomation(group, parameterName)
-    return summarizePhraseAutomationRange(
-        automation,
-        serialized,
-        beginPosition,
-        endPosition
-    )
-end
-
-local function summarizeComputedPitch(
-    reference,
-    startPosition,
-    endPosition,
-    frames
-)
-    if frames <= 0 or startPosition == JSON_NULL or endPosition == JSON_NULL then
-        return {
-            included = false
-        }
-    end
-    local interval = frames == 1
-        and math.max(1, endPosition - startPosition)
-        or math.max(1, math.floor((endPosition - startPosition) / (frames - 1)))
-    local rawPitch = SV:getComputedPitchForGroup(
-        reference,
-        startPosition,
-        interval,
-        frames
-    )
-    local minimumPitch = nil
-    local maximumPitch = nil
-    local pitchTotal = 0
-    local voicedFrames = 0
-    for index = 1, frames do
-        local value = rawPitch[index]
-        if type(value) == "number" then
-            minimumPitch = minimumPitch == nil
-                and value
-                or math.min(minimumPitch, value)
-            maximumPitch = maximumPitch == nil
-                and value
-                or math.max(maximumPitch, value)
-            pitchTotal = pitchTotal + value
-            voicedFrames = voicedFrames + 1
+local function readPhraseAutomation(group, parameters, includes, windows, multiRange)
+    local summaries = json.array()
+    local definitions = includes.automationDefinitions and json.array() or nil
+    local seen = {}
+    for index, name in ipairs(parameters) do
+        local parameter = requireString(name, "automationParameters[" .. index .. "]", false)
+        if seen[parameter] then
+            raiseBridgeError("INVALID_ARGUMENT", "automationParameters contains a duplicate", {
+                parameter = parameter
+            })
+        end
+        seen[parameter] = true
+        local definition
+        if includes.automation and windows then
+            local curve, serialized = serializeAutomation(group, parameter)
+            definition = serialized.definition
+            local summary
+            if multiRange then
+                summary = { ranges = json.array() }
+                for rangeIndex, window in ipairs(windows) do
+                    local range = summarizePhraseAutomationRange(curve, window)
+                    range.rangeIndex = rangeIndex
+                    summary.ranges[rangeIndex] = range
+                end
+            else
+                summary = summarizePhraseAutomationRange(curve, windows[1])
+            end
+            summary.parameter = serialized.parameter
+            summary.interpolation = serialized.interpolation
+            summary.fingerprint = serialized.fingerprint
+            summary.totalPointCount = serialized.pointCount
+            summaries[index] = summary
+        elseif definitions then
+            -- Definitions alone need neither the full curve nor a write guard.
+            local curve = safeCall(function() return group:getParameter(parameter) end)
+            if not curve then
+                raiseBridgeError("PARAMETER_NOT_FOUND", "SynthV does not expose this automation parameter", {
+                    parameter = parameter
+                })
+            end
+            definition = curve:getDefinition()
+        end
+        if definitions then
+            definitions[index] = { parameter = parameter, definition = definition }
         end
     end
+    return summaries, definitions
+end
+
+-- Host arrays can be short while computation is in progress. A returned
+-- unvoiced frame is present even though it has no finite pitch value.
+local function readComputedPitch(reference, startPosition, interval, frames)
+    local raw = safeCall(function()
+        return SV:getComputedPitchForGroup(reference, startPosition, interval, frames)
+    end)
+    local values = json.array()
+    local received, valid = 0, 0
+    if type(raw) == "table" then
+        local last = 0
+        for index, value in pairs(raw) do
+            if type(index) == "number" and index >= 1 and index <= frames then
+                received = received + 1
+                last = math.max(last, index)
+                local pitch = type(value) == "number" and sanitizeForJson(value)
+                if type(pitch) == "number" then
+                    values[index] = pitch
+                    valid = valid + 1
+                end
+            end
+        end
+        for index = 1, last do
+            if values[index] == nil then values[index] = JSON_NULL end
+        end
+    else
+        received = nil
+    end
+    local coverage = computationCoverage(frames, received, valid)
     return {
-        included = true,
-        requestedFrames = frames,
-        returnedFrames = #rawPitch,
-        voicedFrames = voicedFrames,
-        pending = #rawPitch == 0,
         interval = interval,
-        minimumPitch = roundedMetric(minimumPitch),
-        maximumPitch = roundedMetric(maximumPitch),
-        pitchRangeSemitones = minimumPitch ~= nil
-            and roundedMetric(maximumPitch - minimumPitch)
-            or JSON_NULL,
-        meanPitch = voicedFrames > 0
-            and roundedMetric(pitchTotal / voicedFrames)
-            or JSON_NULL
-    }
+        requestedFrames = frames,
+        returnedFrames = coverage.receivedCount,
+        validFrames = valid,
+        state = coverage.state,
+        pending = coverage.state == "pending" or coverage.state == "partial",
+        values = values
+    }, coverage
+end
+
+local function summarizeComputedPitch(reference, window, frames)
+    if frames == 0 or not window then
+        return { included = false }, computationCoverage(0, 0, 0)
+    end
+    local span = window.endPosition - window.startPosition
+    frames = math.min(frames, span + 1)
+    local interval = frames == 1 and math.max(1, span)
+        or math.floor(span / (frames - 1))
+    local result, coverage = readComputedPitch(
+        reference, window.startPosition, interval, frames
+    )
+    local minimumPitch, maximumPitch
+    local pitchTotal = 0
+    for _, value in ipairs(result.values) do
+        if value ~= JSON_NULL then
+            minimumPitch = math.min(minimumPitch or value, value)
+            maximumPitch = math.max(maximumPitch or value, value)
+            pitchTotal = pitchTotal + value
+        end
+    end
+    result.values = nil
+    result.included = true
+    result.voicedFrames = coverage.validCount
+    result.minimumPitch = roundedMetric(minimumPitch)
+    result.maximumPitch = roundedMetric(maximumPitch)
+    result.pitchRangeSemitones = minimumPitch ~= nil
+        and roundedMetric(maximumPitch - minimumPitch) or JSON_NULL
+    result.meanPitch = coverage.validCount > 0
+        and roundedMetric(pitchTotal / coverage.validCount) or JSON_NULL
+    return result, coverage
 end
 
 local function applyPhrasePageCursor(payload, group)
@@ -6051,8 +6135,6 @@ local function collectPhraseRanges(
             endSeconds = endSeconds,
             startPosition = startPosition,
             endPosition = endPosition,
-            beginGroupPosition = math.max(0, startPosition - timeOffset),
-            endGroupPosition = math.max(0, endPosition - timeOffset),
             noteIndices = json.array()
         }
         if isProvided(value.label) then
@@ -6133,6 +6215,10 @@ local function collectPhraseRanges(
 end
 
 local PHRASE_INCLUDE_KEYS = {
+    coordinates = true,
+    pitchControls = true,
+    automationDefinitions = true,
+    computationState = true,
     notes = true,
     voice = true,
     automation = true,
@@ -6156,7 +6242,7 @@ local function phraseIncludes(payload)
             diagnostics = true
         }
     end
-    local requested = requireArray(payload.include, "include", 0, 8)
+    local requested = requireArray(payload.include, "include")
     local result = {}
     for index = 1, #requested do
         local name = requireString(
@@ -6210,6 +6296,73 @@ local function phraseBounds(notes)
             or math.max(result.endSeconds, endSeconds)
     end
     return result
+end
+
+-- All consumers use the same closed windows. Keep matching sustains separate
+-- from the requested interval, and never sample before this reference starts.
+local function phraseWindow(requested, matched, timeOffset)
+    local bounds = requested or matched
+    if not bounds or bounds.endPosition == JSON_NULL or bounds.endPosition < timeOffset then
+        return nil
+    end
+    local start = math.max(bounds.startPosition, timeOffset)
+    return {
+        startPosition = start,
+        endPosition = bounds.endPosition,
+        beginGroupPosition = start - timeOffset,
+        endGroupPosition = bounds.endPosition - timeOffset
+    }
+end
+
+local function phraseCoordinates(timeAxis, timeOffset, requested, matched, sampled, marks)
+    local function coordinates(bounds)
+        if not bounds or bounds.startPosition == JSON_NULL then return JSON_NULL end
+        return {
+            startPosition = bounds.startPosition,
+            endPosition = bounds.endPosition,
+            beginGroupPosition = bounds.startPosition - timeOffset,
+            endGroupPosition = bounds.endPosition - timeOffset,
+            startSeconds = bounds.startSeconds or timeAxis:getSecondsFromBlick(bounds.startPosition),
+            endSeconds = bounds.endSeconds or timeAxis:getSecondsFromBlick(bounds.endPosition)
+        }
+    end
+    local tempos = json.array()
+    local bounds = requested or matched
+    if bounds.startPosition ~= JSON_NULL then
+        tempos[1] = timeAxis:getTempoMarkAt(bounds.startPosition)
+        for _, mark in ipairs(marks) do
+            if mark.position > bounds.startPosition and mark.position <= bounds.endPosition then
+                tempos[#tempos + 1] = mark
+            end
+        end
+    end
+    return {
+        requestedRange = coordinates(requested),
+        matchedNoteSpan = coordinates(matched),
+        sampledRange = coordinates(sampled),
+        tempoMarks = tempos
+    }
+end
+
+local function phrasePitchControls(group, windows)
+    local controls = json.array()
+    local pointCount = 0
+    for index = 1, group:getNumPitchControls() do
+        local control = group:getPitchControl(index)
+        local position = control:getPosition()
+        for _, window in ipairs(windows) do
+            if window and position >= window.beginGroupPosition and position <= window.endGroupPosition then
+                local serialized = serializePitchControl(group, control, index)
+                pointCount = pointCount + (serialized.points and #serialized.points or 0)
+                if #controls >= 512 or pointCount > 10000 then
+                    raiseBridgeError("INVALID_ARGUMENT", "Too many pitch controls or points. Narrow the phrase window.")
+                end
+                controls[#controls + 1] = serialized
+                break
+            end
+        end
+    end
+    return controls
 end
 
 function handlers.get_phrase_context(payload)
@@ -6306,13 +6459,36 @@ function handlers.get_phrase_context(payload)
         256,
         64
     )
-    if hasMultipleRanges then
+    local selectedPage
+    if scopeSource == "selected_notes" then
+        local selected = phrasePayload.noteIndices
+        local offset, limit = phrasePayload.offset, phrasePayload.limit
+        local page, count, more = pageArray(selected, offset, limit)
+        phrasePayload.noteIndices = page
+        phrasePayload.offset = 0
+        selectedPage = {
+            offset = offset,
+            limit = limit,
+            totalCount = #selected,
+            returnedCount = count,
+            nextOffset = more and offset + count or JSON_NULL,
+            selectionRevision = runtimeState.selectionRevision
+        }
+    elseif hasMultipleRanges then
         phrasePayload.noteIndices = multiRange.noteIndices
         phrasePayload.ranges = nil
         phrasePayload.offset = 0
         phrasePayload.limit = 256
     end
-    local noteData = handlers.get_note_phoneme_data(phrasePayload)
+    local noteData, phonemeCoverage, requestedRange = readNotePhonemeData(
+        phrasePayload, selectionContext, selectedNoteIndices
+    )
+    if selectedPage then
+        noteData.page = selectedPage
+        noteData.matchedNoteCount = selectedPage.totalCount
+        noteData.returnedNoteOffset = selectedPage.offset
+        noteData.hasMore = selectedPage.nextOffset ~= JSON_NULL
+    end
     if hasMultipleRanges then
         noteData.scanMode = multiRange.rangeMatch == "onset"
             and "multi_range_onset_sweep"
@@ -6329,9 +6505,9 @@ function handlers.get_phrase_context(payload)
             multiRange.rangeMatch == "onset"
         noteData.multiRange = true
     end
-    compactPhraseNoteDefaults(noteData.notes)
+    compactPhraseNoteDefaults(noteData.notes, includes.coordinates)
     noteData.noteDefaultsOmitted = true
-    noteData.secondsPrecision = 0.0001
+    if not includes.coordinates then noteData.secondsPrecision = 0.0001 end
     local breathGapSeconds = optionalNumber(
         phrasePayload.breathGapSeconds,
         "breathGapSeconds",
@@ -6345,9 +6521,27 @@ function handlers.get_phrase_context(payload)
         32,
         12
     )
+    local timeOffset = reference:getTimeOffset()
+    local windows = {}
+    local timeAxis = includes.coordinates and project:getTimeAxis()
+    local tempoMarks = timeAxis and timeAxis:getAllTempoMarks()
     local analysis = phraseBounds(noteData.notes)
+    if not hasMultipleRanges then
+        windows[1] = phraseWindow(requestedRange, analysis, timeOffset) or false
+        if includes.coordinates then
+            noteData.coordinates = phraseCoordinates(
+                timeAxis, timeOffset, requestedRange, analysis, windows[1], tempoMarks
+            )
+        end
+    elseif includes.coordinates then
+        noteData.coordinates = { ranges = json.array() }
+    end
+    if includes.coordinates then
+        noteData.coordinates.timeOffset = timeOffset
+        noteData.coordinates.pitchOffset = reference:getPitchOffset()
+    end
     local recommendations = json.array()
-    if includes.analysis or includes.recommendations then
+    if not hasMultipleRanges and (includes.analysis or includes.recommendations) then
         analysis, recommendations = analyzePhraseNotes(
             noteData.notes,
             breathGapSeconds,
@@ -6368,6 +6562,14 @@ function handlers.get_phrase_context(payload)
                 if note ~= nil then
                     rangeNotes[#rangeNotes + 1] = note
                 end
+            end
+            windows[rangeIndex] = phraseWindow(range, nil, timeOffset) or false
+            if includes.coordinates then
+                local coordinates = phraseCoordinates(
+                    timeAxis, timeOffset, range, phraseBounds(rangeNotes), windows[rangeIndex], tempoMarks
+                )
+                coordinates.rangeIndex = rangeIndex
+                noteData.coordinates.ranges[rangeIndex] = coordinates
             end
             if includes.analysis or includes.recommendations then
                 range.analysis, range.recommendations = analyzePhraseNotes(
@@ -6399,97 +6601,24 @@ function handlers.get_phrase_context(payload)
         recommendations = json.array()
     end
 
-    local beginPosition = 0
-    local endPosition = 0
-    if hasMultipleRanges then
-        beginPosition = math.max(
-            0,
-            multiRange.minimumStart - reference:getTimeOffset()
-        )
-        endPosition = math.max(
-            beginPosition,
-            multiRange.maximumEnd - reference:getTimeOffset()
-        )
-    elseif analysis.startPosition ~= JSON_NULL then
-        beginPosition =
-            math.max(0, analysis.startPosition - reference:getTimeOffset())
-        endPosition =
-            math.max(beginPosition, analysis.endPosition - reference:getTimeOffset())
-    elseif isProvided(phrasePayload.startSeconds)
-        and isProvided(phrasePayload.endSeconds) then
-        local timeAxis = getProject():getTimeAxis()
-        beginPosition = math.max(
-            0,
-            timeAxis:getBlickFromSeconds(phrasePayload.startSeconds)
-                - reference:getTimeOffset()
-        )
-        endPosition = math.max(
-            beginPosition,
-            timeAxis:getBlickFromSeconds(phrasePayload.endSeconds)
-                - reference:getTimeOffset()
-        )
+    local beginPosition, endPosition
+    for _, window in ipairs(windows) do
+        if window then
+            beginPosition = math.min(beginPosition or window.beginGroupPosition, window.beginGroupPosition)
+            endPosition = math.max(endPosition or window.endGroupPosition, window.endGroupPosition)
+        end
     end
-
-    local requestedAutomation = includes.automation
-        and isProvided(phrasePayload.automationParameters)
-        and requireArray(
-            phrasePayload.automationParameters,
-            "automationParameters",
-            0,
-            8
+    if includes.pitchControls then
+        noteData.pitchControls = beginPosition and phrasePitchControls(group, windows) or json.array()
+    end
+    noteData.automation = json.array()
+    if includes.automation or includes.automationDefinitions then
+        local parameters = isProvided(phrasePayload.automationParameters)
+            and requireArray(phrasePayload.automationParameters, "automationParameters", 0, 8)
+            or { "loudness", "tension", "breathiness" }
+        noteData.automation, noteData.automationDefinitions = readPhraseAutomation(
+            group, parameters, includes, beginPosition and windows, hasMultipleRanges
         )
-        or (includes.automation
-            and json.array({ "loudness", "tension", "breathiness" })
-            or json.array())
-    local automation = json.array()
-    local seenParameters = {}
-    for index = 1, #requestedAutomation do
-        local parameter = requireString(
-            requestedAutomation[index],
-            "automationParameters[" .. index .. "]",
-            false
-        )
-        if seenParameters[parameter] then
-            raiseBridgeError(
-                "INVALID_ARGUMENT",
-                "automationParameters contains a duplicate",
-                { parameter = parameter }
-            )
-        end
-        seenParameters[parameter] = true
-        if hasMultipleRanges then
-            local curve, serialized = serializeAutomation(group, parameter)
-            local rangeSummaries = json.array()
-            for rangeIndex = 1, #multiRange.ranges do
-                local range = multiRange.ranges[rangeIndex]
-                local summary = summarizePhraseAutomationRange(
-                    curve,
-                    serialized,
-                    range.beginGroupPosition,
-                    range.endGroupPosition
-                )
-                summary.rangeIndex = rangeIndex
-                summary.parameter = nil
-                summary.interpolation = nil
-                summary.fingerprint = nil
-                summary.totalPointCount = nil
-                rangeSummaries[#rangeSummaries + 1] = summary
-            end
-            automation[#automation + 1] = {
-                parameter = serialized.parameter,
-                interpolation = serialized.interpolation,
-                fingerprint = serialized.fingerprint,
-                totalPointCount = serialized.pointCount,
-                ranges = rangeSummaries
-            }
-        else
-            automation[#automation + 1] = summarizePhraseAutomation(
-                group,
-                parameter,
-                beginPosition,
-                endPosition
-            )
-        end
     end
 
     local pitchAnalysisFrames = includes.pitchAnalysis
@@ -6511,8 +6640,8 @@ function handlers.get_phrase_context(payload)
     noteData.scope = {
         locatorSource = locatorSource,
         source = scopeSource,
-        beginPosition = beginPosition,
-        endPosition = endPosition
+        beginPosition = valueOrNull(beginPosition),
+        endPosition = valueOrNull(endPosition)
     }
     if includes.voice then
         noteData.voice = serializePhraseVoice(reference, trackIndex, groupIndex)
@@ -6523,39 +6652,38 @@ function handlers.get_phrase_context(payload)
     if includes.recommendations then
         noteData.recommendations = recommendations
     end
-    noteData.automation = automation
-    if hasMultipleRanges then
-        noteData.ranges = multiRange.ranges
-        local pitchRanges = json.array()
-        for rangeIndex = 1, #multiRange.ranges do
-            local range = multiRange.ranges[rangeIndex]
-            local pitchSummary = summarizeComputedPitch(
-                reference,
-                range.startPosition,
-                range.endPosition,
-                pitchAnalysisFrames
-            )
-            pitchSummary.rangeIndex = rangeIndex
-            pitchRanges[#pitchRanges + 1] = pitchSummary
-            range.beginGroupPosition = nil
-            range.endGroupPosition = nil
-        end
-        if includes.pitchAnalysis then
+    if hasMultipleRanges then noteData.ranges = multiRange.ranges end
+    local pitchCoverage = computationCoverage(0, 0, 0)
+    if includes.pitchAnalysis then
+        if hasMultipleRanges then
+            local summaries, coverage = json.array(), json.array()
+            local included = false
+            for rangeIndex, window in ipairs(windows) do
+                local summary, state = summarizeComputedPitch(reference, window, pitchAnalysisFrames)
+                summary.rangeIndex = rangeIndex
+                state.rangeIndex = rangeIndex
+                summaries[rangeIndex] = summary
+                coverage[rangeIndex] = state
+                included = included or summary.included
+            end
+            pitchCoverage = { ranges = coverage }
             noteData.pitchAnalysis = {
-                included = pitchAnalysisFrames > 0,
+                included = included,
                 framesPerRange = pitchAnalysisFrames,
-                ranges = pitchRanges
+                ranges = summaries
             }
-        end
-    else
-        if includes.pitchAnalysis then
-            noteData.pitchAnalysis = summarizeComputedPitch(
-                reference,
-                analysis.startPosition,
-                analysis.endPosition,
-                pitchAnalysisFrames
+        else
+            noteData.pitchAnalysis, pitchCoverage = summarizeComputedPitch(
+                reference, windows[1], pitchAnalysisFrames
             )
         end
+    end
+    if includes.computationState then
+        noteData.computationState = {
+            phonemes = phonemeCoverage,
+            attributes = computationCoverage(0, 0, 0),
+            pitch = pitchCoverage
+        }
     end
     if scopeSource == "page" or scopeSource == "cursor_page" then
         local firstNote = noteData.notes[1]
@@ -6579,6 +6707,7 @@ function handlers.get_phrase_context(payload)
             }
         end
     end
+    if not includes.notes then noteData.notes = json.array() end
     if not includes.selection then
         noteData.selectionContext = nil
     end
@@ -6599,100 +6728,107 @@ function handlers.get_phrase_context(payload)
     return noteData
 end
 
+local function unfinishedEdits(selection)
+    local value = safeCall(function() return selection:hasUnfinishedEdits() end)
+    if type(value) == "boolean" then return value end
+    return JSON_NULL
+end
+
 function handlers.get_selection(payload)
     payload = requireObject(payload or {}, "payload")
+    local summary = optionalBoolean(payload.summary, "summary")
+    local since = optionalInteger(payload.sinceRevision, "sinceRevision", 0)
     local mainEditor = SV:getMainEditor()
-    local track = mainEditor:getCurrentTrack()
     local reference = mainEditor:getCurrentGroup()
-    if not track or not reference then
+    if not mainEditor:getCurrentTrack() or not reference then
         raiseBridgeError("SELECTION_UNAVAILABLE", "The piano roll has no current track or group")
     end
-
-    local group = reference:isInstrumental() and nil or reference:getTarget()
     local selection = mainEditor:getSelection()
-    local selectedNotes = selection:getSelectedNotes()
-    local serializedNotes = json.array()
-    if group then
-        for index = 1, #selectedNotes do
-            local note = selectedNotes[index]
-            local noteIndex = note:getIndexInParent()
-            serializedNotes[#serializedNotes + 1] = serializeNote(group, reference, note, noteIndex)
+    local arrangement = safeCall(function() return SV:getArrangement():getSelection() end)
+    local playback = SV:getPlayback()
+    local revision = runtimeState.selectionRevision
+    local result = {
+        current = locateReference(reference),
+        selectionRevision = revision,
+        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
+        selectionObserversActive = runtimeState.selectionObserversActive == true,
+        pianoRollHasUnfinishedEdits = unfinishedEdits(selection),
+        arrangementHasUnfinishedEdits = unfinishedEdits(arrangement),
+        playback = { status = playback:getStatus(), playheadSeconds = playback:getPlayhead() }
+    }
+    if since ~= nil then
+        -- Events can coalesce. This flag describes callbacks, never project freshness.
+        local reliable = result.selectionObserversActive and since <= revision
+        result.eventGap = not reliable or revision - since > 1
+        result.selectionChanged = JSON_NULL
+        if reliable then
+            result.selectionChanged = since ~= revision
+            if since == revision then return result end
         end
     end
 
+    local group = not reference:isInstrumental() and reference:getTarget()
+    local notes = group and selection:getSelectedNotes() or {}
+    local controls = group and safeCall(function()
+        return selection:getSelectedPitchControls()
+    end, {}) or {}
+    local pianoGroups = selection:getSelectedGroups()
+    local arrangementGroups = arrangement and arrangement:getSelectedGroups() or {}
+    result.selectedNoteCount = #notes
+    result.selectedPitchControlCount = #controls
+    result.selectedGroupCount = #pianoGroups + #arrangementGroups
+
+    local parameters = isProvided(payload.automationParameters)
+        and requireArray(payload.automationParameters, "automationParameters", 0, 64) or {}
+    local selectedAutomation = {}
+    for index = 1, #parameters do
+        local parameter = requireString(parameters[index], "automationParameters[" .. index .. "]", false)
+        local positions = group and safeCall(function()
+            return selection:getSelectedPoints(parameter)
+        end)
+        if not positions then
+            selectedAutomation[parameter] = JSON_NULL
+        elseif summary then
+            selectedAutomation[parameter] = #positions
+        else
+            local automation = safeCall(function() return group:getParameter(parameter) end)
+            local points = json.array()
+            for i, position in ipairs(positions) do
+                local value = safeCall(function() return automation:get(position) end)
+                points[i] = { position = position, value = sanitizeForJson(value) }
+            end
+            selectedAutomation[parameter] = points
+        end
+    end
+    if summary then
+        result.selectedAutomationCounts = selectedAutomation
+        return result
+    end
+    result.selectedAutomation = selectedAutomation
+    result.selectedNotes = json.array()
+    for i, note in ipairs(notes) do
+        result.selectedNotes[i] = serializeNote(group, reference, note, note:getIndexInParent())
+    end
+    result.selectedPitchControls = json.array()
+    for i, control in ipairs(controls) do
+        result.selectedPitchControls[i] =
+            serializePitchControl(group, control, control:getIndexInParent())
+    end
     local selectedGroups = json.array()
-    local function appendSelectedGroups(groupReferences, source)
-        for index = 1, #groupReferences do
-            local locator = locateReference(groupReferences[index])
+    local function appendSelectedGroups(references, source)
+        for _, selected in ipairs(references) do
+            local locator = locateReference(selected)
             if locator then
                 locator.source = source
                 selectedGroups[#selectedGroups + 1] = locator
             end
         end
     end
-    appendSelectedGroups(selection:getSelectedGroups(), "pianoRoll")
-    local arrangementSelection = safeCall(function()
-        return SV:getArrangement():getSelection()
-    end, nil)
-    if arrangementSelection then
-        appendSelectedGroups(arrangementSelection:getSelectedGroups(), "arrangement")
-    end
-
-    local serializedPitchControls = json.array()
-    if group then
-        local selectedPitchControls = safeCall(function()
-            return selection:getSelectedPitchControls()
-        end, {})
-        for index = 1, #selectedPitchControls do
-            local control = selectedPitchControls[index]
-            serializedPitchControls[#serializedPitchControls + 1] =
-                serializePitchControl(group, control, control:getIndexInParent())
-        end
-    end
-
-    local selectedAutomation = {}
-    local automationParameters = isProvided(payload.automationParameters)
-        and requireArray(payload.automationParameters, "automationParameters", 0, 64) or json.array()
-    if group then
-        for index = 1, #automationParameters do
-            local parameter = requireString(
-                automationParameters[index],
-                "automationParameters[" .. index .. "]",
-                false
-            )
-            local positions = safeCall(function()
-                return selection:getSelectedPoints(parameter)
-            end, {})
-            local automation = group:getParameter(parameter)
-            local points = json.array()
-            for pointIndex = 1, #positions do
-                points[#points + 1] = {
-                    position = positions[pointIndex],
-                    value = automation:get(positions[pointIndex])
-                }
-            end
-            selectedAutomation[parameter] = points
-        end
-    end
-
-    return {
-        current = locateReference(reference),
-        selectionRevision = runtimeState.selectionRevision,
-        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
-        pianoRollHasUnfinishedEdits = safeCall(function()
-            return selection:hasUnfinishedEdits()
-        end, false),
-        arrangementHasUnfinishedEdits = arrangementSelection and safeCall(function()
-            return arrangementSelection:hasUnfinishedEdits()
-        end, false) or false,
-        selectedNoteCount = #serializedNotes,
-        selectedNotes = serializedNotes,
-        selectedPitchControlCount = #serializedPitchControls,
-        selectedPitchControls = serializedPitchControls,
-        selectedAutomation = selectedAutomation,
-        selectedGroupCount = #selectedGroups,
-        selectedGroups = selectedGroups
-    }
+    appendSelectedGroups(pianoGroups, "pianoRoll")
+    appendSelectedGroups(arrangementGroups, "arrangement")
+    result.selectedGroups = selectedGroups
+    result.selectedGroupCount = #selectedGroups
+    return result
 end
 
 function handlers.set_selection(payload)
@@ -6965,25 +7101,14 @@ function handlers.get_computed_group_data(payload)
         local absoluteStart = requireInteger(sample.absoluteStart, "pitchSample.absoluteStart", 0)
         local interval = requireInteger(sample.interval, "pitchSample.interval", 1)
         local frames = requireInteger(sample.frames, "pitchSample.frames", 1, 10000)
-        local rawPitch = SV:getComputedPitchForGroup(reference, absoluteStart, interval, frames)
-        local computedPitch = json.array()
-        if #rawPitch > 0 then
-            for index = 1, frames do
-                computedPitch[index] = rawPitch[index] == nil and JSON_NULL or rawPitch[index]
-            end
-        end
-        result.pitchSample = {
-            absoluteStart = absoluteStart,
-            interval = interval,
-            requestedFrames = frames,
-            returnedFrames = #computedPitch,
-            pending = #rawPitch == 0,
-            values = computedPitch
-        }
+        result.pitchSample = readComputedPitch(reference, absoluteStart, interval, frames)
+        result.pitchSample.absoluteStart = absoluteStart
     end
 
     return result
 end
+
+end -- phrase, selection and computed reads
 
 function handlers.add_track(payload)
     payload = requireObject(payload, "payload")

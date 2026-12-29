@@ -27,6 +27,7 @@ import {
 } from "./v3-command-dispatcher.js";
 import {
   registerV3InternalAdapters,
+  V3_INCLUDE_VALUES,
   type ActionToolDefinitions,
   V3_INTERNAL_ADAPTER_NAMES,
 } from "./v3-surface.js";
@@ -462,21 +463,7 @@ export function registerV3Facade(
         contextMode: z
           .enum(["readOnly", "writeIntent"])
           .default("readOnly"),
-        include: z
-          .array(
-            z.enum([
-              "notes",
-              "voice",
-              "automation",
-              "analysis",
-              "recommendations",
-              "pitchAnalysis",
-              "selection",
-              "diagnostics",
-            ]),
-          )
-          .max(8)
-          .optional(),
+        include: z.array(z.enum(V3_INCLUDE_VALUES)).max(V3_INCLUDE_VALUES.length).optional(),
         fields: z
           .array(z.string().min(1).max(100))
           .max(64)
