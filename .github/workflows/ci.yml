@@ -3,74 +3,124 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         node-version: [20, 22]
-    runs-on: ubuntu-latest
+    env:
+      SYNTHV_AGENT_LUA54: lua5.4
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
-      - run: npm ci --ignore-scripts
-      - run: npm audit --omit=dev --audit-level=moderate
-      - name: Install Lua 5.4 for host integration tests
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit
+      - name: Install Lua 5.4 for the mock host and sidebar tests
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --yes -qq lua5.4
+          sudo apt-get install --yes --no-install-recommends lua5.4
+          lua5.4 -v
+      - name: Check script syntax
+        if: matrix.node-version == 22
+        run: |
+          for file in scripts/*.mjs; do node --check "$file"; done
+          for file in synthv/*.lua; do luac5.4 -p "$file"; done
+      # The full suite runs both Lua smoke scripts in isolated directories.
       - run: npm run check
-
-  lua:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Lua 5.4
+      - name: Collect API coverage and synthetic benchmark from the tested build
+        if: matrix.node-version == 22
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --yes -qq lua5.4
-      - run: luac -p synthv/SynthVAgentBridge.lua
-      - run: luac -p synthv/StopSynthVAgentBridge.lua
-      - run: luac -p synthv/SynthVAgentSidebar.lua
-      - name: Run mock SynthV integration smoke test
-        id: lua-smoke
-        env:
-          SYNTHV_AGENT_BRIDGE_DIR: ${{ github.workspace }}/.mock-ipc
-          BRIDGE_SCRIPT: ${{ github.workspace }}/synthv/SynthVAgentBridge.lua
-        run: |
-          mkdir -p "$SYNTHV_AGENT_BRIDGE_DIR"
-          lua5.4 scripts/mock-synthv-smoke.lua > lua-smoke.log 2>&1
-      - name: Run mock SynthV side-panel smoke test
-        id: lua-sidebar-smoke
-        env:
-          SYNTHV_AGENT_BRIDGE_DIR: ${{ github.workspace }}/.mock-sidebar-ipc
-          SIDEBAR_SCRIPT: ${{ github.workspace }}/synthv/SynthVAgentSidebar.lua
-        run: |
-          mkdir -p "$SYNTHV_AGENT_BRIDGE_DIR"
-          lua5.4 scripts/mock-synthv-sidebar-smoke.lua > lua-sidebar-smoke.log 2>&1
-      - name: Upload Lua smoke log
-        if: always()
-        uses: actions/upload-artifact@v4
+          node scripts/check-api-coverage.mjs --json > api-coverage.json
+          node scripts/benchmark-v3.mjs --json > benchmark-v3.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.node-version == 22
         with:
-          name: lua-smoke-log
+          name: ci-reports
           path: |
-            lua-smoke.log
-            lua-sidebar-smoke.log
+            api-coverage.json
+            benchmark-v3.json
           if-no-files-found: error
-      - name: Enforce Lua smoke result
-        if: always() && steps.lua-smoke.outcome == 'failure'
+          retention-days: 7
+      - run: npm audit --omit=dev --audit-level=moderate
+        if: matrix.node-version == 22
+
+  setup:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Build and install into a temporary scripts folder
+        shell: bash
+        env:
+          SYNTHV_AGENT_BRIDGE_DIR: ${{ runner.temp }}/bridge-state
+          NPM_CONFIG_AUDIT: 'false'
         run: |
-          cat lua-smoke.log
-          exit 1
-      - name: Enforce Lua side-panel smoke result
-        if: always() && steps.lua-sidebar-smoke.outcome == 'failure'
+          target="$RUNNER_TEMP/SynthV scripts"
+          npm run setup -- --target "$target" --no-reload
+          test -s dist/src/cli.js
+          for file in SynthVAgentBridge.lua StopSynthVAgentBridge.lua SynthVAgentSidebar.lua; do
+            test -s "$target/SynthV Agent Bridge/$file"
+          done
+      - name: Test configuration and installer behavior
+        run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
+
+  release-assets:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [node, setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package the tagged setup sources and verify checksums
+        shell: bash
         run: |
-          cat lua-sidebar-smoke.log
-          exit 1
+          version="$(jq -er .version package.json)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag must match package.json version v$version" >&2
+            exit 1
+          fi
+          name="synthv-agent-bridge-$version"
+          mkdir assets
+          for format in zip tar.gz; do
+            git archive --format="$format" --prefix="$name/" -o "assets/$name.$format" HEAD -- \
+              .npmrc package.json package-lock.json tsconfig.json Setup.command Setup.cmd \
+              src legacy-sv1 scripts synthv docs LICENSE README.md README_CN.md
+          done
+          cd assets
+          sha256sum "$name.zip" "$name.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
