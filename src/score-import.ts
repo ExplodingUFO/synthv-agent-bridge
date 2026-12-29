@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { inflateRaw } from "node:zlib";
 
@@ -63,6 +64,7 @@ export class ScoreImportError extends Error {
 
 export interface ScoreReadOptions {
   readonly maxFileBytes?: number;
+  readonly expectedFileFingerprint?: string;
 }
 
 export interface ScoreImportReadOptions extends ScoreReadOptions {
@@ -111,7 +113,7 @@ export interface ScorePreview {
 }
 
 export interface MusicXmlSelection {
-  /** 1-based part storage index. Defaults to 1 when partId is omitted. */
+  /** 1-based part storage index. May be omitted for a single non-empty part. */
   readonly partIndex?: number;
   readonly partId?: string;
   readonly voice?: string;
@@ -121,7 +123,7 @@ export interface MusicXmlSelection {
 export interface MidiSelection {
   /** 1-based SMF track storage index. */
   readonly trackIndex: number;
-  /** 1-based MIDI channel (1..16). Omit to combine all channels. */
+  /** 1-based MIDI channel (1..16). May be omitted for a single active channel. */
   readonly channel?: number;
 }
 
@@ -241,7 +243,12 @@ export type LocalScoreImportResult = ScoreImportResult & {
 interface LocalScoreSnapshotState {
   readonly bytes: Uint8Array;
   readonly fileFingerprint: string;
+  parsed?: ParsedScore;
 }
+
+type ParsedScore =
+  | { format: "musicxml"; score: ParsedMusicXml }
+  | { format: "midi"; score: ParsedMidi };
 
 const LOCAL_SCORE_SNAPSHOTS = new WeakMap<object, LocalScoreSnapshotState>();
 
@@ -377,13 +384,12 @@ function sortedNotes(notes: readonly RawNote[]): RawNote[] {
   );
 }
 
-function findOverlap(notes: readonly RawNote[]): {
+function findSortedOverlap(sorted: readonly RawNote[]): {
   firstIndex: number;
   secondIndex: number;
   first: RawNote;
   second: RawNote;
 } | undefined {
-  const sorted = sortedNotes(notes);
   let furthestEnd = -Infinity;
   let furthestIndex = -1;
   for (let index = 0; index < sorted.length; index += 1) {
@@ -495,11 +501,11 @@ function buildImport(
   }
   const settings = conversionSettings(options);
   const ordered = sortedNotes(rawNotes);
-  const overlap = findOverlap(ordered);
+  const overlap = findSortedOverlap(ordered);
   if (overlap !== undefined) {
     return fail(
       "POLYPHONIC_SOURCE",
-      "The selected source contains overlapping notes. Select a single voice/channel or explicitly allow polyphony.",
+      "The selected source contains overlapping notes. Select a single monophonic lane.",
       {
         firstNoteIndex: overlap.firstIndex,
         firstPitch: overlap.first.pitch,
@@ -512,6 +518,20 @@ function buildImport(
     );
   }
 
+  // Lane identity is independent of timing. Two voices may alternate without overlapping.
+  const first = ordered[0]!;
+  if (ordered.some((note) => note.voice !== first.voice || note.staff !== first.staff)) {
+    return fail(
+      "INVALID_SCORE_SELECTION",
+      "Multiple MusicXML lanes match. Choose voice and staff from inspect_score_file.",
+    );
+  }
+  if (ordered.some((note) => note.sourceChannel !== first.sourceChannel)) {
+    return fail(
+      "INVALID_SCORE_SELECTION",
+      "Multiple MIDI channels match. Choose midiChannel from inspect_score_file.",
+    );
+  }
   const notes = ordered.map((raw, sourceIndex): SynthVAddNote => {
     const pitch = raw.pitch + settings.transposeSemitones;
     if (!Number.isInteger(pitch) || pitch < 0 || pitch > 127) {
@@ -1510,7 +1530,7 @@ function musicXmlPartInspection(
         ...new Set(notes.map((note) => note.staff ?? 1)),
       ].sort((left, right) => left - right),
       noteCount: notes.length,
-      hasOverlap: findOverlap(notes) !== undefined,
+      hasOverlap: findSortedOverlap(sortedNotes(notes)) !== undefined,
     }));
   const range = pitchRange(part.notes);
   const base = {
@@ -1518,7 +1538,7 @@ function musicXmlPartInspection(
     partId: part.partId,
     noteCount: part.notes.length,
     durationQuarters: part.durationQuarters,
-    hasOverlap: findOverlap(part.notes) !== undefined,
+    hasOverlap: findSortedOverlap(sortedNotes(part.notes)) !== undefined,
     voices,
     tempoMap: convertTempoMap(part.tempos, quarterBlicks, onsetBlickOffset),
     warnings: [...part.warnings],
@@ -1535,7 +1555,13 @@ export function inspectMusicXml(
   source: string,
   options: Pick<ScoreConversionOptions, "quarterBlicks" | "onsetBlickOffset"> = {},
 ): MusicXmlInspection {
-  const parsed = parseMusicXmlSource(source);
+  return inspectParsedMusicXml(parseMusicXmlSource(source), options);
+}
+
+function inspectParsedMusicXml(
+  parsed: ParsedMusicXml,
+  options: ScoreConversionOptions,
+): MusicXmlInspection {
   const settings = conversionSettings(options);
   const base = {
     format: "musicxml" as const,
@@ -1557,8 +1583,17 @@ function selectMusicXmlPart(
   parsed: ParsedMusicXml,
   selection: MusicXmlSelection,
 ): ParsedMusicXmlPart {
-  const requestedIndex =
-    selection.partIndex ?? (selection.partId === undefined ? 1 : undefined);
+  if (selection.partIndex === undefined && selection.partId === undefined) {
+    const active = parsed.parts.filter((part) => part.notes.length > 0);
+    if (active.length > 1) {
+      return fail(
+        "INVALID_SCORE_SELECTION",
+        "Multiple non-empty MusicXML parts. Choose partIndex or partId from inspect_score_file.",
+      );
+    }
+    return active[0] ?? fail("NO_NOTES", "MusicXML contains no selectable notes.");
+  }
+  const requestedIndex = selection.partIndex;
   if (
     requestedIndex !== undefined &&
     (!Number.isInteger(requestedIndex) || requestedIndex < 1)
@@ -1569,10 +1604,13 @@ function selectMusicXmlPart(
   }
   const byIndex =
     requestedIndex === undefined ? undefined : parsed.parts[requestedIndex - 1];
-  const byId =
-    selection.partId === undefined
-      ? undefined
-      : parsed.parts.find((part) => part.partId === selection.partId);
+  const matchingIds = selection.partId === undefined
+    ? []
+    : parsed.parts.filter((part) => part.partId === selection.partId);
+  if (matchingIds.length > 1) {
+    return fail("INVALID_SCORE_SELECTION", "MusicXML partId is ambiguous. Choose partIndex.");
+  }
+  const byId = matchingIds[0];
   if (selection.partId !== undefined && byId === undefined) {
     return fail("INVALID_SCORE_SELECTION", "MusicXML partId was not found.", {
       partId: selection.partId,
@@ -1603,7 +1641,14 @@ export function importMusicXmlMonophonic(
   selection: MusicXmlSelection = {},
   options: ScoreConversionOptions = {},
 ): MusicXmlImportResult {
-  const parsed = parseMusicXmlSource(source);
+  return importParsedMusicXml(parseMusicXmlSource(source), selection, options);
+}
+
+function importParsedMusicXml(
+  parsed: ParsedMusicXml,
+  selection: MusicXmlSelection,
+  options: ScoreConversionOptions,
+): MusicXmlImportResult {
   const part = selectMusicXmlPart(parsed, selection);
   if (
     selection.staff !== undefined &&
@@ -2063,7 +2108,7 @@ function midiTrackInspection(track: ParsedMidiTrack): MidiTrackInspection {
       return {
         channel,
         noteCount: notes.length,
-        hasOverlap: findOverlap(notes) !== undefined,
+        hasOverlap: findSortedOverlap(sortedNotes(notes)) !== undefined,
         ...(range.minimum === undefined ? {} : { pitchMinimum: range.minimum }),
         ...(range.maximum === undefined ? {} : { pitchMaximum: range.maximum }),
       };
@@ -2083,7 +2128,13 @@ export function inspectMidi(
   source: Uint8Array,
   options: Pick<ScoreConversionOptions, "quarterBlicks" | "onsetBlickOffset"> = {},
 ): MidiInspection {
-  const parsed = parseMidiSource(source);
+  return inspectParsedMidi(parseMidiSource(source), options);
+}
+
+function inspectParsedMidi(
+  parsed: ParsedMidi,
+  options: ScoreConversionOptions,
+): MidiInspection {
   const settings = conversionSettings(options);
   return {
     format: "midi",
@@ -2131,6 +2182,14 @@ export function importMidiMonophonic(
   selection: MidiSelection,
   options: ScoreConversionOptions = {},
 ): MidiImportResult {
+  return importParsedMidi(parseMidiSource(source), selection, options);
+}
+
+function importParsedMidi(
+  parsed: ParsedMidi,
+  selection: MidiSelection,
+  options: ScoreConversionOptions,
+): MidiImportResult {
   if (!Number.isInteger(selection.trackIndex) || selection.trackIndex < 1) {
     return fail("INVALID_SCORE_SELECTION", "MIDI trackIndex must be a 1-based integer.", {
       trackIndex: selection.trackIndex,
@@ -2144,7 +2203,6 @@ export function importMidiMonophonic(
       channel: selection.channel,
     });
   }
-  const parsed = parseMidiSource(source);
   const track = parsed.tracks[selection.trackIndex - 1];
   if (track === undefined) {
     return fail("INVALID_SCORE_SELECTION", "MIDI trackIndex is out of range.", {
@@ -2672,7 +2730,7 @@ function createLocalScoreSnapshot(
   >,
   bytes: Uint8Array,
 ): LocalScoreSnapshot {
-  const protectedBytes = bytes.slice();
+  const protectedBytes = Uint8Array.from(bytes);
   const snapshot: LocalScoreSnapshot = Object.freeze({
     ...metadata,
     [LOCAL_SCORE_SNAPSHOT_BRAND]: true as const,
@@ -2685,6 +2743,53 @@ function createLocalScoreSnapshot(
     fileFingerprint: metadata.fileFingerprint,
   });
   return snapshot;
+}
+
+// Keep parsed data private to this immutable snapshot. The next request opens a fresh file.
+function parsedScore(snapshot: LocalScoreSnapshot, state: LocalScoreSnapshotState): ParsedScore {
+  return state.parsed ??= snapshot.format === "midi"
+    ? { format: "midi", score: parseMidiSource(state.bytes) }
+    : {
+        format: "musicxml",
+        score: parseMusicXmlSource(decodeXmlBytes(state.bytes, "MusicXML score")),
+      };
+}
+
+function checkFingerprint(
+  sourcePath: string,
+  actualFileFingerprint: string,
+  expectedFileFingerprint: string,
+): void {
+  if (expectedFileFingerprint !== actualFileFingerprint) {
+    fail("SCORE_FILE_CHANGED", "Local score fingerprint differs from the inspected file snapshot.", {
+      expectedFileFingerprint, actualFileFingerprint, sourcePath,
+    });
+  }
+}
+
+function scoreExtension(sourcePath: string): string {
+  if (/^(?:\\\\|\/\/|\\[?.]\\)/u.test(sourcePath)) {
+    return fail(
+      "LOCAL_FILE_REQUIRED",
+      "Resolved score path is a UNC share or device path, not a local disk file.",
+      { sourcePath },
+    );
+  }
+  const extension = path.extname(sourcePath).toLowerCase();
+  if (extension === ".svp") {
+    return fail(
+      "SVP_NOT_SUPPORTED",
+      "Direct .svp parsing is intentionally outside the bridge responsibility boundary.",
+    );
+  }
+  if (!ALLOWED_SCORE_EXTENSIONS.has(extension)) {
+    return fail(
+      "UNSUPPORTED_SCORE_FORMAT",
+      "Score file extension must be .xml, .musicxml, .mxl, .mid, or .midi.",
+      { sourcePath, extension },
+    );
+  }
+  return extension;
 }
 
 export async function readLocalScoreSnapshot(
@@ -2709,27 +2814,7 @@ export async function readLocalScoreSnapshot(
     );
   }
   const sourcePath = path.resolve(filePath);
-  if (/^(?:\\\\|\/\/|\\[?.]\\)/u.test(sourcePath)) {
-    return fail(
-      "LOCAL_FILE_REQUIRED",
-      "Resolved score path is a UNC share or device path, not a local disk file.",
-      { sourcePath },
-    );
-  }
-  const extension = path.extname(sourcePath).toLowerCase();
-  if (extension === ".svp") {
-    return fail(
-      "SVP_NOT_SUPPORTED",
-      "Direct .svp parsing is intentionally outside the bridge responsibility boundary.",
-    );
-  }
-  if (!ALLOWED_SCORE_EXTENSIONS.has(extension)) {
-    return fail(
-      "UNSUPPORTED_SCORE_FORMAT",
-      "Score file extension must be .xml, .musicxml, .mxl, .mid, or .midi.",
-      { sourcePath, extension },
-    );
-  }
+  const extension = scoreExtension(sourcePath);
   const maximum = requireFiniteInteger(
     options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
     "maxFileBytes",
@@ -2738,11 +2823,18 @@ export async function readLocalScoreSnapshot(
   );
   let bytes: Uint8Array;
   try {
-    const handle = await open(sourcePath, "r");
+    const target = await realpath(sourcePath);
+    scoreExtension(target);
+    const identity = await lstat(target);
+    if (!identity.isFile()) {
+      return fail("SCORE_FILE_NOT_FOUND", "Score path is not a regular file.", { sourcePath });
+    }
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const handle = await open(target, flags);
     try {
       const before = await handle.stat();
-      if (!before.isFile()) {
-        return fail("SCORE_FILE_NOT_FOUND", "Score path is not a regular file.", { sourcePath });
+      if (!before.isFile() || before.dev !== identity.dev || before.ino !== identity.ino) {
+        return fail("SCORE_FILE_CHANGED", "Score target changed before opening.", { sourcePath });
       }
       if (before.size > maximum) {
         return fail("SCORE_FILE_TOO_LARGE", "Local score file exceeds the configured size limit.", {
@@ -2774,7 +2866,10 @@ export async function readLocalScoreSnapshot(
         });
       }
       const after = await handle.stat();
+      const current = await lstat(target);
       if (
+        (await realpath(sourcePath)) !== target ||
+        current.dev !== after.dev || current.ino !== after.ino ||
         before.size !== after.size ||
         before.mtimeMs !== after.mtimeMs ||
         before.ctimeMs !== after.ctimeMs ||
@@ -2805,6 +2900,9 @@ export async function readLocalScoreSnapshot(
     });
   }
   const fileFingerprint = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  if (options.expectedFileFingerprint !== undefined) {
+    checkFingerprint(sourcePath, fileFingerprint, options.expectedFileFingerprint);
+  }
   if (extension === ".mxl") {
     const extracted = await extractCompressedMusicXml(bytes, maximum);
     return createLocalScoreSnapshot({
@@ -2831,14 +2929,10 @@ export function inspectScoreSnapshot(
     "quarterBlicks" | "onsetBlickOffset"
   > = {},
 ): LocalScoreInspection {
-  const state = snapshotState(snapshot);
-  const inspection =
-    snapshot.format === "midi"
-      ? inspectMidi(state.bytes, conversionOptions)
-      : inspectMusicXml(
-          decodeXmlBytes(state.bytes, "MusicXML score"),
-          conversionOptions,
-        );
+  const parsed = parsedScore(snapshot, snapshotState(snapshot));
+  const inspection = parsed.format === "midi"
+    ? inspectParsedMidi(parsed.score, conversionOptions)
+    : inspectParsedMusicXml(parsed.score, conversionOptions);
   return {
     ...inspection,
     sourcePath: snapshot.sourcePath,
@@ -2869,23 +2963,14 @@ export function importScoreSnapshotMonophonic(
   conversionOptions: ScoreConversionOptions = {},
 ): LocalScoreImportResult {
   const state = snapshotState(snapshot);
-  if (expectedFileFingerprint !== state.fileFingerprint) {
-    return fail(
-      "SCORE_FILE_CHANGED",
-      "Local score fingerprint differs from the inspected file snapshot.",
-      {
-        expectedFileFingerprint,
-        actualFileFingerprint: state.fileFingerprint,
-        sourcePath: snapshot.sourcePath,
-      },
-    );
-  }
+  checkFingerprint(snapshot.sourcePath, state.fileFingerprint, expectedFileFingerprint);
+  const parsed = parsedScore(snapshot, state);
   let imported: ScoreImportResult;
-  if (snapshot.format === "midi") {
+  if (parsed.format === "midi") {
     if (!("trackIndex" in selection)) {
       return fail("INVALID_SCORE_SELECTION", "MIDI import requires a trackIndex selection.");
     }
-    imported = importMidiMonophonic(state.bytes, selection, conversionOptions);
+    imported = importParsedMidi(parsed.score, selection, conversionOptions);
   } else {
     if ("trackIndex" in selection) {
       return fail(
@@ -2893,11 +2978,7 @@ export function importScoreSnapshotMonophonic(
         "MusicXML import requires a part selection, not trackIndex.",
       );
     }
-    imported = importMusicXmlMonophonic(
-      decodeXmlBytes(state.bytes, "MusicXML score"),
-      selection,
-      conversionOptions,
-    );
+    imported = importParsedMusicXml(parsed.score, selection, conversionOptions);
   }
   return {
     ...imported,

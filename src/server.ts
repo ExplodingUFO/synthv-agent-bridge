@@ -528,7 +528,6 @@ interface LocalScoreSelectionInput {
 function scoreSelection(
   inspection: LocalScoreInspection,
   input: LocalScoreSelectionInput,
-  requireUnambiguous: boolean,
 ): MusicXmlSelection | MidiSelection {
   const hasMusicXmlSelection =
     input.partIndex !== undefined ||
@@ -545,30 +544,7 @@ function scoreSelection(
         "MusicXML selection cannot use midiTrackIndex or midiChannel.",
       );
     }
-    const nonEmptyParts = inspection.parts.filter((part) => part.noteCount > 0);
-    if (
-      requireUnambiguous &&
-      input.partIndex === undefined &&
-      input.partId === undefined &&
-      nonEmptyParts.length > 1
-    ) {
-      throw new ScoreImportError(
-        "INVALID_SCORE_SELECTION",
-        "MusicXML contains multiple non-empty parts; choose partIndex or partId from inspect_score_file.",
-        { availableParts: nonEmptyParts.map((part) => ({
-          partIndex: part.partIndex,
-          partId: part.partId,
-          name: part.name,
-        })) },
-      );
-    }
-    const fallbackPart = nonEmptyParts[0] ?? inspection.parts[0];
     return {
-      ...(input.partIndex === undefined &&
-      input.partId === undefined &&
-      fallbackPart !== undefined
-        ? { partIndex: fallbackPart.partIndex }
-        : {}),
       ...(input.partIndex === undefined ? {} : { partIndex: input.partIndex }),
       ...(input.partId === undefined ? {} : { partId: input.partId }),
       ...(input.voice === undefined ? {} : { voice: input.voice }),
@@ -584,7 +560,6 @@ function scoreSelection(
   }
   const nonEmptyTracks = inspection.tracks.filter((track) => track.noteCount > 0);
   if (
-    requireUnambiguous &&
     input.midiTrackIndex === undefined &&
     nonEmptyTracks.length > 1
   ) {
@@ -614,7 +589,6 @@ function scoreSelection(
   const activeChannels =
     selectedTrack?.channels.filter((channel) => channel.noteCount > 0) ?? [];
   if (
-    requireUnambiguous &&
     input.midiChannel === undefined &&
     activeChannels.length > 1
   ) {
@@ -892,7 +866,7 @@ export function createServer(config: BridgeConfig): McpServer {
         let selectedPreview: Record<string, unknown> | undefined;
         let previewError: ReturnType<typeof toPublicError> | undefined;
         try {
-          const selection = scoreSelection(inspection, input, false);
+          const selection = scoreSelection(inspection, input);
           const imported = importScoreSnapshotMonophonic(
             snapshot,
             selection,
@@ -1871,11 +1845,12 @@ export function createServer(config: BridgeConfig): McpServer {
       try {
         const snapshot = await readLocalScoreSnapshot(input.filePath, {
           maxFileBytes: input.maxFileBytes,
+          expectedFileFingerprint: input.expectedFileFingerprint,
         });
         const inspection = inspectScoreSnapshot(snapshot, {
           onsetBlickOffset: input.onsetBlickOffset,
         });
-        const selection = scoreSelection(inspection, input, true);
+        const selection = scoreSelection(inspection, input);
         const imported = importScoreSnapshotMonophonic(
           snapshot,
           selection,

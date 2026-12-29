@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
   inspectLocalScore,
   inspectMidi,
   inspectMusicXml,
+  inspectScoreSnapshot,
   readLocalScoreSnapshot,
   ScoreImportError,
   SYNTHV_QUARTER_BLICKS,
@@ -282,6 +283,25 @@ test("MusicXML defaults to rejecting polyphony but supports explicit voice selec
     importMusicXmlMonophonic(polyphonicMusicXml, { partIndex: 1, voice: "2" }).notes,
     [{ onset: 0, duration: quarter, pitch: 64 }],
   );
+});
+
+test("alternating voices and staves still require one non-empty lane", () => {
+  const alternating = polyphonicMusicXml.replace(/<backup>.*?<\/backup>/u, "");
+  const sameVoice = alternating.replace(
+    "<voice>2</voice><staff>1</staff>",
+    "<voice>1</voice><staff>2</staff>",
+  );
+  const ambiguous = { code: "INVALID_SCORE_SELECTION" };
+  assert.throws(() => importMusicXmlMonophonic(alternating, { staff: 1 }), ambiguous);
+  assert.throws(() => importMusicXmlMonophonic(sameVoice, { voice: "1" }), ambiguous);
+  assert.equal(importMusicXmlMonophonic(sameVoice, { staff: 2 }).notes[0]?.onset, quarter);
+  assert.equal(importMusicXmlMonophonic(alternating, { voice: "1" }).notes.length, 1);
+  const extraPart = (body: string) => leadMusicXml.replace("<part id=\"P1\">",
+    `<part id="P0"><measure><attributes><divisions>1</divisions></attributes>
+    <note>${body}<duration>1</duration></note></measure></part><part id="P1">`);
+  assert.equal(importMusicXmlMonophonic(extraPart("<rest/>")).selection.partIndex, 2);
+  assert.throws(() => importMusicXmlMonophonic(
+    extraPart("<pitch><step>D</step><octave>4</octave></pitch>")), ambiguous);
 });
 
 test("MusicXML partId-only selection locates a non-first part and explicit transposition is checked", () => {
@@ -566,6 +586,41 @@ test("local file API detects score type, enforces limits, and never parses .svp"
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("snapshot bytes cannot be edited through a view and changed files fail before parsing", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "snapshot-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "source.musicxml");
+  await writeFile(file, leadMusicXml);
+  const snapshot = await readLocalScoreSnapshot(file);
+  snapshot.bytes.fill(0);
+  const inspected = inspectScoreSnapshot(snapshot);
+  await writeFile(file, "<broken>");
+  assert.equal(importScoreSnapshotMonophonic(snapshot, {}, inspected.fileFingerprint).notes.length, 2);
+  await assert.rejects(importLocalScoreMonophonic(file, {}, {
+    expectedFileFingerprint: inspected.fileFingerprint,
+  }), { code: "SCORE_FILE_CHANGED" });
+});
+
+test("local score checks both link and actual target extensions", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "score-link-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "target.txt");
+  const link = path.join(dir, "lead.xml");
+  await writeFile(file, leadMusicXml);
+  try {
+    await symlink(file, link, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    return t.skip("File symlinks unavailable");
+  }
+  await assert.rejects(inspectLocalScore(link), { code: "UNSUPPORTED_SCORE_FORMAT" });
+  await rm(link);
+  const valid = path.join(dir, "target.musicxml");
+  await writeFile(valid, leadMusicXml);
+  await symlink(valid, link, "file");
+  assert.equal((await inspectLocalScore(link)).format, "musicxml");
 });
 
 test("snapshot imports reject structurally forged snapshot objects", () => {
