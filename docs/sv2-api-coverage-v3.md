@@ -585,6 +585,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
     {"class":"NestedObject","member":"method values","observed":"host methods are callable userdata, so type(method) is not \"function\"","handling":"capability probes check presence (~= nil) instead of type"}
   ],
   "actionGroups": {
+    "pendingHostReads": ["get_script_data"],
     "verifiedReads": ["convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [

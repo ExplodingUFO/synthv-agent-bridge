@@ -58,6 +58,7 @@ export const BRIDGE_ACTIONS = [
   "set_editor_view",
   "snap_position",
   "convert_editor_coordinates",
+  "get_script_data",
   "script_data",
   "get_track_mixer",
   "set_track_mixer",

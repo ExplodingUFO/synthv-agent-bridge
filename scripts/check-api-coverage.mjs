@@ -407,8 +407,14 @@ if (!Array.isArray(actionGroups.writes)) {
   errors.push("actionGroups.writes must be an array");
 }
 
-const classifiedActions = [...verifiedReads, ...verifiedUi];
-for (const action of verifiedReads) {
+const pendingHostReads = asStringArray(
+  actionGroups.pendingHostReads,
+  "actionGroups.pendingHostReads",
+  errors,
+);
+const reads = [...verifiedReads, ...pendingHostReads];
+const classifiedActions = [...reads, ...verifiedUi];
+for (const action of reads) {
   if (!liveByCategory.read?.has(action)) {
     errors.push(`classified read is not live: ${action}`);
   }

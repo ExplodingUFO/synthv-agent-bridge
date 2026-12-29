@@ -176,7 +176,29 @@ test(
       (await ui("playback", { operation: "pause" })).playheadSeconds,
       1.5,
     );
-    await ui("host_clipboard", { operation: "write", text: "测试" });
+    const clip = await ui("host_clipboard", { operation: "write", text: "测试" });
+    assert.equal(clip.verified, true);
+    assert.equal(clip.characterCount, 2);
+    assert.equal(clip.byteCount, 6);
+    const key = "synthv-agent-bridge.selection";
+    const data = { key, objectType: "project" };
+    const get = (args: Record<string, unknown>) =>
+      call("sv_query", { action: "get_script_data", args });
+    const meta = (args: Record<string, unknown>, error?: string) =>
+      call("sv_command", { action: "script_data", args }, error);
+    assert.equal((await get({ ...data, operation: "get" })).exists, false);
+    await meta({ ...data, operation: "set", value: { selected: 12 } });
+    assert.deepEqual((await get({ ...data, operation: "get" })).value, { selected: 12 });
+    assert.deepEqual((await get({ objectType: "project" })).keys, [key]);
+    await meta({ ...data, operation: "remove" });
+    await meta({ ...data, operation: "set", value: "文".repeat(6000) }, "METADATA_TOO_LARGE");
+    for (const reserved of ["synthv-agent-bridge.retakeIds", "other.private"]) {
+      await meta({ ...data, operation: "remove", key: reserved }, "INVALID_ARGUMENT");
+      await call("sv_query", { action: "get_script_data", args: {
+        ...data, operation: "get", key: reserved,
+      } }, "INVALID_ARGUMENT");
+    }
+    assert.equal(undo, 3);
     assert.equal(
       (await ui("host_clipboard", { operation: "read" })).text,
       "测试",

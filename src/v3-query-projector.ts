@@ -138,6 +138,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
     "rangeEnd",
   ]),
   sample_automation: queryPolicy("explicitBounded", ["positions"]),
+  get_script_data: queryPolicy("offsetPage", ["offset", "limit"], 64),
   get_track_mixer: queryPolicy("fixed"),
 };
 

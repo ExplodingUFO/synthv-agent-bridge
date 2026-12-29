@@ -2229,7 +2229,7 @@ call("set_editor_view",'{"view":"mainEditor","timeLeft":100,"timeRight":1000,"va
 call("snap_position",'{"view":"mainEditor","position":400000000}')
 call("convert_editor_coordinates",'{"view":"mainEditor","time":352800000,"value":60}')
 callWrite("script_data",'{"operation":"set","objectType":"project","key":"synthv-agent-bridge.test","value":{"ok":true}}')
-call("script_data",'{"operation":"get","objectType":"project","key":"synthv-agent-bridge.test"}')
+call("get_script_data",'{"operation":"get","objectType":"project","key":"synthv-agent-bridge.test"}')
 do
 local scriptDataSetUndoBefore=project.undo
 local scriptDataSetNoop=call(

@@ -705,7 +705,7 @@ function compatibleContextKinds(
   action: string,
   args: JsonRecord,
 ): readonly V3ContextTargetKind[] {
-  if (action === "script_data") {
+  if (action === "script_data" || action === "get_script_data") {
     return metadataTargetFor(args.objectType)?.kinds ?? [];
   }
   if (action === "set_selection") {
@@ -916,8 +916,8 @@ function expandContext(
     }
   }
 
-  if (action === "script_data") {
-    expandMetadata(result, context);
+  if (action === "script_data" || action === "get_script_data") {
+    if (action === "script_data" || context) expandMetadata(result, context);
     return result;
   }
   if (context) {
@@ -1380,7 +1380,7 @@ export function registerV3InternalAdapters(
           args = {
             ...args,
             include,
-            automationParameters: include?.includes("automation")
+            automationParameters: include?.includes("automation") || include?.includes("automationDefinitions")
               ? args.automationParameters
               : [],
             recommendationLimit: include?.includes("recommendations")

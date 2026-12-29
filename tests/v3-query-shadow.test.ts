@@ -195,6 +195,7 @@ const EXPECTED_QUERY_ACTIONS = [
   "get_pitch_controls",
   "get_automation",
   "sample_automation",
+  "get_script_data",
   "get_track_mixer",
 ] as const;
 

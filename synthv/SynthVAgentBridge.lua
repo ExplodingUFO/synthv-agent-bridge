@@ -3851,7 +3851,7 @@ local function resolveScriptDataObject(payload)
             groupUuid = group and group:getUUID() or JSON_NULL
         }
     elseif objectType == "note" or objectType == "retakes" then
-        local requireFingerprint = objectType == "note" or writing or isProvided(payload.fingerprint)
+        local requireFingerprint = writing or isProvided(payload.fingerprint)
         local project, _track, trackIndex, _reference, group, groupIndex, note, noteIndex, retakes =
             resolveRetakeNote(payload, requireFingerprint)
         return project, objectType == "retakes" and retakes or note, {
@@ -4002,9 +4002,12 @@ function handlers.host_clipboard(payload)
     elseif operation == "write" then
         local text = requireString(payload.text, "text", true)
         SV:setHostClipboard(text)
+        local observed = SV:getHostClipboard()
         return {
             operation = operation,
-            characterCount = #text
+            byteCount = #observed,
+            characterCount = utf8.len(observed) or JSON_NULL,
+            verified = observed == text
         }
     end
     raiseBridgeError("INVALID_ARGUMENT", "operation must be read or write")
@@ -11771,39 +11774,73 @@ function handlers.convert_editor_coordinates(payload)
     return result
 end
 
+function runtimeState.publicMetadataKey(key)
+    return key ~= RETAKE_IDS_KEY and key:sub(1, #SCRIPT_DATA_PREFIX) == SCRIPT_DATA_PREFIX
+end
+
+function runtimeState.metadataKey(payload)
+    local key = requireString(payload.key, "key", false)
+    if not runtimeState.publicMetadataKey(key) then
+        raiseBridgeError("INVALID_ARGUMENT", "Use a non-reserved key beginning with " .. SCRIPT_DATA_PREFIX)
+    end
+    return key
+end
+
+runtimeState.metadataBytes = 16 * 1024
+
+function handlers.get_script_data(payload)
+    payload = requireObject(payload, "payload")
+    local operation = requireString(payload.operation, "operation", false)
+    if operation ~= "list" and operation ~= "get" then
+        raiseBridgeError("INVALID_ARGUMENT", "Use list or get for a metadata read")
+    end
+    local _, object, locator = resolveScriptDataObject(payload)
+    locator.groupUuid = nil
+    local result = { operation = operation, objectType = payload.objectType, locator = locator }
+    if operation == "get" then
+        local key = runtimeState.metadataKey(payload)
+        result.exists = object:hasScriptData(key)
+        if result.exists then
+            result.value = sanitizeForJson(object:getScriptData(key))
+            result.byteCount = #json.encode(result.value)
+            if result.byteCount > runtimeState.metadataBytes then
+                raiseBridgeError("METADATA_TOO_LARGE", "Stored metadata exceeds the value budget")
+            end
+        end
+        return result
+    end
+    local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
+    local limit = optionalInteger(payload.limit, "limit", 1, 128, 64)
+    local keys = {}
+    for _, key in ipairs(object:getScriptDataKeys()) do
+        if runtimeState.publicMetadataKey(key) then keys[#keys + 1] = key end
+    end
+    table.sort(keys)
+    result.keys = json.array()
+    local bytes = 2
+    for i = offset + 1, math.min(#keys, offset + limit) do
+        bytes = bytes + #json.encode(keys[i]) + 1
+        if bytes > runtimeState.metadataBytes then
+            if #result.keys == 0 then
+                raiseBridgeError("METADATA_TOO_LARGE", "Stored metadata key exceeds the page budget")
+            end
+            break
+        end
+        result.keys[#result.keys + 1] = keys[i]
+    end
+    local nextOffset = offset + #result.keys
+    result.page = { offset = offset, returnedCount = #result.keys, totalCount = #keys,
+        hasMore = nextOffset < #keys, nextOffset = nextOffset < #keys and nextOffset or JSON_NULL }
+    return result
+end
+
 function handlers.script_data(payload)
     payload = requireObject(payload, "payload")
     local operation = requireString(payload.operation, "operation", false)
+    local key = runtimeState.metadataKey(payload)
     local project, object, locator = resolveScriptDataObject(payload)
-    local result = {
-        operation = operation,
-        objectType = payload.objectType,
-        locator = locator
-    }
-    if operation == "list" then
-        local keys = object:getScriptDataKeys()
-        local bridgeKeys = json.array()
-        for index = 1, #keys do
-            if keys[index]:sub(1, #SCRIPT_DATA_PREFIX) == SCRIPT_DATA_PREFIX then
-                bridgeKeys[#bridgeKeys + 1] = keys[index]
-            end
-        end
-        result.keys = bridgeKeys
-        return result
-    end
-
-    local key = requireString(payload.key, "key", false)
-    if key:sub(1, #SCRIPT_DATA_PREFIX) ~= SCRIPT_DATA_PREFIX then
-        raiseBridgeError(
-            "INVALID_ARGUMENT",
-            "Script-data keys must begin with " .. SCRIPT_DATA_PREFIX
-        )
-    end
-    if operation == "get" then
-        result.exists = object:hasScriptData(key)
-        result.value = sanitizeForJson(object:getScriptData(key))
-        return result
-    elseif operation == "set" then
+    local result = { operation = operation, objectType = payload.objectType, locator = locator }
+    if operation == "set" then
         if not isProvided(payload.value) then
             raiseBridgeError("INVALID_ARGUMENT", "value is required for operation=set")
         end
@@ -11815,6 +11852,9 @@ function handlers.script_data(payload)
             raiseBridgeError("INVALID_ARGUMENT", "value must be JSON-serializable", {
                 cause = tostring(encodeError)
             })
+        end
+        if #expectedEncoded > runtimeState.metadataBytes or #json.encode(key) + 3 > runtimeState.metadataBytes then
+            raiseBridgeError("METADATA_TOO_LARGE", "Metadata exceeds the JSON budget")
         end
         if object:hasScriptData(key) then
             local currentEncoded = nil
@@ -11877,7 +11917,7 @@ function handlers.script_data(payload)
         result.verified = true
         return result
     end
-    raiseBridgeError("INVALID_ARGUMENT", "operation must be list, get, set, or remove")
+    raiseBridgeError("INVALID_ARGUMENT", "operation must be set or remove")
 end
 
 function handlers.get_track_mixer(payload)

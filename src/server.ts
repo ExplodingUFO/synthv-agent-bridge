@@ -356,6 +356,32 @@ const groupTuningAutomationSchema = z
     },
   );
 
+const metadataTargetShape = {
+        objectType: z.enum([
+          "project",
+          "timeAxis",
+          "track",
+          "mixer",
+          "group",
+          "reference",
+          "note",
+          "retakes",
+          "automation",
+          "pitchControl",
+        ]),
+        key: z.string().min(1).optional(),
+        trackIndex: indexSchema.optional(),
+        trackFingerprint: fingerprintSchema.optional(),
+        groupIndex: indexSchema.optional(),
+        groupUuid: groupUuidSchema.optional(),
+        referenceFingerprint: fingerprintSchema.optional(),
+        noteIndex: indexSchema.optional(),
+        fingerprint: fingerprintSchema.optional(),
+        parameter: z.string().min(1).optional(),
+        expectedFingerprint: fingerprintSchema.optional(),
+        pitchControlIndex: indexSchema.optional(),
+};
+
 const libraryGroupLocatorShape = {
   libraryIndex: indexSchema.optional(),
   groupUuid: groupUuidSchema.optional(),
@@ -2493,37 +2519,32 @@ export function createServer(config: BridgeConfig): McpServer {
   );
 
   actions.define(
+    "get_script_data",
+    {
+      title: "Read SynthV Bridge Metadata",
+      description: "List or get local synthv-agent-bridge.* metadata. Internal Retake IDs are private. Keys are sorted and paged. Values are limited to 16 KiB of JSON.",
+      inputSchema: z.object({
+        ...metadataTargetShape,
+        operation: z.enum(["list", "get"]).default("list"),
+        offset: z.number().int().nonnegative().default(0),
+        limit: z.number().int().positive().max(128).default(64),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async (input) => client.send("get_script_data", input),
+  );
+
+  actions.define(
     "script_data",
     {
       title: "Use SynthV Bridge Metadata",
       description:
-        "Set or remove JSON metadata on a SynthV object. Keys are restricted to the synthv-agent-bridge namespace.",
+        "Set or remove JSON metadata on a SynthV object. Use synthv-agent-bridge.* keys except reserved retakeIds. Read with get_script_data. Values are limited to 16 KiB of JSON.",
       inputSchema: z.object({
         operation: z.enum(["set", "remove"]),
-        objectType: z.enum([
-          "project",
-          "timeAxis",
-          "track",
-          "mixer",
-          "group",
-          "reference",
-          "note",
-          "retakes",
-          "automation",
-          "pitchControl",
-        ]),
-        key: z.string().min(1).optional(),
+        ...metadataTargetShape,
+        key: z.string().min(1),
         value: z.unknown().optional(),
-        trackIndex: indexSchema.optional(),
-        trackFingerprint: fingerprintSchema.optional(),
-        groupIndex: indexSchema.optional(),
-        groupUuid: groupUuidSchema.optional(),
-        referenceFingerprint: fingerprintSchema.optional(),
-        noteIndex: indexSchema.optional(),
-        fingerprint: fingerprintSchema.optional(),
-        parameter: z.string().min(1).optional(),
-        expectedFingerprint: fingerprintSchema.optional(),
-        pitchControlIndex: indexSchema.optional(),
       }),
       annotations: {
         readOnlyHint: false,
