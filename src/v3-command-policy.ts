@@ -37,6 +37,7 @@ export type V3ExpectedEffectPolicy =
   | "observableStateOnly"
   | "notApplicable";
 export type V3PostconditionStrategy =
+  | "renderReadback"
   | "fileReadback"
   | "hostReadback"
   | "observedUiState"
@@ -297,6 +298,15 @@ export function contextRolesForAction(action: string) {
 }
 
 const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
+  render_audio: {
+    category: "edit",
+    targetAggregates: ["LocalAudioFiles", "UIState"],
+    contextKinds: [],
+    ownershipPolicies: ["newLocalFiles", "uiState"],
+    expectedEffectPolicy: "notApplicable",
+    postconditionStrategy: "renderReadback",
+    transactionEligibility: "notEligible",
+  },
   export_audio_window: {
     category: "edit",
     targetAggregates: ["LocalAudioFiles"],

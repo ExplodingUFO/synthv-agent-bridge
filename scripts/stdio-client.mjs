@@ -30,7 +30,7 @@ export async function openClient(traceEnabled) {
     stderr: "pipe",
   });
   const client = new Client(
-    { name: "synthv-agent-stage3", version: SERVER_VERSION },
+    { name: "synthv-agent-stdio", version: SERVER_VERSION },
     { capabilities: {} },
   );
   try {

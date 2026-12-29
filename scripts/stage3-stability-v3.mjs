@@ -4,7 +4,7 @@ import process from "node:process";
 import path from "node:path";
 import { getMaxListeners, setMaxListeners } from "node:events";
 
-import { openClient, parseToolPayload, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stage3-client.mjs";
+import { openClient, parseToolPayload, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stdio-client.mjs";
 
 import {
   STAGE3_VERIFIED_WRITE_ACTIONS,

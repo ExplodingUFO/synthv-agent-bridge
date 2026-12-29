@@ -7,6 +7,7 @@ export const STAGE3_QUERY_ACTIONS = [
   "compare_vocal_performance",
   "analyze_correlations",
   "analyze_parameter_sensitivity",
+  "plan_vocal_iteration",
   "get_time_axis",
   "convert_time",
   "list_tracks",

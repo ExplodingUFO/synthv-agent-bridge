@@ -586,7 +586,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
   ],
   "actionGroups": {
     "pendingHostReads": [],
-    "verifiedReads": ["detect_vocal_pitch", "analyze_correlations", "compare_vocal_performance", "analyze_parameter_sensitivity", "get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
+    "verifiedReads": ["plan_vocal_iteration", "detect_vocal_pitch", "analyze_correlations", "compare_vocal_performance", "analyze_parameter_sensitivity", "get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [
       {"action":"set_time_axis","aggregates":["ProjectTimeline"],"preflight":"fresh time-axis Guard and complete mark validation","postcondition":"hostReadback","automated":"policy, protocol and Fake Host","realHost":"verified"},
@@ -605,6 +605,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
       {"action":"copy_group_voice","aggregates":["GroupReference"],"preflight":"fresh source and target Group locators plus readable source Voice","postcondition":"hostReadback","automated":"voice-copy Fake Host matrix","realHost":"experimental"},
       {"action":"apply_group_tuning","aggregates":["GroupContent","GroupReference"],"preflight":"one complete Voice/note/Automation/Smart Pitch effect plan","postcondition":"hostReadback","automated":"aggregate Fake Host matrix","realHost":"verified"},
       {"action":"delete_group_reference","aggregates":["GroupReference"],"preflight":"fresh Reference Guard","postcondition":"hostReadback","automated":"policy and Fake Host","realHost":"verified"},
+      {"action":"render_audio","aggregates":["LocalAudioFiles","UIState"],"preflight":"stopped coherent project, panel identity and exclusive prefix","postcondition":"renderReadback","automated":"fresh file set and guarded driver invocation","realHost":"verified"},
       {"action":"export_audio_window","aggregates":["LocalAudioFiles"],"preflight":"rights and full WAV fingerprint per source","postcondition":"fileReadback","automated":"local WAV windows and exclusive file verification","realHost":"notApplicable"},
       {"action":"import_monophonic_score","aggregates":["GroupContent"],"preflight":"bounded local snapshot, rights confirmation and shared policy","postcondition":"hostReadback","automated":"score import contracts and Fake Host","realHost":"verified"},
       {"action":"add_notes","aggregates":["GroupContent"],"preflight":"complete bounded note plan and shared policy","postcondition":"hostReadback","automated":"note Fake Host matrix","realHost":"verified"},
@@ -645,6 +646,7 @@ the repository test suite.
 |---|---|---|
 | `convert_pitch` | fixed | Scalar conversion only |
 | `get_project_info` | fixed | Compact project/current-editor summary |
+| `plan_vocal_iteration` | explicit bounded | Up to 32 observations and 16 measured residuals |
 | `detect_vocal_pitch` | explicit bounded | Local WAV, up to 64 frames per detail page |
 | `compare_vocal_performance` | explicit bounded | Two local vocal windows, up to 64 matches per detail page |
 | `analyze_correlations` | explicit bounded | 2–8 aligned numeric series with up to 4,096 observations each |

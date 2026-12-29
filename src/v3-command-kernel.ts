@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readVerifiedEffect } from "./command-effect.js";
 import {
   BridgeProtocolError,
+  UnverifiedRenderError,
   toPublicError,
   type PublicError,
 } from "./errors.js";
@@ -397,12 +398,14 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
     !Array.isArray(publicError.details)
       ? (publicError.details as JsonRecord)
       : undefined;
+  const renderPending = error instanceof UnverifiedRenderError;
   const unknown = details?.outcomeUnknown === true;
   const interrupted =
     publicError.code === "BRIDGE_TIMEOUT" ||
     publicError.code === "BRIDGE_CANCELLED" ||
     publicError.code === "BRIDGE_BUSY";
-  if (interrupted && !details?.delivery) phase = "ipcQueued";
+  if (renderPending) phase = "renderReadback";
+  else if (interrupted && !details?.delivery) phase = "ipcQueued";
   const traceId = traceIdForCurrentOperation();
   const queryAgain =
     interrupted ||
@@ -416,15 +419,18 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
       ? null
       : details?.partialWritePossible === true ||
         details?.undoRequired === true,
-    undoRequired: unknown ? null : details?.undoRequired === true,
-    retry: unknown
-      ? "check_receipt_then_query"
-      : details?.undoRequired === true
-        ? "undo_once_then_query_again"
-        : queryAgain
-          ? "query_again"
-          : "correct_request",
-    ...(unknown
+    undoRequired:
+      unknown && !renderPending ? null : details?.undoRequired === true,
+    retry: renderPending
+      ? "inspect_render_outputs"
+      : unknown
+        ? "check_receipt_then_query"
+        : details?.undoRequired === true
+          ? "undo_once_then_query_again"
+          : queryAgain
+            ? "query_again"
+            : "correct_request",
+    ...(unknown && !renderPending
       ? {
           recovery: {
             tool: "sv_status",

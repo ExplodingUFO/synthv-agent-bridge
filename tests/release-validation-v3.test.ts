@@ -341,7 +341,7 @@ test("Stage 3 read runner stops on an oversized public Query response", async ()
 
 const script = (file: string) => import(pathToFileURL(path.resolve("scripts", file)).href);
 const evidence = await script("stage3-evidence.mjs");
-const validation = await script("stage3-client.mjs");
+const validation = await script("stdio-client.mjs");
 const driver = await script("stage3-write-undo-v3.mjs");
 
 test("validation launch uses one resolved IPC directory and forwards only runtime settings", () => {

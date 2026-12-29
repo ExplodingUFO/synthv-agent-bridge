@@ -430,6 +430,9 @@ export function registerV3Facade(
             return runtime.localCommand(input, input.preview, extra.signal);
           }
           await assertCoherentExecutor(runtime);
+          if (postconditionStrategy === "renderReadback") {
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
           if (
             input.expectedEffect === "mustChange" &&
             expectedEffectPolicy === "observableStateOnly"

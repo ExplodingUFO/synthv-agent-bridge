@@ -12,7 +12,7 @@ export interface RenderTarget {
   paths: string[];
 }
 
-interface RenderFile {
+export interface RenderFile {
   filePath: string;
   fileFingerprint: string;
   sampleRate: number;

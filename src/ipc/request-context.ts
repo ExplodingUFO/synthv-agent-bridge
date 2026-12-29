@@ -29,6 +29,14 @@ export function runWithIpcRequest<T>(
   return requests.run({ startedAtMs: Date.now(), signal }, operation);
 }
 
+/** Waiting for an external render has its own bounded deadline. Only the
+ * post-render read gets a new IPC clock. Keep the exact pin and cancel signal. */
+export function runRenderReadback<T>(read: () => T): T {
+  const request = requests.getStore();
+  if (!request) return read();
+  return requests.run({ ...request, startedAtMs: Date.now() }, read);
+}
+
 export function pinIpcSession(session: IpcSession): void {
   const request = requests.getStore();
   if (!request) return;

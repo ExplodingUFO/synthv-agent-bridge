@@ -5,7 +5,7 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { openClient, readToolPayload, bridgeBaseline } from "./stage3-client.mjs";
+import { openClient, readToolPayload, bridgeBaseline } from "./stdio-client.mjs";
 
 import {
   STAGE3_METADATA_TARGET,
@@ -182,6 +182,13 @@ function queryArguments(action, target, scoreFile, waveFile) {
           { name: "x", values: [1, 2, 3, 4] },
           { name: "y", values: [0, 1, 2, 3] },
         ],
+      };
+    case "plan_vocal_iteration":
+      return {
+        controls: { min: -2, max: 2, resolution: 1, maxStep: 1, probeStep: 1 },
+        maxTrials: 2,
+        goals: [{ metric: "error", tolerance: 1 }],
+        trials: [{ value: 0, metrics: { error: 2 } }],
       };
     case "analyze_parameter_sensitivity":
       return {

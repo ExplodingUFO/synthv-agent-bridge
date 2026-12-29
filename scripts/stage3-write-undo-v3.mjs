@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { openClient, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stage3-client.mjs";
+import { openClient, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stdio-client.mjs";
 
 import {
   STAGE3_METADATA_TARGET,

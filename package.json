@@ -28,7 +28,7 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "clean": "node scripts/clean.mjs",
-    "build": "npm run clean && node scripts/write-build-metadata.mjs && tsc -p tsconfig.json",
+    "build": "npm run clean && node scripts/write-build-metadata.mjs && tsc -p tsconfig.json && node scripts/build-render-driver.mjs",
     "dev": "node scripts/write-build-metadata.mjs && tsx src/cli.ts",
     "typecheck": "node scripts/write-build-metadata.mjs && tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node scripts/run-tests.mjs",

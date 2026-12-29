@@ -185,6 +185,7 @@ const EXPECTED_QUERY_ACTIONS = [
   "compare_vocal_performance",
   "analyze_correlations",
   "analyze_parameter_sensitivity",
+  "plan_vocal_iteration",
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",
