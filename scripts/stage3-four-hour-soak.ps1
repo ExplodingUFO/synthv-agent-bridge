@@ -225,7 +225,8 @@ try {
     }
     $initial = Invoke-JsonCommand "node" @(
         $writeDriver,
-        "--mode", "status",
+        "--mode", "checkpoint",
+        "--project-file", $ProjectFile,
         "--state-file", $StateFile
     )
     if ($null -ne $initial.pending -or [int]$initial.linkedCloneCount -ne 0) {
@@ -283,6 +284,9 @@ try {
                 if ([int]$reload.completedReloads -ne 1) {
                     throw "The recovered soak reload cycle did not complete."
                 }
+                $null = Invoke-JsonCommand "node" @(
+                    $writeDriver, "--mode", "after-reload", "--state-file", $StateFile
+                )
                 $reloadCount += 1
                 $reloaded = $true
             }
@@ -291,7 +295,9 @@ try {
                 timestamp = [DateTimeOffset]::UtcNow.ToString("o")
                 index = $completedWrites
                 action = $recoveredCompletion.action
+                writtenDigest = $recoveredCompletion.writtenDigest
                 restoredDigest = $recoveredCompletion.restoredDigest
+                manualReviewRequired = $recoveredCompletion.manualReviewRequired
                 undoVerified = $recoveredCompletion.undoVerified
                 readsCompleted = $readCount
                 reloadsCompleted = $reloadCount
@@ -354,6 +360,9 @@ try {
             if ([int]$reload.completedReloads -ne 1) {
                 throw "The soak reload cycle did not complete."
             }
+            $null = Invoke-JsonCommand "node" @(
+                $writeDriver, "--mode", "after-reload", "--state-file", $StateFile
+            )
             $reloadCount += 1
             $reloaded = $true
         }
@@ -363,7 +372,9 @@ try {
             timestamp = [DateTimeOffset]::UtcNow.ToString("o")
             index = $index
             action = $writeResult.action
+            writtenDigest = $writeResult.writtenDigest
             restoredDigest = $writeResult.restoredDigest
+            manualReviewRequired = $writeResult.manualReviewRequired
             undoVerified = $writeResult.undoVerified
             readsCompleted = $readCount
             reloadsCompleted = $reloadCount
@@ -396,7 +407,8 @@ try {
 
     $final = Invoke-JsonCommand "node" @(
         $writeDriver,
-        "--mode", "status",
+        "--mode", "checkpoint",
+        "--project-file", $ProjectFile,
         "--state-file", $StateFile
     )
     $expectedReadCount = $WriteCount * 17
@@ -410,7 +422,7 @@ try {
     if ([int]$final.linkedCloneCount -ne 0) {
         throw "The ordinary soak unexpectedly changed the linked-clone counter."
     }
-    if ([string]$final.preparedDigest -ne [string]$initial.preparedDigest) {
+    if ([string]$final.restoredDigest -ne [string]$initial.preparedDigest) {
         throw "The final soak digest differs from the prepared baseline digest."
     }
     if ($completedWrites -ne $WriteCount -or $readCount -ne $expectedReadCount) {
@@ -421,7 +433,7 @@ try {
     }
     $finishedAt = [DateTimeOffset]::UtcNow
     $result = [pscustomobject]@{
-        outcome = "passed"
+        outcome = if ($final.manualReviewCount -gt 0) { "manualReviewRequired" } else { "passed" }
         startedAt = $startedAt.ToString("o")
         deadline = $deadline.ToString("o")
         finishedAt = $finishedAt.ToString("o")
@@ -430,7 +442,8 @@ try {
         readsCompleted = $readCount
         reloadsCompleted = $reloadCount
         preparedDigest = $final.preparedDigest
-        restoredDigest = $final.preparedDigest
+        restoredDigest = $final.restoredDigest
+        manualReviewCount = $final.manualReviewCount
         pending = $final.pending
         resumed = [bool]$Resume
         logFile = $LogFile

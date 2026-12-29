@@ -4,8 +4,7 @@ import process from "node:process";
 import path from "node:path";
 import { getMaxListeners, setMaxListeners } from "node:events";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { openClient, parseToolPayload, requireSuccess, bridgeBaseline, assertStableBaseline } from "./stage3-client.mjs";
 
 import {
   STAGE3_VERIFIED_WRITE_ACTIONS,
@@ -131,8 +130,8 @@ function planFor(mode, count) {
         return [entry, {
           disabledActionRepetitions: repetitions,
           disabledActions: 7,
-          dependentTransactionPatterns: 2,
-          dependentTransactionRepetitions: transactionRepetitions,
+          evidenceScope: "publicRejectionOnly",
+          disabledTransactionAttempts: transactionRepetitions * 2,
           expectedFailClosedCalls:
             repetitions * 6 + transactionRepetitions * 2,
         }];
@@ -159,106 +158,6 @@ function writeUndoPlan() {
     ordinaryWriteUndoCycles: 200,
     requiresVisibleSynthVUndo: true,
   };
-}
-
-function childEnvironment(traceEnabled) {
-  const environment = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string") {
-      environment[key] = value;
-    }
-  }
-  if (traceEnabled !== undefined) {
-    environment.SYNTHV_AGENT_TRACE_ENABLED = traceEnabled ? "1" : "0";
-  }
-  return environment;
-}
-
-async function openClient(traceEnabled) {
-  const transport = new StdioClientTransport({
-    args: ["dist/src/cli.js"],
-    command: process.execPath,
-    cwd: process.cwd(),
-    env: childEnvironment(traceEnabled),
-    stderr: "pipe",
-  });
-  const client = new Client(
-    { name: "synthv-agent-stage3-stability", version: "0.3.2" },
-    { capabilities: {} },
-  );
-  await client.connect(transport);
-  return { client, transport };
-}
-
-function parseToolPayload(result, toolName) {
-  const content = result.content?.find(
-    (entry) => entry.type === "text" && typeof entry.text === "string",
-  );
-  if (content?.type !== "text") {
-    throw new Error(`${toolName} returned no JSON text.`);
-  }
-  try {
-    return { isError: result.isError === true, payload: JSON.parse(content.text) };
-  } catch {
-    throw new Error(`${toolName} returned invalid JSON.`);
-  }
-}
-
-function requireSuccess(result, toolName) {
-  const parsed = parseToolPayload(result, toolName);
-  if (
-    parsed.isError ||
-    parsed.payload?.outcome === "failed" ||
-    parsed.payload?.error !== undefined
-  ) {
-    const code = parsed.payload?.error?.code ?? "UNKNOWN";
-    throw new Error(`${toolName} failed with ${String(code)}.`);
-  }
-  return parsed.payload;
-}
-
-function normalizeProjectFile(value) {
-  return path.resolve(value).toLocaleLowerCase("en-US");
-}
-
-async function bridgeBaseline(client, expectedProjectFile) {
-  const payload = requireSuccess(
-    await client.callTool({ name: "sv_status", arguments: { operation: "bridge" } }),
-    "sv_status",
-  );
-  if (
-    payload?.connected !== true ||
-    payload?.fresh !== true ||
-    payload?.coherence?.state !== "matched" ||
-    payload?.coherence?.writesAllowed !== true ||
-    typeof payload?.status?.projectFile !== "string" ||
-    typeof payload?.status?.sessionToken !== "string" ||
-    typeof payload?.status?.executorBuildId !== "string"
-  ) {
-    throw new Error("Bridge baseline is not connected, fresh, coherent, and write-enabled.");
-  }
-  if (
-    normalizeProjectFile(payload.status.projectFile) !==
-    normalizeProjectFile(expectedProjectFile)
-  ) {
-    throw new Error("Active SynthV project does not match --project-file.");
-  }
-  return {
-    executorBuildId: payload.status.executorBuildId,
-    projectFile: payload.status.projectFile,
-    sessionToken: payload.status.sessionToken,
-  };
-}
-
-function assertStableBaseline(expected, actual, includeSession = true) {
-  for (const field of ["executorBuildId", "projectFile"]) {
-    if (expected[field] !== actual[field]) {
-      throw new Error(`Stage 3 baseline changed: ${field}`);
-    }
-  }
-  if (includeSession && expected.sessionToken !== actual.sessionToken) {
-    throw new Error("Stage 3 baseline changed: sessionToken");
-  }
 }
 
 function percentile(values, fraction) {
@@ -397,6 +296,13 @@ async function runReload(options) {
           `A pre-reload Context was not invalidated before mutation; received ${String(invalidationCode)}.`,
         );
       }
+      const reread = await mixerQuery(client, options.trackIndex, "readOnly");
+      for (const key of ["gainDecibel", "pan", "muted", "solo"]) {
+        if (reread.payload[key] !== mixer.payload[key]) {
+          throw new Error(`Reload changed the observed mixer field ${key}.`);
+        }
+      }
+      assertStableBaseline(reloaded, await bridgeBaseline(client, options.projectFile));
       invalidationCodes[invalidationCode] =
         (invalidationCodes[invalidationCode] ?? 0) + 1;
       durations.push(performance.now() - startedAt);
@@ -435,14 +341,13 @@ function experimentalScenarios(repetitions, transactionRepetitions) {
       scenarios.push({ action, args, kind: "disabledAction" });
     }
   }
-  for (const kind of ["wouldSucceed", "dependentPreflightFailure"]) {
-    for (let iteration = 0; iteration < transactionRepetitions; iteration += 1) {
-      scenarios.push({
-        action: "apply_transaction",
-        args: { summary: `redacted-${kind}`, steps: [] },
-        kind,
-      });
-    }
+  // These requests only test the public disabled gate. No transaction is executed.
+  for (let iteration = 0; iteration < transactionRepetitions * 2; iteration += 1) {
+    scenarios.push({
+      action: "apply_transaction",
+      args: { summary: "disabled transaction probe", steps: [] },
+      kind: "disabledAction",
+    });
   }
   return scenarios;
 }
@@ -494,7 +399,7 @@ async function runExperimental(options) {
           : "developmentSmoke",
       mode: "experimental",
       projectDataIncluded: false,
-      unexpectedWrites: 0,
+      evidenceScope: "publicRejectionOnly",
     };
   } finally {
     await client.close().catch(() => undefined);

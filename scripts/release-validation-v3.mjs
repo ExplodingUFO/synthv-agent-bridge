@@ -5,8 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { openClient, readToolPayload, bridgeBaseline } from "./stage3-client.mjs";
 
 import {
   STAGE3_QUERY_ACTIONS,
@@ -212,60 +211,6 @@ function queryArguments(action, target, scoreFile) {
   }
 }
 
-function readToolPayload(result, toolName) {
-  const text = result.content?.find(
-    (entry) => entry.type === "text" && typeof entry.text === "string",
-  );
-  if (text?.type !== "text") {
-    throw new Error(`${toolName} returned no JSON text.`);
-  }
-  let payload;
-  try {
-    payload = JSON.parse(text.text);
-  } catch {
-    throw new Error(`${toolName} returned invalid JSON.`);
-  }
-  if (
-    result.isError === true ||
-    payload?.outcome === "failed" ||
-    payload?.error !== undefined
-  ) {
-    const code = payload?.error?.code ?? "UNKNOWN";
-    throw new Error(`${toolName} failed with ${String(code)}.`);
-  }
-  return { payload, text: text.text };
-}
-
-function readBridgeBaseline(payload, expectedProjectFile) {
-  if (
-    payload?.connected !== true ||
-    payload?.fresh !== true ||
-    payload?.coherence?.state !== "matched" ||
-    payload?.coherence?.writesAllowed !== true
-  ) {
-    throw new Error("Bridge baseline is not connected, fresh, coherent, and write-enabled.");
-  }
-  const status = payload.status;
-  if (
-    typeof status?.projectFile !== "string" ||
-    typeof status?.sessionToken !== "string" ||
-    typeof status?.executorBuildId !== "string"
-  ) {
-    throw new Error("Bridge baseline is missing project, Session, or executor identity.");
-  }
-  if (
-    path.resolve(status.projectFile).toLocaleLowerCase("en-US") !==
-    path.resolve(expectedProjectFile).toLocaleLowerCase("en-US")
-  ) {
-    throw new Error("Active SynthV project does not match --project-file.");
-  }
-  return {
-    executorBuildId: status.executorBuildId,
-    projectFile: status.projectFile,
-    sessionToken: status.sessionToken,
-  };
-}
-
 function percentile(values, fraction) {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((left, right) => left - right);
@@ -278,29 +223,11 @@ async function runLive(options) {
   );
   const scoreFile = path.join(temporaryDirectory, "probe.musicxml");
   await writeFile(scoreFile, SYNTHETIC_SCORE, "utf8");
-  const transport = new StdioClientTransport({
-    args: ["dist/src/cli.js"],
-    command: process.execPath,
-    cwd: process.cwd(),
-    stderr: "pipe",
-  });
-  const client = new Client(
-    { name: "synthv-agent-release-validation", version: "0.3.2" },
-    { capabilities: {} },
-  );
+  let client;
   const durations = [];
   try {
-    await client.connect(transport);
-    const probeBaseline = async () => {
-      const result = await client.callTool({
-        arguments: { operation: "bridge" },
-        name: "sv_status",
-      });
-      return readBridgeBaseline(
-        readToolPayload(result, "sv_status").payload,
-        options.projectFile,
-      );
-    };
+    ({ client } = await openClient());
+    const probeBaseline = () => bridgeBaseline(client, options.projectFile);
     const baseline = await probeBaseline();
     const target = {
       groupIndex: options.groupIndex,
@@ -350,7 +277,7 @@ async function runLive(options) {
       },
     };
   } finally {
-    await client.close().catch(() => undefined);
+    await client?.close().catch(() => undefined);
     await rm(temporaryDirectory, { force: true, recursive: true });
   }
 }
