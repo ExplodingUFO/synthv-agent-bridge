@@ -1,3 +1,4 @@
+import { SessionAccess } from "./access-policy.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { SERVER_NAME, SERVER_VERSION, type BridgeConfig } from "./config.js";
@@ -15,7 +16,7 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       name: SERVER_NAME,
       version: SERVER_VERSION,
-      websiteUrl: "https://github.com/zhoupengjie/synthv-agent-bridge",
+      websiteUrl: "https://github.com/SynthVCopilot/synthv-agent-bridge",
     },
     {
       instructions:
@@ -23,8 +24,10 @@ export function createServer(config: BridgeConfig): McpServer {
     },
   );
   const definitions = createActionDefinitions({ client, sidebar, guardTokens });
+  const access = new SessionAccess(definitions, config.policy);
   sidebar.start();
   server.server.onclose = () => {
+    access.stopWrites();
     void sidebar.stop();
   };
   const closeServer = server.close.bind(server);
@@ -33,6 +36,7 @@ export function createServer(config: BridgeConfig): McpServer {
     if (closePromise !== null) {
       return closePromise;
     }
+    access.stopWrites();
     const transportClose = Promise.resolve().then(closeServer);
     const sidebarClose = sidebar.stop();
     closePromise = (async () => {
@@ -54,6 +58,7 @@ export function createServer(config: BridgeConfig): McpServer {
     server.registerTool.bind(server),
     definitions,
     guardTokens,
+    access,
     async () => (await client.getStatus()).status?.sessionToken,
     async () => sidebar.getRuntimeBuildIdentity(),
   );

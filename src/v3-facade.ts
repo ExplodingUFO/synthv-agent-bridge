@@ -1,3 +1,4 @@
+import type { SessionAccess } from "./access-policy.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -109,6 +110,7 @@ function activeSession(root: JsonRecord): string | undefined {
 function withBuildIdentity(
   value: unknown,
   sidebar: SidebarBuildIdentity,
+  access: SessionAccess,
 ): JsonRecord {
   const root = asRecord(value, "status result");
   const executorBuildId = executorBuildIdFromStatus(root);
@@ -117,6 +119,7 @@ function withBuildIdentity(
     traceId: traceIdForCurrentOperation(),
     ...root,
     build: BUILD_IDENTITY,
+    access: access.describe(),
     coherence: {
       state:
         executorBuildId === undefined
@@ -128,7 +131,7 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed: executorMatched && activeSession(root) !== undefined,
+      writesAllowed: access.writesAllowed && executorMatched && activeSession(root) !== undefined,
     },
   };
 }
@@ -225,12 +228,13 @@ export function registerV3Facade(
   registerTool: RegisterTool,
   definitions: ActionToolDefinitions,
   guardTokens: GuardTokenStore,
+  access: SessionAccess,
   getSessionToken?: () => Promise<string | undefined>,
   getSidebarBuildIdentity: () => Promise<SidebarBuildIdentity> = async () => ({
     state: "absent",
   }),
 ): void {
-  const runtime = createV3Runtime(definitions, guardTokens, getSessionToken);
+  const runtime = createV3Runtime(definitions, guardTokens, access, getSessionToken);
   const argsSchema = z.record(z.string(), z.unknown()).default({});
   const actionSchema = z
     .string()
@@ -244,10 +248,10 @@ export function registerV3Facade(
     {
       title: "SynthV Status",
       description:
-        "Read bridge, host and build status, ping, reload, inspect diagnostics, or check a recent command receipt by traceId before retrying.",
+        "Read bridge, host and build status, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes until MCP restart.",
       inputSchema: {
         operation: z
-          .enum(["bridge", "host", "ping", "reload", "diagnostics", "receipt"])
+          .enum(["bridge", "host", "ping", "reload", "diagnostics", "receipt", "stopWrites"])
           .default("bridge"),
         level: z.enum(["support", "debug"]).default("support"),
         traceId: z.string().min(8).max(64).optional(),
@@ -261,6 +265,10 @@ export function registerV3Facade(
     },
     (input, extra) =>
       runRequest(extra.signal, "freshRead", async () => {
+        if (input.operation === "stopWrites") {
+          access.stopWrites();
+          return { access: access.describe() };
+        }
         if (input.operation === "diagnostics") {
           return {
             build: BUILD_IDENTITY,
@@ -294,7 +302,7 @@ export function registerV3Facade(
             "PROTOCOL_MISMATCH",
           );
         }
-        return withBuildIdentity(root, await getSidebarBuildIdentity());
+        return withBuildIdentity(root, await getSidebarBuildIdentity(), access);
       }),
   );
 
@@ -306,6 +314,7 @@ export function registerV3Facade(
         "List compact v3 query/command capabilities, or pass action to return one just-in-time action schema.",
       inputSchema: {
         action: actionSchema.optional(),
+        contextId: contextIdSchema.describe("Inspect a handle’s mode, target and guard coverage."),
       },
       annotations: {
         readOnlyHint: true,
@@ -314,7 +323,7 @@ export function registerV3Facade(
     },
     (input, extra) =>
       runRequest(extra.signal, "accepted", () =>
-        runtime.describe(input.action),
+        runtime.describe(input.action, input.contextId),
       ),
   );
 
@@ -383,7 +392,7 @@ export function registerV3Facade(
     },
     (input, extra) =>
       runRequest(
-        extra.signal,
+        input.preview ? extra.signal : AbortSignal.any([extra.signal, access.signal]),
         input.preview ? "preflighted" : "verified",
         async () => {
           if (

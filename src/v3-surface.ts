@@ -1,3 +1,4 @@
+import type { SessionAccess } from "./access-policy.js";
 import { previewCommand, previewResult } from "./command-preview.js";
 import { countOnly, fitListWindow } from "./query-window.js";
 import {
@@ -1284,6 +1285,7 @@ interface QueryRequest extends ActionRequest {
 export function createV3Runtime(
   definitions: ActionToolDefinitions,
   guardTokens: GuardTokenStore,
+  access: SessionAccess,
   getSessionToken?: () => Promise<string | undefined>,
 ) {
   const contexts = new V3ContextStore();
@@ -1293,6 +1295,7 @@ export function createV3Runtime(
   ): V3SessionChange | undefined => {
     const change = sessionTracker.observe(sessionToken);
     if (change !== undefined) {
+      access.sessionChanged();
       contexts.clear();
       guardTokens.clear();
     }
@@ -1348,6 +1351,7 @@ export function createV3Runtime(
   });
 
   async function status(operation: keyof typeof STATUS_OPERATIONS) {
+    if (operation === "reload") access.check(STATUS_OPERATIONS[operation]);
     const reloadPreviousSessionToken =
       operation === "reload" && getSessionToken !== undefined
         ? await getSessionToken()
@@ -1394,15 +1398,32 @@ export function createV3Runtime(
     return root;
   }
 
-  async function describe(action?: string) {
-    if (action === undefined) return catalog(definitions);
-    const tool = definitions.get(action);
-    if (!tool)
-      throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
-    return { actions: [describeActionTool(action, tool)] };
+  async function describe(action?: string, contextId?: string) {
+    const response: JsonRecord = {};
+    if (action) {
+      const tool = definitions.get(action);
+      if (!tool) throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
+      response.actions = [{ ...describeActionTool(action, tool), allowedByClient: access.allows(action) }];
+    }
+    if (contextId) {
+      const {sessionChange} = await observeSession();
+      if (sessionChange) throw sessionChangedError(sessionChange);
+      const entry = contexts.resolve(contextId);
+      response.context = {
+        mode: entry.mode, source: entry.sourceAction, kind: entry.targetKind,
+        trackIndex: entry.trackIndex, groupIndex: entry.groupIndex, libraryIndex: entry.libraryIndex,
+        referenceCount: entry.referenceCount,
+        notes: entry.noteFingerprints.size, pitchControls: entry.pitchControlFingerprints.size,
+        parameters: [...entry.automationFingerprints.keys()],
+        ranges: entry.automationRanges, sampledPositions: entry.sampledPositions?.size,
+      };
+    }
+    if (!action && !contextId) return { ...catalog(definitions), access: access.describe() };
+    return response;
   }
 
   async function query(input: QueryRequest) {
+    access.check(input.action);
     assertActionCategory(definitions, input.action, "read");
     const { sessionChange, verifiedSession } = await observeSession();
     if (sessionChange !== undefined && input.contextId !== undefined) {
@@ -1512,6 +1533,7 @@ export function createV3Runtime(
     preview: boolean,
   ) {
     const { action } = input;
+    access.check(action);
     assertActionCategory(definitions, action, category);
     assertV3CapabilityEnabled(action, input.args);
     if (preview && category === "transaction") {
@@ -1539,13 +1561,21 @@ export function createV3Runtime(
       args.responseMode = preview ? "full" : "compact";
     }
     const invoke = () => invokeActionTool(definitions, action, args);
-    const result = await (preview ? previewCommand(invoke) : invoke());
-    const session = verifiedSession(await getSessionToken?.());
-    if (preview) return previewResult(action, result);
-    return minimalWriteResult(action, result, contexts, guardTokens, session);
+    if (preview) {
+      const result = await previewCommand(invoke);
+      verifiedSession(await getSessionToken?.());
+      return previewResult(action, result);
+    }
+    const context = input.contextId ? contexts.resolve(input.contextId, "writeIntent") : undefined;
+    return access.write(action, args, context, async () => {
+      const result = await invoke();
+      const session = verifiedSession(await getSessionToken?.());
+      return minimalWriteResult(action, result, contexts, guardTokens, session);
+    });
   }
 
   async function ui(input: ActionRequest) {
+    access.check(input.action);
     assertActionCategory(definitions, input.action, "ui");
     const { sessionChange, verifiedSession } = await observeSession();
     if (sessionChange !== undefined && input.contextId !== undefined) {

@@ -1,3 +1,4 @@
+import { parseAccessPolicy, type AccessPolicy } from "./access-policy.js";
 import os from "node:os";
 import path from "node:path";
 
@@ -21,6 +22,7 @@ export interface BridgePaths {
 }
 
 export interface BridgeConfig {
+  readonly policy?: AccessPolicy;
   readonly paths: BridgePaths;
   readonly timeoutMs: number;
   readonly pollIntervalMs: number;
@@ -91,7 +93,9 @@ export function loadConfig(
     );
   }
 
+  const policy = parseAccessPolicy(env.SYNTHV_AGENT_BRIDGE_POLICY);
   return {
+    ...(policy ? { policy } : {}),
     paths: {
       directory,
       requestFile: `${prefix}.request.json`,

@@ -30,9 +30,10 @@ async function publish(file: string, value: unknown) {
   return Buffer.byteLength(raw);
 }
 
-async function fixture(t: TestContext, timeout = 1500) {
+async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "sv-ipc-"));
   const config = loadConfig({
+    ...(policy ? { SYNTHV_AGENT_BRIDGE_POLICY: JSON.stringify(policy) } : {}),
     SYNTHV_AGENT_BRIDGE_DIR: directory,
     SYNTHV_AGENT_BRIDGE_POLL_MS: "3",
     SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: String(timeout),
@@ -355,4 +356,76 @@ test("Lua refuses an old session before resolving or mutating the project", asyn
   const response = JSON.parse(result.stdout);
   assert.equal(response.e.code, "SYNTHV_SESSION_CHANGED");
   assert.equal(response.e.details.undoRequired, false);
+});
+
+test("local permissions bind destinations, limit concurrent commands and allow preview with no budget", async (t) => {
+  const f = await fixture(t, 2000, {
+    actions: ["list_tracks", "set_track_mixer"], maxWrites: 1, writeTargets: [{ trackIndex: 1 }],
+  });
+  assert.equal(code(await f.add()), "ACCESS_DENIED");
+  assert.equal(code(await f.call("sv_ui", { action: "host_clipboard", args: { operation: "read" } })), "ACCESS_DENIED");
+  assert.equal(code(await f.call("sv_status", { operation: "reload" })), "ACCESS_DENIED");
+  const reading = f.query();
+  await f.reply(await f.claim(), { tracks: [
+    ...tracks.tracks, { trackIndex: 2, trackFingerprint: "other" },
+  ] });
+  const result = (await reading).tracks as Json[];
+  const id = result[0]!.contextId;
+  const summary = await f.call("sv_describe", { contextId: id });
+  assert.equal((summary.context as Json).trackIndex, 1);
+  assert.doesNotMatch(JSON.stringify(summary), /private-fingerprint/);
+  const command = (contextId = id, preview = false) => f.call("sv_command", {
+    action: "set_track_mixer", args: { muted: true }, contextId, preview,
+  });
+  assert.equal(code(await command(result[1]!.contextId)), "ACCESS_DENIED");
+  const noop = command();
+  await f.reply(await f.claim(), { changedCount: 0, verified: true, undoRecordCount: 0 });
+  assert.equal((await noop).outcome, "alreadySatisfied");
+  const busy = command();
+  const req = await f.claim();
+  assert.equal(code(await command()), "ACCESS_DENIED");
+  await f.reply(req, changed);
+  assert.equal((await busy).outcome, "changed");
+  assert.equal(code(await command()), "ACCESS_DENIED");
+  const status = await f.call("sv_status", {});
+  assert.equal((status.access as Json).remainingWrites, 0);
+  assert.equal((status.coherence as Json).writesAllowed, false);
+  const plan = command(id, true);
+  const preview = await f.claim();
+  assert.equal(preview.payload._preview, true);
+  await f.reply(preview, { preview: true, wouldChange: true, undoRecordCount: 0 });
+  assert.equal((await plan).outcome, "preview");
+});
+
+test("stopWrites cancels a queued command and leaves the read channel available", async (t) => {
+  const f = await fixture(t);
+  const read = f.query();
+  const first = await f.claim();
+  const queued = f.add();
+  await delay(35);
+  const stopped = await f.call("sv_status", { operation: "stopWrites" });
+  assert.equal((stopped.access as Json).stopped, true);
+  const rejected = await queued;
+  assert.equal(code(rejected), "BRIDGE_CANCELLED");
+  await f.reply(first, tracks);
+  assert.ok((await read).tracks);
+  assert.equal(code(await f.add()), "ACCESS_DENIED");
+  await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
+});
+
+test("local configuration cannot silently broaden access or follow a different session", async (t) => {
+  assert.throws(() => loadConfig({ SYNTHV_AGENT_BRIDGE_POLICY: '{"maxWrite":1}' }), /POLICY/);
+  const f = await fixture(t, 1500, { maxWrites: 3 });
+  await f.call("sv_status", {});
+  await f.status("B");
+  assert.equal(code(await f.add()), "SYNTHV_SESSION_CHANGED");
+  assert.equal(code(await f.add()), "ACCESS_DENIED");
+  await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
+});
+
+test("write duration expires without a round trip to the editor", async (t) => {
+  const f = await fixture(t, 1500, { writeDurationMs: 15 });
+  await delay(25);
+  assert.equal(code(await f.add()), "ACCESS_DENIED");
+  await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
 });
