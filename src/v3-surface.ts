@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { type JsonRecord, asRecord, optionalString } from "./records.js";
 import { addNestedContexts } from "./context-capture.js";
 import {
@@ -280,7 +281,25 @@ export function createV3Runtime(
       const { sessionChange } = await observeSession();
       if (sessionChange) throw sessionChangedError(sessionChange);
       const entry = contexts.resolve(contextId);
+      // Stable only within this session. Useful to detect a substituted track
+      // or group between trial reads. This digest never authorizes a write.
+      const identity = entry.groupUuid ?? entry.trackFingerprint;
+      const targetId =
+        identity && entry.sessionToken
+          ? createHash("sha256")
+              .update(
+                JSON.stringify([
+                  entry.sessionToken,
+                  entry.targetKind,
+                  entry.trackIndex,
+                  entry.groupIndex,
+                  identity,
+                ]),
+              )
+              .digest("hex")
+          : undefined;
       response.context = {
+        ...(targetId ? { targetId } : {}),
         mode: entry.mode,
         source: entry.sourceAction,
         kind: entry.targetKind,

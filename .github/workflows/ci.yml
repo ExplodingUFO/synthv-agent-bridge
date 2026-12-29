@@ -87,6 +87,13 @@ jobs:
           for file in SynthVAgentBridge.lua StopSynthVAgentBridge.lua SynthVAgentSidebar.lua; do
             test -s "$target/SynthV Agent Bridge/$file"
           done
+      - name: Check the macOS native helper build
+        if: runner.os == 'macOS'
+        run: test -x dist/native/render-macos
+      - name: Test silent rendering and tuning without a live host
+        run: >-
+          node --test dist/tests/render-windows.test.js dist/tests/render-command.test.js
+          dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
       - name: Test configuration and installer behavior
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
 
