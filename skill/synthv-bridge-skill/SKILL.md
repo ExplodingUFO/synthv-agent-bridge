@@ -160,8 +160,9 @@ depends on these:
 
 ## 9. Audio-capable hosts
 
-Render authorized WAV stems in SynthV before silent analysis and again after
-edits. Pass an absolute local path, `rightsConfirmed: true`, project seconds
+Render authorized WAV stems before silent analysis and again after edits.
+Use `sv_command` → `render_audio` with the stopped project and prepared Render
+panel, or have a desktop operator export. Pass an absolute local path, `rightsConfirmed: true`, project seconds
 and the file origin (`fileStartSeconds`) to `sv_query` → `analyze_audio_window`.
 For `sv_command` → `export_audio_window`, preview the same window with one
 fingerprint per source, then apply to create a new local folder. Neither

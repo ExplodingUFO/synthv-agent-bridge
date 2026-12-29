@@ -6,17 +6,23 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
 that lets any stdio MCP host read and edit the project open in **Synthesizer V
 Studio 2 Pro**.
 
-- Works through SynthV's public Lua scripting API. It never parses or rewrites
+- Uses SynthV's public Lua scripting API for project edits. It never parses or rewrites
   `.svp` files.
 - Stays local. It opens no network port and calls no AI API.
 - Checks the target before each project write, opens one SynthV Undo record
   for the change and reports what the host can verify.
 
-**Silent audio analysis.** Render WAV files in SynthV's Render panel first.
-`analyze_audio_window` measures levels, spectral peaks and optional FFT bins.
-`export_audio_window` saves the same time range across up to eight local stems.
-Neither action plays audio. Render again after editing. See the
-[action reference](docs/actions.md) and [timing and rights](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts).
+**Silent rendering and tuning.** Stop playback, open the Render panel and select
+the destination and WAV outputs. `render_audio` uses macOS Accessibility or
+experimental Windows UI Automation. It exports all selected tracks and mixes.
+Use `export_audio_window` to cut up to eight stems and `analyze_audio_window`
+to inspect levels, peaks and FFT bins without playback.
+
+Copy the [example plan](docs/tune.example.json), set local paths, target, bounds
+and goals, and confirm audio rights. Preview with `npm run tune -- --config plan.json`.
+Add `--apply` to measure, adjust one control, re-render and keep the best verified
+value. Add `--restore` as well to return to the original value. Each edit has
+its own Undo record. See the [action reference](docs/actions.md#silent-tuning).
 
 **Vocal comparison.** On authorized isolated vocals, use `detect_vocal_pitch`
 for F0 and periodic modulation, then `compare_vocal_performance` for timing,
@@ -27,8 +33,8 @@ dynamics and pitch after transposition. Inspect sampled curves with
 
 ## Status
 
-**v0.5.0 candidate · protocol v3.** Real-host acceptance for this update is
-pending. Rebuild the server, install and reload the matching Lua scripts, and
+**v0.5.0 candidate · protocol v3.** Silent tuning was tested on macOS with
+SynthV Studio 2 Pro 2.3.1. Windows UIA still needs real-host validation. Rebuild the server, install and reload the matching Lua scripts, and
 reconnect the MCP client. Test writes on a saved working copy.
 
 ## What it can do
@@ -169,7 +175,7 @@ not need it.
 
 ## Using the tools
 
-The six MCP tools provide a catalog of 72 actions, including disabled actions.
+The six MCP tools provide a catalog of 74 actions, including disabled actions.
 Use `sv_describe` to check availability, input schemas and required guards.
 
 | Tool | Purpose |
@@ -177,7 +183,7 @@ Use `sv_describe` to check availability, input schemas and required guards.
 | `sv_status` | Check connection and builds. Use `host` for edit limits, `receipt` with a `traceId` for outcomes and `stopWrites` to stop further project writes and audio exports in this process. |
 | `sv_describe` | Inspect the catalog, an action schema or the target and guard coverage of a `contextId`. |
 | `sv_query` | Read project state, phrases and metadata. Select note columns with `noteFields`. |
-| `sv_command` | Preview and apply guarded project edits with one Undo record or export local WAV clips with no project Undo. |
+| `sv_command` | Preview and apply guarded project edits with one Undo record or render and cut local WAVs with no project Undo. |
 | `sv_ui` | Selection, viewport, clipboard, dialogs, snapping, coordinates and playback. |
 | `sv_review` | Optional side-panel status. |
 

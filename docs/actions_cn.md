@@ -54,6 +54,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `compare_vocal_performance` | 用 `reference` 和 `candidate` 分别指定含绝对路径和起止时间的片段。选择 `timeline` 原时间轴、`lag` 固定延迟或 `elastic` 局部对齐。差值方向为候选减参考。先检查有效配对数，再看移调前后误差、音高与力度相关性。 |
 | `analyze_correlations` | 传 2–8 组等长、同间隔 `series`，每组含 `name` 和 `values`。支持 Pearson 和 Spearman。正的 `lag` 表示第二组较晚，单位为采样步。缺失值用 `null`。 |
 | `analyze_parameter_sensitivity` | 指定单一 `parameter` 和 `experiment`。比较 `baseline` 与 `variants`。每次传参数 `value`，并根据 `kind` 传 `measurements` 的 `metrics` 或 `renders` 的 `clip`。后者需在实验内设 `rightsConfirmed: true`。保持其他条件一致。 |
+| `plan_vocal_iteration` | 给出单参数上下界、分辨率、单步上限和带方向的试探步长。先传基准，再传最多 31 次实测值。每个目标传一个带符号的残差（测量值减目标值）。返回归一化误差、最佳试验值、下一步或停止原因。 |
 | `analyze_audio_window` | 传本地 WAV 绝对路径、`rightsConfirmed: true` 和工程秒数区间 `[startSeconds, endSeconds)`。局部渲染用 `fileStartSeconds` 标注文件起点。返回 SHA-256 指纹、电平、频谱主峰和最多 8 个时间窗摘要。用 `spectrum: {offset: 0, limit: 128}` 读取平均频谱的 dBFS 频点，按 `nextOffset` 翻页并传回 `expectedFileFingerprint`。 |
 | `inspect_score_file` | 不改动 SynthV 地预览本地 MusicXML 或 MIDI 文件，并返回其 SHA-256 守卫。 |
 
@@ -67,6 +68,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `humanize_notes` | 按种子添加有上限的时值随机变化。 |
 | `fit_lyrics` | 把音节和可选的音素分配给受守卫的音符。 |
 | `set_note_phoneme_properties` | 修改音素序列、语言、音素集、音节均分，以及单个音素的时值或强度。 |
+| `render_audio` | 传当前工程 `projectFile`、已选的 `outputDirectory`、`rightsConfirmed: true`、`startSeconds`、`endSeconds` 和 1–8 个 `suffixes`，如 `["Lead","MixDown"]`。预览只检查面板。执行时设置新前缀并导出面板全部勾选项，只等待并验证指定的 WAV。时间范围只用于验证。用返回的文件路径和指纹继续切片。 |
 | `export_audio_window` | 传同一时间窗、授权确认和 1–8 条 `sources`，各含 `filePath`、`expectedFileFingerprint` 及可选的 `fileStartSeconds`。每条上限为 30 秒或 200 万帧，取较短者。先预览，再在首条 WAV 旁的新目录保存无损切片并逐个回读校验。无播放，无工程撤销记录。 |
 | `import_monophonic_score` | 从一条已预览、已确认版权的旋律导入最多 512 个音符；文件哈希必须保持一致。 |
 | `generate_note_retake` | 生成时值、音高或音色方面的重唱。 |
@@ -261,3 +263,24 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2-api-coverage-v3.md)，
 错误码见 [errors-v3.md](errors-v3.md)。
+
+## 静默调音
+
+复制[配置示例](tune.example.json)，填写本地绝对路径，工程路径取自 `get_project_info`。
+仅在确认参考人声与导出内容的使用权后设置 `rightsConfirmed: true`。停止播放，打开渲染面板，
+选择 WAV 和相同的输出目录。`suffix` 是随机前缀和下划线之后、`.wav` 之前的文件名部分。
+运行期间请保持面板和工程不变。
+
+- `npm run tune -- --config plan.json` 预检参考人声、目标和驱动。加 `--apply` 执行，
+  同时加 `--restore` 可在结束时恢复原值。撤销记录和渲染文件会保留。
+  重新应用较早的优胜值时可能在 `maxTrials` 之外额外渲染一次以复核。
+- 每次选一个控制量。`noteDetune` 给指定音符增加相同的音分偏移，保留原有差异。
+  改用 `gain` 时只保留轨道序号和名称，使用绝对 dB 值并关闭增益旁通。
+  改用 `groupVoice` 时把 `noteIndices` 换成已有数值的 `parameter`。序号从 1 开始。
+- 从 `compare_vocal_performance` 的摘要选取数值指标，如 `pitchOffsetCents`、
+  `pitchMaeCents`、`rmsDeltaDb`。带符号差值以 0 为目标表示匹配参考。
+  自行设定控制范围、步长、目标、容差、可选权重及最低有效发声覆盖率。
+- `auto` 优先用原生驱动。macOS 构建助手需命令行开发工具，运行需辅助功能权限。
+  预检时驱动不可用会进入 `desktop` 模式，输出 `renderPending`。由桌面智能体或操作者
+  在超时前按指定的目录和前缀导出，程序验收文件后继续。`native` 模式强制使用原生驱动。
+  若导出回执丢失，不会自动重复导出。工程身份或写入结果不明时先检查工程和撤销历史。

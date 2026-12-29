@@ -56,6 +56,7 @@ Two labels mark actions that are not fully verified:
 | `compare_vocal_performance` | Supply `reference` and `candidate` with independent absolute WAV paths and time windows. Choose `timeline`, `lag` or `elastic` alignment. Deltas are candidate minus reference. Check paired coverage before interpreting pitch errors, transposition and correlations. |
 | `analyze_correlations` | Compare 2–8 equally spaced, equal-length `series` with `name` and `values`. Pearson and Spearman support null observations. A positive lag in samples means the second series is later. |
 | `analyze_parameter_sensitivity` | Supply a single `parameter` and an `experiment` with `baseline` and `variants`. Each trial has a parameter `value` plus `metrics` for kind `measurements` or a `clip` for kind `renders`. Set `rightsConfirmed: true` inside a render experiment. Hold other conditions fixed. |
+| `plan_vocal_iteration` | Provide one control's bounds, resolution, maximum step and signed probe step. Supply the baseline first, then up to 31 more measured values. Each trial contains one signed residual (measurement minus target) per goal. Returns normalized scores, the best trial and a next value or a stop reason. |
 | `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
 
@@ -69,6 +70,7 @@ Two labels mark actions that are not fully verified:
 | `humanize_notes` | Apply seeded, bounded timing variation. |
 | `fit_lyrics` | Assign syllables and optional phonemes to guarded notes. |
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
+| `render_audio` | Supply the exact active `projectFile`, existing `outputDirectory`, `rightsConfirmed: true`, `startSeconds`, `endSeconds` and 1–8 `suffixes` such as `["Lead","MixDown"]`. Preview checks the visible panel. Apply sets a new prefix and exports every checked output. Only the specified WAVs are awaited and verified. The time range bounds verification. Use the returned paths and hashes for slicing. |
 | `export_audio_window` | Supply the same window and rights confirmation plus 1–8 `sources` with `filePath`, `expectedFileFingerprint` and optional `fileStartSeconds`. Up to 30 s or 2 million frames per file, whichever is shorter. Preview first. Saves verified lossless clips in a new directory beside the first WAV. No playback or project Undo. |
 | `import_monophonic_score` | Import up to 512 notes from one inspected, rights-confirmed lane. The file hash must still match. |
 | `generate_note_retake` | Generate a duration, pitch or timbre Take. |
@@ -274,3 +276,30 @@ Guard Tokens instead of full notes or curves.
 For the full mapping of SynthV's scripting API to these actions, see the
 [API coverage matrix](sv2-api-coverage-v3.md). Error codes are listed in
 [errors-v3.md](errors-v3.md).
+
+## Silent tuning
+
+Copy [tune.example.json](tune.example.json) and supply absolute local paths.
+Use the project path from `get_project_info`. Set `rightsConfirmed` to true
+only for authorized inputs and exports. Stop playback, open Render, select WAV
+outputs and set the same destination. The suffix is the part between the new
+prefix plus underscore and `.wav`. Keep the panel and project unchanged.
+
+- `npm run tune -- --config plan.json` checks the reference, target and driver.
+  Add `--apply` to run. Add `--restore` with it to return to the original value.
+  Undo history and rendered WAVs remain. A reapplied winner can require one extra
+  confirmation render beyond `maxTrials`.
+- Choose one control. `noteDetune` applies a common offset in cents to the listed
+  notes, preserving their differences. For absolute `gain` in dB keep only the
+  track name and index and turn off gain bypass. For `groupVoice` replace
+  `noteIndices` with an existing numeric `parameter`. Indices start at 1.
+- Select numeric summary metrics from `compare_vocal_performance` such as
+  `pitchOffsetCents`, `pitchMaeCents` or `rmsDeltaDb`. Check paired voicing.
+  A target of zero for a signed delta means matching the reference. Set your
+  own bounds, steps, goals, tolerances and optional weights.
+- `auto` tries the native helper (macOS requires Command Line Tools at build
+  time and Accessibility permission at runtime). If unavailable during preview,
+  `desktop` mode emits a `renderPending` JSON line. An operator or desktop
+  agent must export with the requested folder and prefix before timeout.
+  Use `native` to require automatic dispatch. A lost reply never triggers a retry.
+  If project state or write outcome is uncertain, inspect SynthV before resuming.

@@ -6,13 +6,18 @@
 服务器，让任意支持 stdio 的 MCP 宿主读取和编辑当前在
 **Synthesizer V Studio 2 Pro** 中打开的工程。
 
-- 只通过 SynthV 公开的 Lua 脚本 API 工作，从不解析或改写 `.svp` 文件。
+- 工程读写通过 SynthV 公开的 Lua 脚本 API 完成，从不解析或改写 `.svp` 文件。
 - 完全本地运行：不开网络端口，也不调用任何 AI API。
 - 每次工程写入先核对目标，实际修改使用一条 SynthV 撤销记录，并报告宿主可验证的结果。
 
-**静默切片与频谱分析**　先在 SynthV 渲染面板导出 WAV。用 `analyze_audio_window` 读取
-电平、主峰和可分页的 FFT 频点，用 `export_audio_window` 按同一时间范围保存最多 8 条分轨。
-全程无需播放。修改工程后要重新渲染。详见[动作说明](docs/actions_cn.md)与[时间轴及授权约定](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts)。
+**静默渲染与调音**　停止播放，打开渲染面板，选好 WAV 输出目录和分轨。
+`render_audio` 通过 macOS 辅助功能或实验性的 Windows UI 自动化导出面板勾选的全部音轨和混音。
+`export_audio_window` 可以对最多 8 条分轨按相同时段切片，`analyze_audio_window`
+可以读取电平、主峰和 FFT 频点，全程无需播放。
+
+复制[配置示例](docs/tune.example.json)，填写路径、目标、范围和容差并确认音频授权。
+用 `npm run tune -- --config plan.json` 预检。加 `--apply` 自动测量、调整一个参数、重新渲染并保留实测最佳值。
+同时加 `--restore` 则在测试后恢复原值。每次工程修改各有一条撤销记录。详见[动作说明](docs/actions_cn.md#静默调音)。
 
 **跨音色对照**　对已获授权的独立人声，先用 `detect_vocal_pitch` 提取基频和颤音特征，再用
 `compare_vocal_performance` 比较移调后的音高走向、力度与时序。选用 `analyze_correlations`
@@ -22,7 +27,7 @@
 
 ## 状态
 
-**v0.5.0 候选版 · 协议 v3。** 本次更新的真机验收尚未完成。升级时请重新构建
+**v0.5.0 候选版 · 协议 v3。** 静默调音已在 macOS 的 SynthV Studio 2 Pro 2.3.1 实测。Windows UI 自动化仍待真机验证。升级时请重新构建
 MCP 服务，同步安装并重载配套的 Lua 脚本，再重连客户端。请用保存过的工程副本测试写入。
 
 ## 功能
@@ -151,14 +156,14 @@ SynthV 的脚本 API 读不出音符组用的是哪个歌手，也列不出从�
 
 ## 使用方式
 
-服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 72 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
+服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 74 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
 
 | 工具 | 用途 |
 |---|---|
-| `sv_status` | 检查连接和构建。用 `host` 查看参数范围，`receipt` 按 `traceId` 查回执，`stopWrites` 停止本进程后续工程写入及切片导出。 |
+| `sv_status` | 检查连接和构建。用 `host` 查看参数范围，`receipt` 按 `traceId` 查回执，`stopWrites` 停止本进程后续工程写入、渲染及切片导出。 |
 | `sv_describe` | 查看目录、动作参数或指定 `contextId` 的目标和守卫范围。 |
 | `sv_query` | 读取工程、乐句和元数据。用 `noteFields` 选取音符列。 |
-| `sv_command` | 预检与执行工程编辑（单条撤销记录）或导出本地音频切片（无工程撤销记录）。 |
+| `sv_command` | 预检与执行工程编辑（单条撤销记录）或渲染并切分本地 WAV（无工程撤销记录）。 |
 | `sv_ui` | 选区、视图、剪贴板、对话框、吸附、坐标和播放。 |
 | `sv_review` | 可选侧栏的状态。 |
 

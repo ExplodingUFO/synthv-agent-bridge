@@ -1,0 +1,37 @@
+{
+  "projectFile": "/absolute/path/to/test-project.svp",
+  "reference": {
+    "filePath": "/absolute/path/to/authorized-vocal.wav",
+    "startSeconds": 0.5,
+    "endSeconds": 2.5
+  },
+  "outputDirectory": "/absolute/path/to/existing/render-folder",
+  "suffix": "Lead",
+  "startSeconds": 0.5,
+  "endSeconds": 2.5,
+  "rightsConfirmed": false,
+  "driver": "auto",
+  "target": {
+    "kind": "noteDetune",
+    "trackIndex": 1,
+    "trackName": "Lead",
+    "groupIndex": 1,
+    "noteIndices": [1, 2, 3, 4]
+  },
+  "controls": {
+    "min": -50,
+    "max": 50,
+    "resolution": 1,
+    "maxStep": 15,
+    "probeStep": 10
+  },
+  "goals": [
+    { "metric": "pitchOffsetCents", "target": 0, "tolerance": 2 },
+    { "metric": "pitchMaeCents", "target": 0, "tolerance": 3 }
+  ],
+  "alignment": "timeline",
+  "minVoicedCoverage": 0.8,
+  "minPairs": 10,
+  "maxTrials": 6,
+  "timeoutMs": 60000
+}

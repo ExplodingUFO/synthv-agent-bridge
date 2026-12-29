@@ -10,6 +10,11 @@ host verification remain open.
 
 ### Changes
 
+- Automate silent WAV exports from the Render panel with macOS AX, an
+  experimental Windows UIA driver or a desktop handoff. Verify fresh outputs.
+- Run a bounded, single-control vocal tuning loop over stdio. Reuse reference
+  features after fresh SHA-256 checks and remeasure reapplied improvements.
+
 - Track vocal F0 and periodic modulation, compare aligned phrasing across
   different timbres, estimate lagged correlations and measure single-parameter
   sensitivity from local renders or numeric observations.

@@ -15,6 +15,16 @@ This project controls a local Synthesizer V Studio session and can modify the op
   confirmation. Export checks full-file fingerprints, writes only to a fresh
   folder beside the first source and uses no SynthV Undo. MCP returns numbers
   and receipts. It does not capture, play or upload audio for these actions.
+- Native rendering requires the correct stopped project, an open Render panel
+  and a matching local destination. The macOS AX or Windows UIA helper sets a
+  fresh filename prefix and invokes export. It leaves that prefix in the panel.
+  Every enabled output may be written. The helper never requests system access.
+  If dispatch is uncertain, inspect the output directory before retrying.
+- The tuning CLI launches a separate stdio process with the launch policy.
+  Each native render and each edit consumes a write. Desktop handoff waits for
+  an external operator's files. The server cannot restrict this operator.
+  Keep the project and panel unchanged during a run. After a crash, verify
+  that no process owns a reported lock and no export is running before removing it.
 - A command preview opens no Undo record. A project change uses one Undo record.
   A partial change can require manual Undo. Transactions are disabled.
 - The optional side panel shows connection status and can request a Bridge
