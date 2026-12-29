@@ -21,6 +21,14 @@ export class BridgeTimeoutError extends BridgeError {
   }
 }
 
+export function sessionChangedError(): BridgeError {
+  return new BridgeError(
+    "The SynthV session changed. Read the target again before writing.",
+    "SYNTHV_SESSION_CHANGED",
+    { requiredAction: "read_target_again" },
+  );
+}
+
 export class BridgeProtocolError extends BridgeError {
   public constructor(message: string, details?: unknown) {
     super(message, "BRIDGE_PROTOCOL_ERROR", details);

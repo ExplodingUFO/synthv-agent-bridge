@@ -1,3 +1,4 @@
+import { runWithIpcRequest } from "./ipc/request-context.js";
 import type {
   McpServer,
   RegisteredTool,
@@ -9,7 +10,9 @@ import {
   BUILD_IDENTITY,
   EXECUTOR_BUILD_ID,
 } from "./build-info.js";
-import { BridgeError, BridgeProtocolError } from "./errors.js";
+import { BridgeError, BridgeProtocolError, sessionChangedError } from "./errors.js";
+import { lookupIpcReceipt } from "./ipc/receipts.js";
+import { pinIpcSession } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
   failedOutcome,
@@ -28,6 +31,13 @@ import {
   V3_INTERNAL_ADAPTER_NAMES,
 } from "./v3-surface.js";
 import { commandPolicyFor } from "./v3-command-policy.js";
+
+function runRequest<T>(
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return runWithIpcRequest(signal, () => runWithTrace(operation));
+}
 
 type JsonRecord = Record<string, unknown>;
 type RegisterTool = McpServer["registerTool"];
@@ -109,6 +119,12 @@ function executorBuildIdFromStatus(value: unknown): string | undefined {
     : undefined;
 }
 
+function activeSession(root: JsonRecord): string | undefined {
+  const token = (root.status as JsonRecord | null)?.sessionToken;
+  return root.connected === true && root.fresh === true &&
+    typeof token === "string" && token.trim().length > 0 ? token : undefined;
+}
+
 function withBuildIdentity(
   value: unknown,
   sidebar: SidebarBuildIdentity,
@@ -131,7 +147,7 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed: executorMatched,
+      writesAllowed: executorMatched && activeSession(root) !== undefined,
     },
   };
 }
@@ -152,7 +168,20 @@ async function assertCoherentExecutor(
       { requiredAction: "reinstall_or_reload_bridge" },
     );
   }
-  const actual = executorBuildIdFromStatus(readJsonResult(statusResult));
+  const root = asRecord(readJsonResult(statusResult), "status");
+  if (root.errorCode === "PROTOCOL_MISMATCH") {
+    throw new BridgeError("The bridge heartbeat must use protocol v3.", "PROTOCOL_MISMATCH");
+  }
+  const token = activeSession(root);
+  if (!token) {
+    throw new BridgeError(
+      "Project writes require a fresh, running SynthV session.",
+      "BRIDGE_NOT_CONNECTED",
+    );
+  }
+  if (root.sessionReset) throw sessionChangedError();
+  pinIpcSession({ token });
+  const actual = executorBuildIdFromStatus(root);
   if (actual !== EXECUTOR_BUILD_ID) {
     throw new BridgeError(
       "Node and SynthV executor builds do not match; project writes are blocked.",
@@ -331,10 +360,10 @@ export function registerV3Facade(
     {
       title: "SynthV Status",
       description:
-        "Read connection, session, host and build-coherence status, export bounded diagnostics, ping, or reload the local executor.",
+        "Read bridge, host and build status, ping, reload, inspect diagnostics, or check a recent command receipt by traceId before retrying.",
       inputSchema: {
         operation: z
-          .enum(["bridge", "host", "ping", "reload", "diagnostics"])
+          .enum(["bridge", "host", "ping", "reload", "diagnostics", "receipt"])
           .default("bridge"),
         level: z.enum(["support", "debug"]).default("support"),
         traceId: z.string().min(8).max(64).optional(),
@@ -346,8 +375,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         if (input.operation === "diagnostics") {
           return jsonResult({
             traceId: traceIdForCurrentOperation(),
@@ -364,17 +393,31 @@ export function registerV3Facade(
         const result = await invokeCollected(
           internals,
           V3_INTERNAL_ADAPTER_NAMES.status,
-          input,
+          input.operation === "receipt" ? { operation: "bridge" } : input,
           "freshRead",
         );
-        return result.isError
-          ? result
-          : jsonResult(
-              withBuildIdentity(
-                readJsonResult(result),
-                await getSidebarBuildIdentity(),
-              ),
-            );
+        if (result.isError) return result;
+        const root = asRecord(readJsonResult(result), "status");
+        if (input.operation === "receipt") {
+          if (!input.traceId) {
+            return jsonResult(failedOutcome(
+              new BridgeError("Receipt lookup requires traceId.", "INVALID_ARGUMENT"),
+              "accepted",
+            ), true);
+          }
+          const receipt = await lookupIpcReceipt(input.traceId, root.ipcDirectory);
+          return jsonResult({
+            traceId: traceIdForCurrentOperation(),
+            receipt: receipt ?? { traceId: input.traceId, state: "notFound", outcome: "unknown" },
+          });
+        }
+        if (root.errorCode === "PROTOCOL_MISMATCH") {
+          return jsonResult(failedOutcome(
+            new BridgeError("The bridge heartbeat must use protocol v3.", "PROTOCOL_MISMATCH"),
+            "freshRead",
+          ), true);
+        }
+        return jsonResult(withBuildIdentity(root, await getSidebarBuildIdentity()));
       }),
   );
 
@@ -392,8 +435,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         const result = await invokeCollected(
           internals,
           V3_INTERNAL_ADAPTER_NAMES.describe,
@@ -449,8 +492,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         const result = await invokeCollected(
           internals,
           V3_INTERNAL_ADAPTER_NAMES.query,
@@ -485,8 +528,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         try {
           if ("contextId" in input.args || "preview" in input.args || "_preview" in input.args) {
             throw new BridgeError("Pass contextId and preview at the top level of sv_command.", "INVALID_ARGUMENT");
@@ -571,8 +614,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         const result = await invokeCollected(
           internals,
           V3_INTERNAL_ADAPTER_NAMES.ui,
@@ -598,8 +641,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    async (input, extra) =>
+      runRequest(extra.signal, async () => {
         const result = await invokeCollected(
           internals,
           V3_INTERNAL_ADAPTER_NAMES.review,

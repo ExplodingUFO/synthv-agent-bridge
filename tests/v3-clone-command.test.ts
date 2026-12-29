@@ -553,6 +553,9 @@ test("sv_command copy_group_voice keeps merge and voicebank warnings in its publ
   const bridge = serveOneCloneCommand(config, {
     groupIndex: 2,
     trackIndex: 3,
+    changedCount: 1,
+    undoRecordCount: 1,
+    verified: true,
     referenceFingerprint: "private-reference",
     voicebankIdentityReadable: false,
     manualVoicebankSelectionRequired: true,

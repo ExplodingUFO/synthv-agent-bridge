@@ -10,6 +10,7 @@ import { assertActionCategory, catalog, describeActionTool } from "./action-cata
 import type { ActionToolDefinitions } from "./action-registry.js";
 import { BridgeError, BridgeProtocolError, toPublicError } from "./errors.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
+import { pinIpcSession } from "./ipc/request-context.js";
 import {
   V3ContextStore,
   type V3ContextEntry,
@@ -1122,16 +1123,19 @@ async function invokeV3(
 
 export interface V3SessionChange {
   readonly previousSessionToken: string;
-  readonly currentSessionToken: string;
+  readonly currentSessionToken: string | undefined;
 }
 
 export class V3SessionTracker {
   private sessionToken: string | undefined;
+  private generation = new AbortController();
+
+  public get invalidated(): AbortSignal {
+    return this.generation.signal;
+  }
 
   public observe(sessionToken: string | undefined): V3SessionChange | undefined {
-    if (sessionToken === undefined || sessionToken.length === 0) {
-      return undefined;
-    }
+    sessionToken = sessionToken || undefined;
     if (this.sessionToken === undefined) {
       this.sessionToken = sessionToken;
       return undefined;
@@ -1144,6 +1148,8 @@ export class V3SessionTracker {
       currentSessionToken: sessionToken,
     };
     this.sessionToken = sessionToken;
+    this.generation.abort();
+    this.generation = new AbortController();
     return change;
   }
 }
@@ -1204,8 +1210,37 @@ export function registerV3InternalAdapters(
     }
     return change;
   };
-  const observeSession = async (): Promise<V3SessionChange | undefined> =>
-    observeSessionToken(await getSessionToken?.());
+  const observeSession = async (write = false) => {
+    const token = await getSessionToken?.();
+    const sessionChange = observeSessionToken(token);
+    const invalidated = sessionTracker.invalidated;
+    if (getSessionToken) {
+      pinIpcSession({
+        token,
+        invalidated,
+        invalidate: () => {
+          if (!invalidated.aborted) observeSessionToken(undefined);
+        },
+      });
+    }
+    // Never relabel a late reply with the session observed after its arrival.
+    const verifiedSession = (current: string | undefined) => {
+      if (!invalidated.aborted) observeSessionToken(current);
+      if (invalidated.aborted || current !== token) {
+        throw new BridgeError(
+          "SynthV changed sessions before the result could be used.",
+          "SYNTHV_SESSION_CHANGED",
+          {
+            cachesCleared: true,
+            requiredAction: "read_target_again",
+            ...(write ? { outcomeUnknown: true } : {}),
+          },
+        );
+      }
+      return token;
+    };
+    return { sessionChange, verifiedSession };
+  };
   const sessionChangedError = (change: V3SessionChange): BridgeError =>
     new BridgeError(
       "SynthV was restarted or the Bridge was reloaded. Cached contexts and Guard Tokens were cleared; read the target again before writing.",
@@ -1219,7 +1254,7 @@ export function registerV3InternalAdapters(
   const sessionResetResult = (change: V3SessionChange): JsonRecord => ({
     code: "SYNTHV_SESSION_CHANGED",
     message:
-      "SynthV restart or Bridge reload detected. Cached contexts and Guard Tokens were cleared; this read is fresh.",
+      "SynthV session changed. Cached contexts and Guard Tokens were cleared.",
     ...change,
     cachesCleared: true,
   });
@@ -1263,6 +1298,14 @@ export function registerV3InternalAdapters(
         STATUS_OPERATIONS[input.operation],
         {},
       );
+      if (input.operation === "bridge" && !result.isError) {
+        const root = asRecord(readJsonResult(result), "status");
+        const status = root.status as JsonRecord | null;
+        const change = observeSessionToken(
+          root.connected === true ? optionalString(status?.sessionToken) : undefined,
+        );
+        if (change) return jsonResult({ ...root, sessionReset: sessionResetResult(change) });
+      }
       if (
         input.operation !== "reload" ||
         result.isError ||
@@ -1354,7 +1397,7 @@ export function registerV3InternalAdapters(
     async (input) => {
       try {
         assertActionCategory(definitions, input.action, "read");
-        const sessionChange = await observeSession();
+        const { sessionChange, verifiedSession } = await observeSession();
         if (sessionChange !== undefined && input.contextId !== undefined) {
           throw sessionChangedError(sessionChange);
         }
@@ -1415,7 +1458,7 @@ export function registerV3InternalAdapters(
           page,
           guardTokens,
           input.contextMode,
-          await getSessionToken?.(),
+          verifiedSession(await getSessionToken?.()),
         );
         if (rawArgs.limit === undefined && input.fields === undefined) {
           fitListWindow(input.action, root, shadowSource);
@@ -1498,7 +1541,7 @@ export function registerV3InternalAdapters(
         try {
           assertActionCategory(definitions, input.action, category);
           assertV3CapabilityEnabled(input.action, input.args);
-          const sessionChange = await observeSession();
+          const { sessionChange, verifiedSession } = await observeSession(true);
           if (sessionChange !== undefined) {
             throw sessionChangedError(sessionChange);
           }
@@ -1529,7 +1572,7 @@ export function registerV3InternalAdapters(
               readJsonResult(result),
               contexts,
               guardTokens,
-              await getSessionToken?.(),
+              verifiedSession(await getSessionToken?.()),
             ),
           );
         } catch (error) {
@@ -1563,7 +1606,7 @@ export function registerV3InternalAdapters(
       try {
         assertActionCategory(definitions, input.action, "transaction");
         assertV3CapabilityEnabled(input.action, input.args);
-        const sessionChange = await observeSession();
+        const { sessionChange, verifiedSession } = await observeSession(true);
         if (sessionChange !== undefined) {
           throw sessionChangedError(sessionChange);
         }
@@ -1581,7 +1624,7 @@ export function registerV3InternalAdapters(
             readJsonResult(result),
             contexts,
             guardTokens,
-            await getSessionToken?.(),
+            verifiedSession(await getSessionToken?.()),
           ),
         );
       } catch (error) {
@@ -1611,7 +1654,7 @@ export function registerV3InternalAdapters(
     async (input) => {
       try {
         assertActionCategory(definitions, input.action, "ui");
-        const sessionChange = await observeSession();
+        const { sessionChange, verifiedSession } = await observeSession();
         if (sessionChange !== undefined && input.contextId !== undefined) {
           throw sessionChangedError(sessionChange);
         }
@@ -1641,7 +1684,7 @@ export function registerV3InternalAdapters(
           contexts,
           guardTokens,
           "readOnly",
-          await getSessionToken?.(),
+          verifiedSession(await getSessionToken?.()),
         );
         queryProjectorTesting.stripDiagnostics(root);
         return jsonResult(root);

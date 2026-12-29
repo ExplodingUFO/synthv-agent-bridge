@@ -418,19 +418,25 @@ export function failedOutcome(
     !Array.isArray(publicError.details)
       ? (publicError.details as JsonRecord)
       : undefined;
+  const unknown = details?.outcomeUnknown === true;
+  const interrupted = publicError.code === "BRIDGE_TIMEOUT" ||
+    publicError.code === "BRIDGE_CANCELLED" || publicError.code === "BRIDGE_BUSY";
+  if (interrupted && !details?.delivery) phase = "ipcQueued";
+  const traceId = traceIdForCurrentOperation();
+  const queryAgain = interrupted || publicError.code === "SYNTHV_SESSION_CHANGED" ||
+    publicError.code.startsWith("STALE_");
   const result: JsonRecord = {
     outcome: "failed",
-    traceId: traceIdForCurrentOperation(),
+    traceId,
     phase,
-    wrote: details?.partialWritePossible === true,
-    undoRequired: details?.undoRequired === true,
-    retry:
-      details?.undoRequired === true
-        ? "undo_once_then_query_again"
-        : publicError.code === "SYNTHV_SESSION_CHANGED" ||
-            publicError.code.startsWith("STALE_")
-          ? "query_again"
-          : "correct_request",
+    wrote: unknown ? null : details?.partialWritePossible === true || details?.undoRequired === true,
+    undoRequired: unknown ? null : details?.undoRequired === true,
+    retry: unknown ? "check_receipt_then_query"
+      : details?.undoRequired === true ? "undo_once_then_query_again"
+      : queryAgain ? "query_again" : "correct_request",
+    ...(unknown ? {
+      recovery: { tool: "sv_status", arguments: { operation: "receipt", traceId } },
+    } : {}),
     error: publicError,
   };
   if (

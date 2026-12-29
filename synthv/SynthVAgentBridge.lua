@@ -12533,6 +12533,16 @@ local function validateRequest(request)
     end
     local action = requireString(request.a, "a", false)
     local payload = requireObject(request.p, "p")
+    -- A v3 transport precondition, never an action argument. A request can
+    -- outlive its publisher's last heartbeat check, even on an identical build.
+    local expectedSession = payload._expectedSessionToken
+    payload._expectedSessionToken = nil
+    if (expectedSession ~= nil and expectedSession ~= SESSION_TOKEN) or not ownsSession() then
+        raiseBridgeError("SYNTHV_SESSION_CHANGED", "The SynthV Bridge session changed", {
+            requiredAction = "read_target_again",
+            undoRequired = false
+        })
+    end
     local handler = handlers[action]
     if not handler then
         raiseBridgeError("UNKNOWN_ACTION", "Unsupported bridge action", { action = action })
@@ -12599,7 +12609,7 @@ local function processRequestFile()
     if not fileExists(REQUEST_FILE) then
         return false
     end
-    if fileExists(PROCESSING_FILE) then
+    if fileExists(PROCESSING_FILE) or not ownsSession() then
         return false
     end
 
@@ -12614,7 +12624,6 @@ local function processRequestFile()
     local requestId = "invalid-request"
     local traceId = "invalid-trace"
     local processedAction = nil
-    local processedPayload = nil
     beginRequestTelemetry()
     local ok, resultOrError = xpcall(function()
         local raw, readError = readFile(PROCESSING_FILE)
@@ -12643,7 +12652,6 @@ local function processRequestFile()
         traceId = validatedTraceId
         runtimeState.currentRequestTraceId = validatedTraceId
         processedAction = action
-        processedPayload = payload
         if optionalBoolean(payload._preview, "_preview") then
             payload._preview = nil
             return runtimeState.previewCommand(action, payload)
@@ -12668,18 +12676,13 @@ local function processRequestFile()
         recordLuaStage("failed")
     end
     local telemetry = finishRequestTelemetry()
-    if ok then
-        if not (processedPayload and processedPayload._sidebarPlanId)
-            and (PROJECT_WRITE_ACTIONS[processedAction]
-            or (processedAction == "script_data"
-                and processedPayload
-                and (processedPayload.operation == "set" or processedPayload.operation == "remove")))
-        then
-        end
-        writeResponse(requestId, traceId, true, resultOrError, telemetry)
-    else
-        writeResponse(requestId, traceId, false, resultOrError, telemetry)
+    if not ownsSession() then
+        -- The replacement executor owns the shared channel now.
+        runtimeState.currentRequestTraceId = nil
+        currentRequestTelemetry = nil
+        return false
     end
+    writeResponse(requestId, traceId, ok, resultOrError, telemetry)
     if processedAction == "clone_group_reference"
         or processedAction == "apply_transaction"
         or processedAction == "rollback_transaction" then
@@ -12693,6 +12696,7 @@ end
 
 local pollCount = 0
 local stopped = false
+local lastHeartbeat = os.time()
 
 local function performHotReload()
     local request = reloadRequested
@@ -12734,8 +12738,8 @@ local function stopBridge(message)
         return
     end
     stopped = true
-    writeStatus("stopped", message)
     if ownsSession() then
+        writeStatus("stopped", message)
         removeFile(SESSION_FILE)
     end
     SV:finish()
@@ -12768,12 +12772,17 @@ local function poll()
     if reloadRequested ~= nil and performHotReload() then
         return
     end
-    if pollCount % HEARTBEAT_EVERY_POLLS == 0 then
+    if (os.time() - lastHeartbeat) * 1000 >= HEARTBEAT_EVERY_POLLS * POLL_INTERVAL_MS then
+        if not ownsSession() then
+            stopBridge("A newer SynthV Agent Bridge session replaced this one.")
+            return
+        end
         local wrote, statusError = writeStatus("running")
         if not wrote then
             stopBridge("Unable to write heartbeat: " .. tostring(statusError))
             return
         end
+        lastHeartbeat = os.time()
     end
     SV:setTimeout(POLL_INTERVAL_MS, poll)
 end
@@ -12792,16 +12801,13 @@ function getTranslations(_languageCode)
     return {}
 end
 
-function main(options)
-    local hotReload = type(options) == "table" and options.hotReload == true
+function main()
     removeFile(STOP_FILE)
     removeFile(RELOAD_FILE)
     -- Never execute a command left by an older bridge session.
     removeFile(REQUEST_FILE)
     removeFile(PROCESSING_FILE)
-    if not hotReload then
-        removeFile(RESPONSE_FILE)
-    end
+    -- The next publisher reconciles any late response under its channel lock.
 
     local sessionOk, sessionError = writeSessionFile()
     if not sessionOk then
