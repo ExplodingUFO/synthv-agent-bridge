@@ -10,10 +10,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { loadConfig } from "../src/config.js";
 import { LOCAL_ACTIONS } from "../src/local-actions.js";
 import { BRIDGE_ACTIONS } from "../src/protocol.js";
-import {
-  createServer,
-  TRACK_DISPLAY_COLOR_PATTERN,
-} from "../src/server.js";
+import { createServer } from "../src/server.js";
+import { createActionDefinitions } from "../src/actions/index.js";
+import { TRACK_DISPLAY_COLOR_PATTERN } from "../src/actions/tracks.js";
+import { describeActionTool } from "../src/action-catalog.js";
+import { GuardTokenStore } from "../src/guard-token-store.js";
+import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
 import { transactionEligibleActionNames } from "../src/v3-command-policy.js";
 
 test("track color schema accepts public RGB and native ARGB forms", () => {
@@ -26,23 +29,29 @@ test("track color schema accepts public RGB and native ARGB forms", () => {
   }
 });
 
-test("every protocol action has exactly one internal action definition", async () => {
-  const compiledServer = await readFile(
-    new URL("../src/server.js", import.meta.url),
-    "utf8",
-  );
-  const registered = [
-    ...compiledServer.matchAll(/actions\.define\(\s*"([^"]+)"/g),
-  ].map((match) => match[1]);
+const config = loadConfig({}, os.tmpdir());
+const actions = createActionDefinitions({
+  client: new FileIpcClient(config),
+  sidebar: new SidebarStatusMonitor(config),
+  guardTokens: new GuardTokenStore(),
+});
 
+function describe(...names: string[]) {
+  return JSON.stringify(
+    names.map((name) => {
+      const action = actions.get(name);
+      assert.ok(action, name);
+      return describeActionTool(name, action);
+    }),
+  );
+}
+
+test("every protocol action has exactly one internal action definition", () => {
+  const registered = [...actions.keys()];
   assert.equal(new Set(registered).size, registered.length);
   assert.deepEqual(
     registered
-      .filter(
-        (name) =>
-          name !== "bridge_status" &&
-          name !== "sidebar_status",
-      )
+      .filter((name) => name !== "bridge_status" && name !== "sidebar_status")
       .sort(),
     [...BRIDGE_ACTIONS, ...LOCAL_ACTIONS].sort(),
   );
@@ -50,17 +59,6 @@ test("every protocol action has exactly one internal action definition", async (
 
 test("Vocal template track creation is available to transactions", () => {
   assert.ok(transactionEligibleActionNames().includes("clone_track_shell"));
-});
-
-test("MCP tool text results use compact JSON", async () => {
-  const compiledServer = await readFile(
-    new URL("../src/server.js", import.meta.url),
-    "utf8",
-  );
-  assert.doesNotMatch(
-    compiledServer,
-    /JSON\.stringify\(value,\s*null,\s*2\)/,
-  );
 });
 
 test("server close is idempotent and stops Sidebar after transport failure", async (context) => {
@@ -91,7 +89,8 @@ test("server close is idempotent and stops Sidebar after transport failure", asy
 });
 
 test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
   const server = createServer(loadConfig({}, "/tmp"));
   const client = new Client({ name: "p4-test", version: "1.0.0" });
   await Promise.all([
@@ -152,6 +151,10 @@ test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
       (entry) => entry.type === "text",
     )?.text;
     assert.ok(editDescriptionText);
+    assert.equal(
+      editDescriptionText,
+      JSON.stringify(JSON.parse(editDescriptionText)),
+    );
     const editDescription = JSON.parse(editDescriptionText) as {
       readonly actions: readonly {
         readonly inputSchema: {
@@ -214,9 +217,10 @@ test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
     );
     const diagnosticsRaw = diagnosticsText?.text;
     assert.equal(typeof diagnosticsRaw, "string");
-    const diagnostics = JSON.parse(
-      diagnosticsRaw as string,
-    ) as Record<string, unknown>;
+    const diagnostics = JSON.parse(diagnosticsRaw as string) as Record<
+      string,
+      unknown
+    >;
     assert.equal(
       (diagnostics.observability as Record<string, unknown>).level,
       "support",
@@ -235,14 +239,10 @@ test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
         }[];
       }
     ).content;
-    const statusText = statusContent.find(
-      (entry) => entry.type === "text",
-    );
+    const statusText = statusContent.find((entry) => entry.type === "text");
     const statusRaw = statusText?.text;
     assert.equal(typeof statusRaw, "string");
-    const status = JSON.parse(
-      statusRaw as string,
-    ) as Record<string, unknown>;
+    const status = JSON.parse(statusRaw as string) as Record<string, unknown>;
     assert.equal(status.observability, undefined);
   } finally {
     await client.close();
@@ -251,16 +251,19 @@ test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
 });
 
 test("empty Vocal Mode maps are initialized by clone validation", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("get_group_voice", "set_group_voice"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /identified from their panel screenshot/);
-  assert.match(compiledServer, /do not probe guesses/);
-  assert.match(compiledServer, /Omit all locators to use the current piano-roll Group/);
+  assert.match(description, /identified from their panel screenshot/);
+  assert.match(description, /do not probe guesses/);
+  assert.match(
+    description,
+    /Omit all locators to use the current piano-roll Group/,
+  );
   assert.match(bridgeSource, /currentModes = {}/);
   assert.match(bridgeSource, /resolveCurrentOrExplicitVoiceGroup/);
   assert.match(bridgeSource, /allowAdditionalVocalModes = true/);
@@ -277,52 +280,43 @@ test("empty Vocal Mode maps are initialized by clone validation", async () => {
 });
 
 test("Group Voice reports the official singer identity boundary", async () => {
-  const [compiledServer, bridgeSource, projectorSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource, projectorSource] = await Promise.all([
+    describe("set_group_voice"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
     readFile(new URL("../src/v3-query-projector.js", import.meta.url), "utf8"),
   ]);
-  assert.match(
-    compiledServer,
-    /without changing the singer or voice database/u,
-  );
+  assert.match(description, /without changing the singer or voice database/u);
   assert.match(bridgeSource, /singerIdentity = \{/u);
   assert.match(bridgeSource, /readable = false/u);
   assert.match(bridgeSource, /assignable = false/u);
   assert.match(bridgeSource, /parameterUpdatesSupported = true/u);
-  assert.match(
-    bridgeSource,
-    /no singer or voice database identity selector/u,
-  );
+  assert.match(bridgeSource, /no singer or voice database identity selector/u);
   assert.match(projectorSource, /"singerIdentity"/u);
 });
 
 test("same-Group tuning is one prevalidated Lua undo record", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("apply_group_tuning"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /"apply_group_tuning"/);
-  assert.match(compiledServer, /\.min\(0\)\.max\(150\)/);
-  assert.match(compiledServer, /strength: z\.number\(\)\.finite\(\)\.min\(-1\)\.max\(1\)/);
+  assert.match(description, /"apply_group_tuning"/);
+  assert.match(description, /"vocalModes"/);
+  assert.match(description, /"phonemeAttributes"/);
   assert.match(bridgeSource, /function handlers\.apply_group_tuning/);
   assert.match(bridgeSource, /local PHONEME_ATTRIBUTE_RANGES/);
   assert.match(bridgeSource, /reason = "not_probed_write_verified"/);
   assert.match(bridgeSource, /undoRecordCount = 1/);
   assert.match(bridgeSource, /partialWritePossible = true/);
   assert.match(bridgeSource, /undoRequired = true/);
-  assert.match(
-    bridgeSource,
-    /Use SynthV Edit > Undo once before any retry/,
-  );
+  assert.match(bridgeSource, /Use SynthV Edit > Undo once before any retry/);
   assert.doesNotMatch(
-    compiledServer,
+    description,
     /Atomically apply one same-Group tuning pass/,
   );
 
@@ -339,25 +333,31 @@ test("same-Group tuning is one prevalidated Lua undo record", async () => {
   assert.ok(handler.indexOf("prepareNoteChanges") >= 0);
   assert.ok(handler.indexOf("definition.range") >= 0);
   assert.ok(pipelineStart >= 0);
-  assert.doesNotMatch(handler.slice(0, pipelineStart), /resolveGroup\(payload\)/);
+  assert.doesNotMatch(
+    handler.slice(0, pipelineStart),
+    /resolveGroup\(payload\)/,
+  );
   assert.match(handler, /guard = function\(state\)/);
-  assert.match(handler, /preflight = function\(state\)\s+return preparePlan\(state\)/);
+  assert.match(
+    handler,
+    /preflight = function\(state\)\s+return preparePlan\(state\)/,
+  );
   assert.match(handler, /executeCommandPipeline/);
   assert.match(handler, /snapshotPitchControlContent/);
   assert.doesNotMatch(handler, /createUndoRecord\(project\)/);
 });
 
 test("deterministic note transforms stay guarded and use one edit undo boundary", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("transform_notes"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /"transform_notes"/);
-  assert.match(compiledServer, /args\.target=contextNotes/);
-  assert.match(compiledServer, /explicit numeric transform/);
+  assert.match(description, /"transform_notes"/);
+  assert.match(description, /args\.target=contextNotes/);
+  assert.match(description, /explicit numeric transform/);
 
   const handlerStart = bridgeSource.indexOf(
     "function handlers.transform_notes",
@@ -377,13 +377,8 @@ test("deterministic note transforms stay guarded and use one edit undo boundary"
   assert.match(handler, /never chooses musical intent or target notes/);
   assert.doesNotMatch(handler, /createUndoRecord\(project\)/);
 
-  const editHandlerStart = bridgeSource.indexOf(
-    "function handlers.edit_notes",
-  );
-  const editHandler = bridgeSource.slice(
-    editHandlerStart,
-    handlerStart,
-  );
+  const editHandlerStart = bridgeSource.indexOf("function handlers.edit_notes");
+  const editHandler = bridgeSource.slice(editHandlerStart, handlerStart);
   assert.match(editHandler, /executeCommandPipeline/);
   assert.match(editHandler, /HOST_POSTCONDITION_FAILED/);
   assert.match(editHandler, /snapshotNoteContent/);
@@ -394,10 +389,7 @@ test("automation writes fail closed without the fresh host definition range", as
     new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
     "utf8",
   );
-  assert.match(
-    bridgeSource,
-    /local function requireAutomationDefinitionRange/,
-  );
+  assert.match(bridgeSource, /local function requireAutomationDefinitionRange/);
   assert.match(bridgeSource, /Automation\.getDefinition\(\)\.range/);
 
   const ordinaryStart = bridgeSource.indexOf(
@@ -426,30 +418,30 @@ test("automation writes fail closed without the fresh host definition range", as
 });
 
 test("P1 uses low-latency host polling and exposes selective phoneme computation", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("get_note_phoneme_data"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /includeComputedPhonemes/);
+  assert.match(description, /includeComputedPhonemes/);
   assert.match(bridgeSource, /local POLL_INTERVAL_MS = 25/);
   assert.match(bridgeSource, /local HEARTBEAT_EVERY_POLLS = 40/);
   assert.match(bridgeSource, /local SESSION_CHECK_EVERY_POLLS = 10/);
 });
 
 test("P2 exposes one bounded write-ready phrase context", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("get_phrase_context"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /get_phrase_context/);
-  assert.match(compiledServer, /compactPhraseContextGuards/);
-  assert.match(compiledServer, /pitchAnalysisFrames/);
+  assert.match(description, /get_phrase_context/);
+  assert.match(description, /"pitchControls"/);
+  assert.match(description, /pitchAnalysisFrames/);
   assert.match(bridgeSource, /function handlers\.get_phrase_context/);
   assert.match(bridgeSource, /recommendationLimit/);
   assert.match(bridgeSource, /summarizePhraseAutomation/);
@@ -458,17 +450,17 @@ test("P2 exposes one bounded write-ready phrase context", async () => {
 });
 
 test("P3 exposes explicit coverage, guarded cursors, and one-sweep multi-range reads", async () => {
-  const [compiledServer, bridgeSource] = await Promise.all([
-    readFile(new URL("../src/server.js", import.meta.url), "utf8"),
+  const [description, bridgeSource] = await Promise.all([
+    describe("get_phrase_context"),
     readFile(
       new URL("../../synthv/SynthVAgentBridge.lua", import.meta.url),
       "utf8",
     ),
   ]);
-  assert.match(compiledServer, /resolvePhraseCursorPayload/);
-  assert.match(compiledServer, /cursorToken/);
-  assert.match(compiledServer, /rangeMatch/);
-  assert.match(compiledServer, /ranges/);
+  assert.match(description, /"automationDefinitions"/);
+  assert.match(description, /cursorToken/);
+  assert.match(description, /rangeMatch/);
+  assert.match(description, /ranges/);
   assert.match(bridgeSource, /findFirstNoteOnsetAtLeast/);
   assert.match(bridgeSource, /STALE_RANGE_CURSOR/);
   assert.match(bridgeSource, /multi_range_overlap_sweep/);
