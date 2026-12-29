@@ -648,6 +648,7 @@ the repository test suite.
 | `get_time_axis` | offset page | 128 tempo marks and 128 measure marks |
 | `convert_time` | fixed | One supplied time value |
 | `list_tracks` | offset page | 128 Tracks |
+| `get_script_data` | offset page | 64 public keys or one value up to 16 KiB |
 | `list_note_groups` | offset page | 128 library Groups |
 | `get_track_notes` | offset page | 1 Group × 64 notes; explicit Group/Group page available |
 | `get_group_voice` | fixed | One Group Reference |

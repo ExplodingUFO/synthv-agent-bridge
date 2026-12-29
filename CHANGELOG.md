@@ -2,7 +2,27 @@
 
 All notable changes will be documented in this file.
 
-## Unreleased
+## 0.5.0 (unreleased)
+
+Rebuild Node and reinstall and reload the matching Lua scripts together.
+Real-host verification of this candidate is pending.
+
+### Changes
+
+- Keep the six MCP tools and protocol v3. Discover action schemas, availability,
+  Context coverage and executor edit limits on demand. Register actions by domain.
+- Preview ordinary commands without opening Undo. Inspect late receipts by trace
+  ID, stop pending writes, and optionally scope each process with a launch policy.
+- Follow selection revisions, request phrase coordinates and tuning controls,
+  audition a loop, and restore the previous playhead and playback status once.
+- Select note columns, inspect Group references and read scoped metadata with
+  `get_script_data`. Reduce repeated scans and size automatic pages by UTF-8 bytes.
+- Recheck session, shared references, object identity, mixer state and host effects.
+  Reject ambiguous score lanes. Bind import to one hash-checked local snapshot.
+- Mark intentional note gaps with `restBefore`. Expression presets require explicit
+  strength or curve endpoints. Retake activation reports its verification limits.
+- Check the installed executor, compiled build and fresh reload results in
+  diagnostics and release validation.
 
 ### Security
 

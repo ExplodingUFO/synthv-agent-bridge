@@ -8,10 +8,10 @@ for its current schema instead of copying schemas into a prompt.
 
 | Tool | Runs |
 |---|---|
-| `sv_status` | `operation`: `bridge`, `host`, `ping`, `reload` or `diagnostics`. |
-| `sv_describe` | No arguments for the catalog, or `action` for one schema. |
-| `sv_query` | Read actions. |
-| `sv_command` | Edit, delete and transaction actions. |
+| `sv_status` | Use `bridge`, `host` (includes edit limits), `ping`, `reload`, `diagnostics`, `receipt` (with `traceId`) or `stopWrites` until MCP restart. |
+| `sv_describe` | List actions or supply `action` for a schema. Inspect a `contextId` for its mode, target and guard coverage. |
+| `sv_query` | Read with top-level `fields` for root keys and `noteFields` for note columns. `noteIndex` stays visible. |
+| `sv_command` | Edit or delete. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
 | `sv_ui` | UI actions. |
 | `sv_review` | `operation: "status"` for the optional side panel. |
 
@@ -27,23 +27,22 @@ Conventions:
 
 Two labels mark actions that are not fully verified:
 
-- **Disabled:** the current build rejects these 7 actions before they reach
-  SynthV because they crashed SynthV 2.2.1. Their schemas remain for
-  diagnosis.
-- **Experimental:** the action works but has not yet passed its own real-host
-  acceptance.
+- **Disabled.** The runtime blocks six actions and isolated reference cloning
+  due to native crash risk. Their schemas remain available for diagnostics.
+- **Experimental.** The action still needs its own real-host acceptance.
 
 ### Read (`sv_query`)
 
 | Action | Purpose |
 |---|---|
 | `get_project_info` | Project file, timing, playback, host and current editor location. |
+| `get_script_data` | List public `synthv-agent-bridge.*` keys or get one value (up to 16 KiB of JSON). Internal Retake IDs stay private. |
 | `list_tracks` | A page of Track summaries with Group and note counts and mixer state. |
-| `list_note_groups` | A page of library Note Groups with reference counts and, on SynthV 2.3.0+, `scale`. |
+| `list_note_groups` | Page library Groups and counts, plus `scale` on 2.3.0+. With `includeReferences`, keep the Group page fixed while paging placements via `referenceOffset` and `referenceLimit`. |
 | `get_track_notes` | Group and note pages for one Track, with attributes, offsets and, on 2.3.0+, Group `scale`. |
 | `get_group_voice` | Group Voice parameters, Vocal Modes and experimental Unison fields. |
 | `get_note_phoneme_data` | User and computed phonemes, phoneset overrides and per-phoneme attributes. |
-| `get_phrase_context` | One compact, write-ready phrase: notes, Voice, Automation summaries and diagnostics. |
+| `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. |
 | `get_computed_group_data` | Computed phonemes, rap attributes and optional pitch samples. |
 | `get_note_retakes` | Take count and Bridge-tracked Take IDs. |
 | `get_pitch_controls` | Smart Pitch points and curves. |
@@ -59,7 +58,7 @@ Two labels mark actions that are not fully verified:
 
 | Action | Purpose |
 |---|---|
-| `add_notes` | Add notes. Defaults to `grouping=ensureNonMain`, which puts notes for a Track's main Group into a new Note Group. SynthV 2.3.0 rejects `grouping=target` on a main Group. |
+| `add_notes` | Add notes. Defaults to `grouping=ensureNonMain`, which puts notes for a Track's main Group into a new Note Group. SynthV 2.3.0 rejects `grouping=target` on a main Group. Set `restBefore: true` on a note after an intentional gap. |
 | `edit_notes` | Change onset, duration, pitch, lyrics, phonemes, detune, language, type, rap accent or attributes. |
 | `transform_notes` | Apply one explicit offset or scale to onset, duration or pitch across guarded notes. |
 | `humanize_notes` | Apply seeded, bounded timing variation. |
@@ -67,12 +66,12 @@ Two labels mark actions that are not fully verified:
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
 | `import_monophonic_score` | Import up to 512 notes from one inspected, rights-confirmed lane. The file hash must still match. |
 | `generate_note_retake` | Generate a duration, pitch or timbre Take. |
-| `activate_note_retake` | Activate the default Take or one the Bridge generated. |
+| `activate_note_retake` | Activate the default Take or a Bridge Take. The host cannot confirm the active Take, so `activationVerified` is false and `mustChange` is unsupported. |
 | `add_pitch_controls` | Add Smart Pitch points or curves. |
 | `edit_pitch_controls` | Edit guarded Smart Pitch objects. |
 | `set_automation_points` | Add or update points, optionally clearing all or a range first. On 2.3.0+ `interpolationMethod` sets `linear`, `cosine` or `cubic`. |
 | `simplify_automation` | Remove insignificant points in a range. |
-| `apply_expression_preset` | Apply scoop, falloff, vibrato, crescendo or breathiness. |
+| `apply_expression_preset` | Vibrato needs notes and `strength`. Other presets replace the closed interval with two endpoints. Supply `beginPosition`, `endPosition`, `startValue` and `endValue`. |
 | `apply_group_tuning` | Change Voice, Vocal Modes, notes, phonemes and several curves of one Group in one Undo record. |
 | `set_group_voice` | Change Group Voice parameters and Vocal Modes. |
 | `copy_group_voice` | **Experimental.** Merge the Voice parameters and Vocal Mode axes stored on a source Group into a target Group. Target-only values are kept and defaults are not reset. The singer itself is not copied; choose it in SynthV. |
@@ -106,13 +105,13 @@ Two labels mark actions that are not fully verified:
 
 | Action | Purpose |
 |---|---|
-| `get_selection` | Selected Groups, notes, Smart Pitch controls and Automation points. |
+| `get_selection` | Read selected Groups, notes, Smart Pitch controls and Automation points. Use `summary` for counts and `sinceRevision` with optional `waitMs` to follow changes. |
 | `set_selection` | Replace, add, remove or clear selection, then report what SynthV selected. |
 | `get_editor_view` | Visible time and value ranges and pixel scales. |
 | `set_editor_view` | Move or zoom the piano roll or arrangement, then report the result. |
 | `snap_position` | Snap a position to the current grid. |
 | `convert_editor_coordinates` | Convert between time/value and x/y. |
-| `playback` | Status, play, pause, stop, seek or loop, then report status and playhead. |
+| `playback` | Read state, play, pause, stop, seek or loop. `audition` loops a window until stopped or restored. `restore` uses its `auditionId` once for the previous status and playhead only. |
 | `host_clipboard` | Read or write text on the host clipboard. |
 | `show_dialog` | Show a message, input, confirmation or custom-form dialog. |
 
@@ -133,6 +132,8 @@ A write needs proof that its target has not changed since it was read.
 - Pass that `contextId` to `sv_command`. The server fills in Group and
   reference UUIDs, Track, Automation and time-axis fingerprints, and note or
   Smart Pitch guards. A note edit needs only `noteIndex` and `changes`.
+- For `copy_group_voice`, `add_group_reference` and `clone_group_reference`, use
+  `args.sourceContextId` and `args.destinationContextId` to identify both ends.
 - A `contextId` is bound to its target kind and scope. Using it for another
   target, or next to a conflicting explicit locator or guard, fails with
   `CONTEXT_SCOPE_MISMATCH`. A `readOnly` Context never authorizes a write.

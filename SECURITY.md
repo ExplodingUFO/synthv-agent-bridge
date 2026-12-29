@@ -7,17 +7,24 @@ This project controls a local Synthesizer V Studio session and can modify the op
 - The MCP transport is local stdio.
 - The bridge does not listen on a TCP port.
 - The bridge does not upload project data or call external APIs.
-- Note and Smart Pitch edits/deletes require fresh fingerprints; track,
-  reference, library-group, automation, and time-axis writes support matching
-  optimistic-concurrency guards.
+- Note and Smart Pitch edits and deletes require fresh fingerprints. Contexts
+  and guards are scoped to their target and invalidated on session changes.
+  Shared Group edits require explicit consent and a fresh reference count.
 - Script data is restricted to the `synthv-agent-bridge.` namespace.
-- Each write or preflighted transaction creates one undo record in SynthV.
-- The side panel exchanges instructions, human-readable previews, and one
-  structured pending write or transaction only through files in the
-  configured local IPC directory. It does not call an AI API or write project
-  objects directly.
-- Side-panel history is capped at 20 summaries and excludes complete lyrics,
-  note payloads, and preview bodies.
+- A command preview opens no Undo record. A change uses one Undo record.
+  A partial change can require manual Undo. Transactions are disabled.
+- The optional side panel shows connection status and can request a Bridge
+  reload. It has no editing or approval controls.
+
+## Per-process limits
+
+Set `SYNTHV_AGENT_BRIDGE_POLICY` at launch to restrict actions, write targets,
+counts or duration. See [.env.example](.env.example). A configured policy
+stops project writes on session changes. A process restart resets the limits.
+Use the `actions` allowlist to restrict UI access, including the clipboard.
+`maxWrites: 0` and `sv_status` with `stopWrites` affect project writes only.
+These controls apply to one MCP process. Protect the local IPC directory
+against other processes.
 
 ## Operational guidance
 
@@ -29,10 +36,12 @@ This project controls a local Synthesizer V Studio session and can modify the op
 - `host_clipboard` can read or replace local clipboard text, and `show_dialog`
   can display a modal SynthV dialog. Only grant these tools to a trusted MCP
   host.
-- Side-panel request and preview files may contain user instructions and
-  project locators. Keep the IPC directory private to the local user and do not
-  place it in a synchronized or shared folder.
-- Rollback steps are volatile Bridge-process memory. They are fingerprint
-  guarded, tied to the current project/session, and are discarded on reload.
+- `stopWrites` cancels queued commands and blocks new project writes until
+  MCP restart. A command already claimed by SynthV may still finish.
+- After a timeout or cancellation, use `sv_status` with `operation: "receipt"`
+  and the original `traceId`. Receipts are bounded to 100 recent requests in
+  this process. If the result remains unknown, reread the target before any
+  retry. When `undoRequired` is true, inspect the project and use SynthV Undo
+  before continuing edits.
 
 Report a suspected vulnerability privately to the repository owner rather than opening a public issue with exploit details.

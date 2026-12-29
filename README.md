@@ -23,14 +23,9 @@ listening workflows.
 
 ## Status
 
-**v0.3.2 · protocol v3.** Tested on Synthesizer V Studio 2 Pro 2.2.1 and
-2.3.0. All 17 read actions and 9 UI actions are verified on a real host, as
-are 31 of 39 write actions. Of the other 8:
-
-- 7 are disabled; see [Limitations](#limitations).
-- `copy_group_voice` works but is still awaiting its own real-host acceptance.
-
-Test writes on a saved working copy of your project.
+**v0.5.0 candidate · protocol v3.** Real-host acceptance for this update is
+pending. Rebuild the server, install and reload the matching Lua scripts, and
+reconnect the MCP client. Test writes on a saved working copy.
 
 ## What it can do
 
@@ -162,23 +157,23 @@ not need it.
 
 ## Using the tools
 
-The server exposes six MCP tools. The 65 detailed SynthV actions stay behind
-them, and `sv_describe` returns one action's schema only when the Agent needs
-it.
+The six MCP tools provide a catalog of 66 actions, including disabled actions.
+Use `sv_describe` to check availability, input schemas and required guards.
 
 | Tool | Purpose |
 |---|---|
-| `sv_status` | Connection, session, host version and build checks. |
-| `sv_describe` | List actions or return one action's schema. |
-| `sv_query` | Read project state. A `writeIntent` read returns a `contextId` for a write. |
+| `sv_status` | Check connection and builds. Use `host` for edit limits, `receipt` with a `traceId` for outcomes and `stopWrites` to stop further project writes in this process. |
+| `sv_describe` | Inspect the catalog, an action schema or the target and guard coverage of a `contextId`. |
+| `sv_query` | Read project state, phrases and metadata. Select note columns with `noteFields`. |
 | `sv_command` | Edit, delete or import with guards, one Undo record and verification. |
 | `sv_ui` | Selection, viewport, clipboard, dialogs, snapping, coordinates and playback. |
 | `sv_review` | Optional side-panel status. |
 
-A write always follows the same pattern:
+For edits that use a Context, follow these steps.
 
 1. Read the target with `sv_query` and `contextMode: "writeIntent"`.
-2. Send one `sv_command` with the returned `contextId`.
+2. Pass that `contextId` to `sv_command`. To preflight first, set the top-level
+   `preview: true`, review the result, then submit again without that flag.
 3. If the result reports `STALE_*` or `SYNTHV_SESSION_CHANGED`, read again.
    Never guess.
 
@@ -223,6 +218,10 @@ The MCP server and the SynthV script must use the **same IPC directory**.
 | `SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS` | `60000` | Age after which abandoned requests and locks are recovered. Must exceed the timeout. |
 | `SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS` | `5000` | Maximum heartbeat age treated as connected. |
 
+Optionally set `SYNTHV_AGENT_BRIDGE_POLICY` at launch to limit actions,
+write targets, count and duration. See [.env.example](.env.example).
+The default permits all actions allowed by the stability and target guards.
+
 **Windows with WSL:** the simplest setup runs the MCP server with Windows
 Node.js. If the server runs inside WSL, leave the variable unset for SynthV
 (it uses `%TEMP%`) and set
@@ -230,13 +229,9 @@ Node.js. If the server runs inside WSL, leave the variable unset for SynthV
 
 ## Limitations
 
-- **Disabled for stability.** These 7 actions are rejected before they reach
-  SynthV because they crashed SynthV 2.2.1:
-  - isolated Group clone and Note Group clone;
-  - Track and Track-shell clone, and harmony Tracks;
-  - transaction apply and rollback.
-
-  Linked Group-reference clone works.
+- **Stability limits.** Native crash risks keep isolated reference clones,
+  Note Group clones, Track and Track-shell clones, harmony Tracks and
+  transactions disabled. Linked references work. `copy_group_voice` is experimental.
 - **Not in SynthV's scripting API:** saving the project, rendering audio,
   reading or choosing the singer, and listing untouched Vocal Modes.
 - **SynthV 2.3.0:**
@@ -247,7 +242,7 @@ Node.js. If the server runs inside WSL, leave the variable unset for SynthV
 - **One request at a time.** A second client waits briefly, then gets
   `BRIDGE_BUSY`.
 - **Timeouts are ambiguous.** SynthV may still finish a timed-out write, so the
-  Agent reads again before retrying.
+  Agent should check the receipt and reread the target before retrying.
 - **Partial recovery.** A failed write that reports `undoRequired: true` needs
   one **Edit → Undo** in SynthV before anything else.
 - **Score import limits.** Imports are limited to 512 notes from one monophonic

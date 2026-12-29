@@ -8,10 +8,10 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 | 工具 | 执行内容 |
 |---|---|
-| `sv_status` | `operation`：`bridge`、`host`、`ping`、`reload` 或 `diagnostics`。 |
-| `sv_describe` | 不带参数返回动作目录，带 `action` 返回单个动作的结构。 |
-| `sv_query` | 读取动作。 |
-| `sv_command` | 编辑、删除和事务动作。 |
+| `sv_status` | 用 `operation` 指定 `bridge`、`host`（含编辑范围）、`ping`、`reload`、`diagnostics`、`receipt`（带 `traceId`）或 `stopWrites`（停止工程写入至 MCP 重启）。 |
+| `sv_describe` | 列出动作，或用 `action` 获取参数结构。传入 `contextId` 查看模式、目标和守卫范围。 |
+| `sv_query` | 顶层 `fields` 选取结果字段，`noteFields` 选取音符列，始终保留 `noteIndex`。 |
+| `sv_command` | 编辑或删除。顶层 `preview: true` 只预检，不写入、不产生撤销记录。正式提交会重新预检。 |
 | `sv_ui` | 界面动作。 |
 | `sv_review` | `operation: "status"`，读取可选侧栏的状态。 |
 
@@ -26,21 +26,21 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 有两种标记表示动作尚未完全验证：
 
-- **已禁用：** 这 7 个动作曾导致 SynthV 2.2.1 崩溃，当前构建会在请求到达
-  SynthV 之前拒绝它们，只保留结构用于诊断。
-- **实验性：** 动作可以使用，但还没有通过它自己的真机验收。
+- **已禁用。** 出于原生崩溃风险，运行时拒绝六个动作和引用克隆的隔离模式，保留参数结构供诊断。
+- **实验性。** 动作尚待专项真机验收。
 
 ### 读取（`sv_query`）
 
 | 动作 | 用途 |
 |---|---|
 | `get_project_info` | 工程文件、计时、播放、宿主和当前编辑器位置。 |
+| `get_script_data` | 分页列出 `synthv-agent-bridge.*` 公开键或读取单个值（JSON 上限 16 KiB）。内部 Retake 标识不对外开放。 |
 | `list_tracks` | 分页列出轨道摘要，包括音符组数、音符数和混音器状态。 |
-| `list_note_groups` | 分页列出库音符组及其引用数；SynthV 2.3.0+ 还会返回 `scale`。 |
+| `list_note_groups` | 分页列出库音符组和引用数，2.3.0+ 还会返回 `scale`。启用 `includeReferences` 后，保持音符组页不变，用 `referenceOffset` 和 `referenceLimit` 翻阅引用位置。 |
 | `get_track_notes` | 某条轨道的音符组和音符分页，含属性、偏移，2.3.0+ 还有音符组 `scale`。 |
 | `get_group_voice` | 音符组的歌声参数、唱法和实验性的齐唱（Unison）字段。 |
 | `get_note_phoneme_data` | 用户指定和计算得出的音素、音素集覆盖，以及单个音素的属性。 |
-| `get_phrase_context` | 一次拿到可直接用于写入的乐句：音符、歌声、自动化摘要和诊断。 |
+| `get_phrase_context` | 读取乐句音符、歌声、自动化和诊断。顶层 `include` 还支持 `coordinates`、`pitchControls`、`automationDefinitions` 和 `computationState`。 |
 | `get_computed_group_data` | 计算得出的音素、说唱属性和可选的音高采样。 |
 | `get_note_retakes` | 重唱（Take）数量和 Bridge 记录的 Take ID。 |
 | `get_pitch_controls` | Smart Pitch 控制点和曲线。 |
@@ -56,7 +56,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 | 动作 | 用途 |
 |---|---|
-| `add_notes` | 添加音符。默认 `grouping=ensureNonMain`：目标是轨道主音符组时，会新建一个音符组来放音符。SynthV 2.3.0 会拒绝对主音符组使用 `grouping=target`。 |
+| `add_notes` | 添加音符。默认 `grouping=ensureNonMain`：目标是轨道主音符组时，会新建一个音符组来放音符。SynthV 2.3.0 会拒绝对主音符组使用 `grouping=target`。 如需刻意留空，在后一个音符传 `restBefore: true`。 |
 | `edit_notes` | 修改起点、时长、音高、歌词、音素、微调、语言、类型、说唱重音或属性。 |
 | `transform_notes` | 对一批受守卫的音符的起点、时长或音高统一偏移或缩放。 |
 | `humanize_notes` | 按种子添加有上限的时值随机变化。 |
@@ -64,12 +64,12 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `set_note_phoneme_properties` | 修改音素序列、语言、音素集、音节均分，以及单个音素的时值或强度。 |
 | `import_monophonic_score` | 从一条已预览、已确认版权的旋律导入最多 512 个音符；文件哈希必须保持一致。 |
 | `generate_note_retake` | 生成时值、音高或音色方面的重唱。 |
-| `activate_note_retake` | 启用默认 Take，或 Bridge 生成的某个 Take。 |
+| `activate_note_retake` | 启用默认或 Bridge 生成的 Take。宿主无法确认当前 Take，返回 `activationVerified: false`，不支持 `mustChange`。 |
 | `add_pitch_controls` | 添加 Smart Pitch 控制点或曲线。 |
 | `edit_pitch_controls` | 修改受守卫的 Smart Pitch 对象。 |
 | `set_automation_points` | 添加或更新曲线点，可先清除全部或某一区间。2.3.0+ 可通过 `interpolationMethod` 设置 `linear`、`cosine` 或 `cubic`。 |
 | `simplify_automation` | 删除区间内无关紧要的点。 |
-| `apply_expression_preset` | 应用滑入、滑出、颤音、渐强或气声预设。 |
+| `apply_expression_preset` | 颤音需指定音符和 `strength`。其他预设用两个端点替换闭区间内的曲线，需指定 `beginPosition`、`endPosition`、`startValue` 和 `endValue`。 |
 | `apply_group_tuning` | 在一条撤销记录内，一次修改同一音符组的歌声、唱法、音符、音素和多条曲线。 |
 | `set_group_voice` | 修改音符组的歌声参数和唱法。 |
 | `copy_group_voice` | **实验性。** 把源音符组已存储的歌声参数和唱法轴合并到目标音符组。目标独有的值会保留，也不会重置为默认值。不会复制歌手本身，请在 SynthV 中手动选择。 |
@@ -103,13 +103,13 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 | 动作 | 用途 |
 |---|---|
-| `get_selection` | 选中的音符组、音符、Smart Pitch 控制和自动化点。 |
+| `get_selection` | 读取选中的音符组、音符、Smart Pitch 控制和自动化点。用 `summary` 取摘要，`sinceRevision` 配合可选的 `waitMs` 跟踪变化。 |
 | `set_selection` | 替换、追加、移除或清空选区，并返回 SynthV 实际选中的内容。 |
 | `get_editor_view` | 可见的时间与数值范围，以及像素比例。 |
 | `set_editor_view` | 平移或缩放钢琴卷帘或编排视图，并返回结果。 |
 | `snap_position` | 按当前网格吸附一个位置。 |
 | `convert_editor_coordinates` | 在时间/数值与 x/y 坐标之间换算。 |
-| `playback` | 查询状态、播放、暂停、停止、跳转或循环，并返回状态和播放头。 |
+| `playback` | 读取状态、播放、暂停、停止、跳转或循环。`audition` 持续循环试听，直到停止或恢复。`restore` 凭一次性 `auditionId` 恢复之前的播放状态和播放头。 |
 | `host_clipboard` | 读写宿主剪贴板中的文本。 |
 | `show_dialog` | 显示消息、输入、确认或自定义表单对话框。 |
 
@@ -132,6 +132,8 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
   - 音符和 Smart Pitch 的守卫。
 
   所以编辑音符时只需要 `noteIndex` 和 `changes`。
+- `copy_group_voice`、`add_group_reference` 和 `clone_group_reference` 可用
+  `args.sourceContextId` 和 `args.destinationContextId` 分别指定源和目标。
 - `contextId` 绑定了目标类型和范围。把它用在别的目标上，或者同时传入与之冲突
   的定位或守卫，会返回 `CONTEXT_SCOPE_MISMATCH`。`readOnly` Context 永远不能
   用于写入。
