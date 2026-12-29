@@ -429,3 +429,24 @@ test("write duration expires without a round trip to the editor", async (t) => {
   assert.equal(code(await f.add()), "ACCESS_DENIED");
   await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
 });
+
+test("waiting for selection releases the writer and observes a completed drag", async (t) => {
+  const f = await fixture(t);
+  const wait = f.call("sv_ui", { action: "get_selection", args: {
+    summary: true, sinceRevision: 7, waitMs: 1000,
+  } });
+  const response = { selectionChanged: false, selectionRevision: 7 };
+  const start = await f.claim();
+  assert.equal(start.action, "get_selection");
+  assert.equal(start.payload.waitMs, undefined);
+  await f.reply(start, { ...response, pianoRollHasUnfinishedEdits: true });
+  const command = f.add();
+  const next = await f.claim();
+  assert.equal(next.action, "add_track");
+  await f.reply(next, changed);
+  assert.equal((await command).outcome, "changed");
+  const poll = await f.claim();
+  assert.equal(poll.action, "get_selection");
+  await f.reply(poll, { ...response, pianoRollHasUnfinishedEdits: false });
+  assert.equal((await wait).waitTimedOut, false);
+});

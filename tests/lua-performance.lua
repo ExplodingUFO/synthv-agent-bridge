@@ -127,6 +127,15 @@ function suites.ranges()
     assert(empty.matchedNoteCount == 4096 and #empty.notes == 0 and not empty.hasMore)
     assert(empty.scannedNoteCount == reads() and empty.scannedNoteCount <= 26)
 
+    query.rangeMatch = "overlap"
+    for offset = 0, 4096 - 64, 64 do
+        query.offset = offset
+        local page = call("get_note_phoneme_data", query)
+        assert(page.scannedNoteCount == reads() and page.scannedNoteCount <= 90)
+        assert(page.matchedNoteCount == 4096 and page.notes[1].noteIndex == offset + 1)
+    end
+    query.rangeMatch = "onset"
+
     -- A long sustain plus a tie at the exact boundary of a shifted reference.
     project.tracks[1].refs[1].timeOffset = SV.QUARTER
     group.notes[1].duration = 8 * SV.QUARTER
@@ -141,6 +150,13 @@ function suites.ranges()
     query.rangeMatch, query.offset = "overlap", 0
     local overlap = call("get_note_phoneme_data", query)
     assert(overlap.matchedNoteCount == 3 and overlap.notes[1].noteIndex == 1)
+    for page = 1, 3 do
+        query.offset = page
+        local more = call("get_note_phoneme_data", query)
+        assert(more.matchedNoteCount == 3 and more.hasMore == (page < 2))
+        if page < 3 then assert(more.notes[1].noteIndex == page + 1)
+        else assert(#more.notes == 0) end
+    end
     reads()
 
     local multi = {

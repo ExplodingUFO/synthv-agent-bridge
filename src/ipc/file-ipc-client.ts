@@ -130,12 +130,16 @@ export class FileIpcClient {
     }
   }
 
+  public requestBudget(): IpcBudget {
+    return new IpcBudget(this.config.timeoutMs);
+  }
+
   public send<T = unknown>(
     action: BridgeAction,
     payload: Record<string, unknown> = {},
   ): Promise<T> {
     payload = commandPayload(payload);
-    const budget = new IpcBudget(this.config.timeoutMs);
+    const budget = this.requestBudget();
     const queuedAtMs = Date.now();
     // Standalone file clients have no facade observation. Capture their
     // heartbeat now, not after a previous request has left the queue.

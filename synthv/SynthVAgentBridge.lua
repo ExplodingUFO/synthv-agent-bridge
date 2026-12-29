@@ -5766,55 +5766,45 @@ local function readNotePhonemeData(payload, selectionContext, selectedNoteIndice
     end
 
     local sourceCount = requestedNoteIndices and #requestedNoteIndices or noteCount
-    if not hasStartSeconds or rangeMatch == "onset" then
-        local first, last = 1, sourceCount
-        if hasStartSeconds then
-            if requestedNoteIndices then scanMode = "index_onset_range" end
+    -- Ends need not be sorted. Scan just the prefix which can contain earlier
+    -- sustains, then count in-window starts from the two inclusive bounds.
+    -- If one page covers the entire overlap source a direct sweep costs less.
+    local first, last = 1, sourceCount
+    if hasStartSeconds then
+        if rangeMatch == "overlap" and sourceCount <= limit then
+            first = sourceCount + 1
+        else
+            if requestedNoteIndices and rangeMatch == "onset" then scanMode = "index_onset_range" end
             first, last, scannedNoteCount = findOnsetRange(
                 group, timeOffset, startBlick, endBlick, sourceCount, requestedNoteIndices
             )
         end
-        matchedNoteCount = last - first + 1
-        local firstResult = first + math.min(offset, matchedNoteCount)
-        local lastResult = math.min(last, firstResult + limit - 1)
-        for sourceIndex = firstResult, lastResult do
-            local noteIndex = requestedNoteIndices ~= nil
-                and requestedNoteIndices[sourceIndex]
-                or sourceIndex
-            local note = group:getNote(noteIndex)
-            scannedNoteCount = scannedNoteCount + 1
-            serializeMatchedNote(
-                noteIndex,
-                note,
-                note:getOnset() + timeOffset,
-                note:getEnd() + timeOffset
-            )
-        end
-    else
-        -- Ends are not ordered. An earlier sustain may cross the left edge.
-        for sourceIndex = 1, sourceCount do
-            local noteIndex = requestedNoteIndices ~= nil
-                and requestedNoteIndices[sourceIndex]
-                or sourceIndex
-            local note = group:getNote(noteIndex)
-            scannedNoteCount = scannedNoteCount + 1
-            local absoluteOnset = note:getOnset() + timeOffset
-            if absoluteOnset > endBlick then
-                break
-            end
-            local absoluteEnd = note:getEnd() + timeOffset
-            if absoluteEnd >= startBlick then
+    end
+    local function sourceNote(index)
+        local noteIndex = requestedNoteIndices and requestedNoteIndices[index] or index
+        scannedNoteCount = scannedNoteCount + 1
+        return noteIndex, group:getNote(noteIndex)
+    end
+    if hasStartSeconds and rangeMatch == "overlap" then
+        for sourceIndex = 1, first - 1 do
+            local noteIndex, note = sourceNote(sourceIndex)
+            local onset = note:getOnset() + timeOffset
+            if onset > endBlick then break end
+            local ending = note:getEnd() + timeOffset
+            if ending >= startBlick then
                 matchedNoteCount = matchedNoteCount + 1
                 if matchedNoteCount > offset and #notes < limit then
-                    serializeMatchedNote(
-                        noteIndex,
-                        note,
-                        absoluteOnset,
-                        absoluteEnd
-                    )
+                    serializeMatchedNote(noteIndex, note, onset, ending)
                 end
             end
         end
+    end
+    local firstResult = first + math.max(0, offset - matchedNoteCount)
+    local lastResult = math.min(last, firstResult + limit - #notes - 1)
+    matchedNoteCount = matchedNoteCount + last - first + 1
+    for sourceIndex = firstResult, lastResult do
+        local noteIndex, note = sourceNote(sourceIndex)
+        serializeMatchedNote(noteIndex, note, note:getOnset() + timeOffset, note:getEnd() + timeOffset)
     end
 
     local coverage = computationCoverage(
