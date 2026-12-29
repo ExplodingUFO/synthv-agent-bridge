@@ -1270,40 +1270,40 @@ local function serializeNote(group, reference, note, noteIndex)
     return result
 end
 
-local function countTrackNotes(track)
-    local count = 0
-    for groupIndex = 1, track:getNumGroups() do
+local function readTrackGroups(track)
+    local summary = { groupCount = track:getNumGroups(), noteCount = 0 }
+    for groupIndex = 1, summary.groupCount do
         local reference = track:getGroupReference(groupIndex)
         if reference and not reference:isInstrumental() then
             local group = reference:getTarget()
             if group then
-                count = count + group:getNumNotes()
+                if groupIndex == 1 then
+                    summary.mainGroupUuid = group:getUUID()
+                end
+                summary.noteCount = summary.noteCount + group:getNumNotes()
             end
         end
     end
-    return count
+    return summary
 end
 
-local function getMainGroupUuid(track)
-    local reference = track:getGroupReference(1)
-    if reference and not reference:isInstrumental() then
-        local group = reference:getTarget()
-        if group then
-            return group:getUUID()
+local function makeTrackFingerprint(track, groups)
+    local mainGroupUuid = groups and groups.mainGroupUuid
+    if not groups then
+        -- Standalone Guards need only the main reference, even on a large Track.
+        local reference = track:getGroupReference(1)
+        if reference and not reference:isInstrumental() then
+            local group = reference:getTarget()
+            mainGroupUuid = group and group:getUUID()
         end
     end
-    return nil
-end
-
-local function makeTrackFingerprint(track)
-    local mainGroupUuid = getMainGroupUuid(track)
     if mainGroupUuid then
         return "main-group:" .. mainGroupUuid
     end
     return table.concat({
         "fallback",
         track:getName() or "",
-        tostring(track:getNumGroups()),
+        tostring(groups and groups.groupCount or track:getNumGroups()),
         tostring(track:getDuration())
     }, "|")
 end
@@ -1441,34 +1441,41 @@ local function serializePitchControls(group)
 end
 
 local function makeLibraryGroupFingerprint(group)
+    local groupUuid = group:getUUID()
     local noteFingerprints = json.array()
     for noteIndex = 1, group:getNumNotes() do
         noteFingerprints[#noteFingerprints + 1] =
-            makeNoteFingerprint(group:getUUID(), noteIndex, group:getNote(noteIndex))
+            makeNoteFingerprint(groupUuid, noteIndex, group:getNote(noteIndex))
     end
     return json.encode({
-        groupUuid = group:getUUID(),
+        groupUuid = groupUuid,
         name = group:getName(),
         notes = noteFingerprints,
         pitchControls = serializePitchControls(group)
     })
 end
 
-local function countGroupReferences(project, group)
-    local count = 0
-    local groupUuid = group:getUUID()
+local function visitGroupReferences(project, visit)
     for trackIndex = 1, project:getNumTracks() do
         local track = project:getTrack(trackIndex)
         for groupIndex = 1, track:getNumGroups() do
             local reference = track:getGroupReference(groupIndex)
             if reference and not reference:isInstrumental() then
                 local target = reference:getTarget()
-                if target and target:getUUID() == groupUuid then
-                    count = count + 1
+                if target then
+                    visit(target:getUUID(), reference, trackIndex, groupIndex)
                 end
             end
         end
     end
+end
+
+local function countGroupReferences(project, group)
+    local count = 0
+    local groupUuid = group:getUUID()
+    visitGroupReferences(project, function(uuid)
+        if uuid == groupUuid then count = count + 1 end
+    end)
     return count
 end
 
@@ -1786,7 +1793,7 @@ function HOST_2_3.interpolationMatches(actual, method)
     return type(actual) == "string" and actual:lower() == method
 end
 
-local function serializeLibraryGroup(project, group, libraryIndex)
+local function serializeLibraryGroup(project, group, libraryIndex, referenceCount)
     return {
         libraryIndex = libraryIndex,
         groupUuid = group:getUUID(),
@@ -1797,27 +1804,28 @@ local function serializeLibraryGroup(project, group, libraryIndex)
         pitchControlCount = safeCall(function()
             return group:getNumPitchControls()
         end, 0),
-        referenceCount = countGroupReferences(project, group)
+        referenceCount = referenceCount or countGroupReferences(project, group)
     }
 end
 
 local function serializeTrackSummary(track, trackIndex)
+    local groups = readTrackGroups(track)
     local rawDisplayColor = safeCall(function()
         return track:getDisplayColor()
     end, "")
     local color = describeDisplayColor(rawDisplayColor)
     local result = {
         trackIndex = trackIndex,
-        fingerprint = makeTrackFingerprint(track),
-        mainGroupUuid = getMainGroupUuid(track),
+        fingerprint = makeTrackFingerprint(track, groups),
+        mainGroupUuid = groups.mainGroupUuid,
         name = track:getName(),
         displayColor = color.displayColor,
         displayOrder = safeCall(function()
             return track:getDisplayOrder()
         end, trackIndex),
         duration = track:getDuration(),
-        groupCount = track:getNumGroups(),
-        noteCount = countTrackNotes(track),
+        groupCount = groups.groupCount,
+        noteCount = groups.noteCount,
         bounced = safeCall(function()
             return track:isBounced()
         end, false),
@@ -2708,14 +2716,15 @@ local function snapshotCloneSourceReferences(track)
 end
 
 function CLONE_STATE.track(track, trackIndex)
+    local groups = readTrackGroups(track)
     local rawDisplayColor = CLONE_STATE.requireState(function()
         return track:getDisplayColor()
     end, "Track.getDisplayColor")
     local color = describeDisplayColor(rawDisplayColor)
     return json.encode({
         trackIndex = trackIndex,
-        fingerprint = makeTrackFingerprint(track),
-        mainGroupUuid = getMainGroupUuid(track),
+        fingerprint = makeTrackFingerprint(track, groups),
+        mainGroupUuid = groups.mainGroupUuid,
         name = track:getName(),
         displayColor = color.displayColor,
         displayColorArgb = color.displayColorArgb or JSON_NULL,
@@ -2724,8 +2733,8 @@ function CLONE_STATE.track(track, trackIndex)
             return track:getDisplayOrder()
         end, "Track.getDisplayOrder"),
         duration = track:getDuration(),
-        groupCount = track:getNumGroups(),
-        noteCount = countTrackNotes(track),
+        groupCount = groups.groupCount,
+        noteCount = groups.noteCount,
         bounced = CLONE_STATE.requireState(function()
             return track:isBounced()
         end, "Track.isBounced"),
@@ -3314,7 +3323,7 @@ local function prepareNoteChanges(note, changes, path)
         })
     end
 
-    return prepared
+    return prepared, candidate
 end
 
 local PHONEME_ATTRIBUTE_KEYS = {
@@ -4459,9 +4468,12 @@ end
 function handlers.list_tracks(payload)
     payload = requireObject(payload or {}, "payload")
     local project = getProject()
+    local trackCount = project:getNumTracks()
+    if optionalBoolean(payload.countOnly, "countOnly") then
+        return { trackCount = trackCount }
+    end
     local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
     local limit = optionalInteger(payload.limit, "limit", 1, 1000, 128)
-    local trackCount = project:getNumTracks()
     local tracks = json.array()
     local firstIndex = math.min(trackCount + 1, offset + 1)
     local lastIndex = math.min(trackCount, offset + limit)
@@ -4488,19 +4500,69 @@ end
 function handlers.list_note_groups(payload)
     payload = requireObject(payload or {}, "payload")
     local project = getProject()
+    local groupCount = project:getNumNoteGroupsInLibrary()
+    if optionalBoolean(payload.countOnly, "countOnly") then
+        return { groupCount = groupCount }
+    end
     local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
     local limit = optionalInteger(payload.limit, "limit", 1, 1000, 128)
-    local groupCount = project:getNumNoteGroupsInLibrary()
+    local referencePage
+    if optionalBoolean(payload.includeReferences, "includeReferences") then
+        referencePage = {
+            offset = optionalInteger(payload.referenceOffset, "referenceOffset", 0, nil, 0),
+            limit = optionalInteger(payload.referenceLimit, "referenceLimit", 1, 1000, 128),
+            totalCount = 0,
+            returnedCount = 0
+        }
+    end
     local groups = json.array()
+    local byUuid = {}
     local firstIndex = math.min(groupCount + 1, offset + 1)
     local lastIndex = math.min(groupCount, offset + limit)
     for libraryIndex = firstIndex, lastIndex do
-        groups[#groups + 1] =
-            serializeLibraryGroup(project, project:getNoteGroup(libraryIndex), libraryIndex)
+        local group = project:getNoteGroup(libraryIndex)
+        local entry = serializeLibraryGroup(project, group, libraryIndex, 0)
+        if referencePage then entry.references = json.array() end
+        groups[#groups + 1] = entry
+        byUuid[entry.groupUuid] = entry
+    end
+
+    -- One reference budget across this library page, in Track/Group storage
+    -- order. Count every match but read positions only for the requested slice.
+    if #groups > 0 then
+        visitGroupReferences(project, function(uuid, reference, trackIndex, groupIndex)
+            local entry = byUuid[uuid]
+            if not entry then return end
+            entry.referenceCount = entry.referenceCount + 1
+            if not referencePage then return end
+            referencePage.totalCount = referencePage.totalCount + 1
+            if referencePage.totalCount <= referencePage.offset
+                or referencePage.returnedCount >= referencePage.limit then
+                return
+            end
+            entry.references[#entry.references + 1] = {
+                trackIndex = trackIndex,
+                groupIndex = groupIndex,
+                timeOffset = reference:getTimeOffset(),
+                pitchOffset = reference:getPitchOffset(),
+                onset = reference:getOnset(),
+                duration = reference:getDuration()
+            }
+            referencePage.returnedCount = referencePage.returnedCount + 1
+        end)
+    end
+    if referencePage then
+        local nextOffset = referencePage.offset + referencePage.returnedCount
+        referencePage.hasMore = nextOffset < referencePage.totalCount
+        referencePage.nextOffset = referencePage.hasMore and nextOffset or JSON_NULL
+        for _, entry in ipairs(groups) do
+            entry.referencesTruncated = #entry.references < entry.referenceCount
+        end
     end
     return {
         groupCount = groupCount,
         groups = groups,
+        referencePage = referencePage,
         returnedGroupOffset = offset,
         returnedGroupCount = #groups,
         hasMore = lastIndex < groupCount,
@@ -5248,25 +5310,28 @@ local function requestedRangeMatch(payload)
     return rangeMatch
 end
 
-local function findFirstNoteOnsetAtLeast(
-    group,
-    timeOffset,
-    targetPosition
-)
-    local left = 1
-    local right = group:getNumNotes() + 1
+-- Both the Group and a sorted subset of its indices are ordered by onset.
+-- Use two bounds for a closed window, including ties at either endpoint.
+local function findOnsetRange(group, timeOffset, startBlick, endBlick, count, indices)
     local inspectedCount = 0
-    while left < right do
-        local middle = math.floor((left + right) / 2)
-        local note = group:getNote(middle)
-        inspectedCount = inspectedCount + 1
-        if note:getOnset() + timeOffset < targetPosition then
-            left = middle + 1
-        else
-            right = middle
+    local function findFirstNoteOnsetAtLeast(left, position, excludeEqual)
+        local right = count + 1
+        while left < right do
+            local middle = math.floor((left + right) / 2)
+            local note = group:getNote(indices and indices[middle] or middle)
+            local onset = note:getOnset() + timeOffset
+            inspectedCount = inspectedCount + 1
+            if onset < position or (excludeEqual and onset == position) then
+                left = middle + 1
+            else
+                right = middle
+            end
         end
+        return left
     end
-    return left, inspectedCount
+    local first = findFirstNoteOnsetAtLeast(1, startBlick, false)
+    local last = findFirstNoteOnsetAtLeast(first, endBlick, true) - 1
+    return first, last, inspectedCount
 end
 
 function handlers.get_note_phoneme_data(payload)
@@ -5446,13 +5511,18 @@ function handlers.get_note_phoneme_data(payload)
         notes[#notes + 1] = serialized
     end
 
-    if not hasStartSeconds then
-        local sourceCount = requestedNoteIndices ~= nil
-            and #requestedNoteIndices
-            or noteCount
-        matchedNoteCount = sourceCount
-        local firstResult = math.min(offset + 1, sourceCount + 1)
-        local lastResult = math.min(offset + limit, sourceCount)
+    local sourceCount = requestedNoteIndices and #requestedNoteIndices or noteCount
+    if not hasStartSeconds or rangeMatch == "onset" then
+        local first, last = 1, sourceCount
+        if hasStartSeconds then
+            if requestedNoteIndices then scanMode = "index_onset_range" end
+            first, last, scannedNoteCount = findOnsetRange(
+                group, timeOffset, startBlick, endBlick, sourceCount, requestedNoteIndices
+            )
+        end
+        matchedNoteCount = last - first + 1
+        local firstResult = first + math.min(offset, matchedNoteCount)
+        local lastResult = math.min(last, firstResult + limit - 1)
         for sourceIndex = firstResult, lastResult do
             local noteIndex = requestedNoteIndices ~= nil
                 and requestedNoteIndices[sourceIndex]
@@ -5467,17 +5537,8 @@ function handlers.get_note_phoneme_data(payload)
             )
         end
     else
-        local sourceCount = requestedNoteIndices ~= nil
-            and #requestedNoteIndices
-            or noteCount
-        local firstSourceIndex = 1
-        if rangeMatch == "onset" and requestedNoteIndices == nil then
-            firstSourceIndex, scannedNoteCount =
-                findFirstNoteOnsetAtLeast(group, timeOffset, startBlick)
-        elseif rangeMatch == "onset" then
-            scanMode = "index_onset_range"
-        end
-        for sourceIndex = firstSourceIndex, sourceCount do
+        -- Ends are not ordered. An earlier sustain may cross the left edge.
+        for sourceIndex = 1, sourceCount do
             local noteIndex = requestedNoteIndices ~= nil
                 and requestedNoteIndices[sourceIndex]
                 or sourceIndex
@@ -5488,10 +5549,7 @@ function handlers.get_note_phoneme_data(payload)
                 break
             end
             local absoluteEnd = note:getEnd() + timeOffset
-            local matchesRange = rangeMatch == "onset"
-                and absoluteOnset >= startBlick
-                or absoluteEnd >= startBlick
-            if matchesRange then
+            if absoluteEnd >= startBlick then
                 matchedNoteCount = matchedNoteCount + 1
                 if matchedNoteCount > offset and #notes < limit then
                     serializeMatchedNote(
@@ -6019,41 +6077,45 @@ local function collectPhraseRanges(
             or math.max(maximumEndSeconds, endSeconds)
     end
 
-    local firstNoteIndex = 1
     local scannedNoteCount = 0
-    if rangeMatch == "onset" then
-        firstNoteIndex, scannedNoteCount = findFirstNoteOnsetAtLeast(
-            group,
-            timeOffset,
-            minimumStart
-        )
-    end
     local matched = {}
     local noteIndices = json.array()
-    for noteIndex = firstNoteIndex, group:getNumNotes() do
-        local note = group:getNote(noteIndex)
-        scannedNoteCount = scannedNoteCount + 1
-        local absoluteOnset = note:getOnset() + timeOffset
-        if absoluteOnset > maximumEnd then
-            break
+    local function addMatch(range, noteIndex)
+        range.noteIndices[#range.noteIndices + 1] = noteIndex
+        if matched[noteIndex] then return end
+        matched[noteIndex] = true
+        noteIndices[#noteIndices + 1] = noteIndex
+        if #noteIndices > 256 then
+            raiseBridgeError(
+                "RANGE_RESULT_LIMIT_EXCEEDED",
+                "The combined ranges match more than 256 notes; split the request into smaller batches."
+            )
         end
-        local absoluteEnd = note:getEnd() + timeOffset
-        for rangeIndex = 1, #ranges do
-            local range = ranges[rangeIndex]
-            local matches = rangeMatch == "onset"
-                and absoluteOnset >= range.startPosition
-                or absoluteEnd >= range.startPosition
-            if matches and absoluteOnset <= range.endPosition then
-                range.noteIndices[#range.noteIndices + 1] = noteIndex
-                if not matched[noteIndex] then
-                    matched[noteIndex] = true
-                    noteIndices[#noteIndices + 1] = noteIndex
-                    if #noteIndices > 256 then
-                        raiseBridgeError(
-                            "RANGE_RESULT_LIMIT_EXCEEDED",
-                            "The combined ranges match more than 256 notes; split the request into smaller batches."
-                        )
-                    end
+    end
+    local noteCount = group:getNumNotes()
+    if rangeMatch == "onset" then
+        -- Skip the gaps between sparse ranges. Each note is serialized once
+        -- even when multiple windows include the same onset.
+        for _, range in ipairs(ranges) do
+            local first, last, inspected = findOnsetRange(
+                group, timeOffset, range.startPosition, range.endPosition, noteCount
+            )
+            scannedNoteCount = scannedNoteCount + inspected
+            for noteIndex = first, last do
+                addMatch(range, noteIndex)
+            end
+        end
+        table.sort(noteIndices)
+    else
+        for noteIndex = 1, noteCount do
+            local note = group:getNote(noteIndex)
+            scannedNoteCount = scannedNoteCount + 1
+            local absoluteOnset = note:getOnset() + timeOffset
+            if absoluteOnset > maximumEnd then break end
+            local absoluteEnd = note:getEnd() + timeOffset
+            for _, range in ipairs(ranges) do
+                if absoluteEnd >= range.startPosition and absoluteOnset <= range.endPosition then
+                    addMatch(range, noteIndex)
                 end
             end
         end
@@ -8390,19 +8452,39 @@ end
 
 function handlers.edit_notes(payload)
     payload = requireObject(payload, "payload")
+
+    -- Substitute by original index, then compare complete content as a
+    -- multiset. Onset changes can reorder notes and duplicates matter.
+    local function snapshotNoteContentCounts(state, afterByIndex)
+        local counts = {}
+        for noteIndex = 1, state.noteCount do
+            local content = afterByIndex[noteIndex]
+                or runtimeState.makeNoteContentFingerprint(
+                    state.groupUuid, state.group:getNote(noteIndex)
+                )
+            counts[content] = (counts[content] or 0) + 1
+        end
+        return counts
+    end
+
     return executeCommandPipeline({
         action = "edit_notes",
         freshRead = function()
-            local project, _track, trackIndex, reference, group, groupIndex =
+            local project, _track, trackIndex, _reference, group, groupIndex =
                 resolveGroup(payload)
+            return {
+                project = project,
+                trackIndex = trackIndex,
+                groupIndex = groupIndex,
+                groupUuid = group:getUUID(),
+                group = group,
+                noteCount = group:getNumNotes()
+            }
+        end,
+        guard = function(state)
             local edits = requireArray(payload.edits, "edits", 1, 512)
-            local groupUuid = group:getUUID()
-            local expectedContent =
-                runtimeState.snapshotNoteContent(group)
-            local prepared = {}
             local seen = {}
-            local changedCount = 0
-
+            state.targets = {}
             for index = 1, #edits do
                 local path = "edits[" .. index .. "]"
                 local edit = requireObject(edits[index], path)
@@ -8410,7 +8492,7 @@ function handlers.edit_notes(payload)
                     edit.noteIndex,
                     path .. ".noteIndex",
                     1,
-                    group:getNumNotes()
+                    state.noteCount
                 )
                 if seen[noteIndex] then
                     raiseBridgeError(
@@ -8425,56 +8507,40 @@ function handlers.edit_notes(payload)
                     path .. ".fingerprint",
                     false
                 )
-                local note = validateFingerprint(group, noteIndex, fingerprint)
-                local changesPath = path .. ".changes"
-                local changes =
-                    prepareNoteChanges(note, edit.changes, changesPath)
-                local candidate = note:clone()
-                applyPreparedNoteChanges(candidate, changes, changesPath)
-                local beforeContent =
-                    runtimeState.makeNoteContentFingerprint(groupUuid, note)
-                local expectedAfter =
-                    runtimeState.makeNoteContentFingerprint(
-                        groupUuid,
-                        candidate
-                    )
-                local effective = beforeContent ~= expectedAfter
-                if effective then
-                    changedCount = changedCount + 1
-                    -- The snapshot is sorted below after replacing the original
-                    -- note-owned content at its pre-write index.
-                    for contentIndex = 1, #expectedContent do
-                        if expectedContent[contentIndex] == beforeContent then
-                            expectedContent[contentIndex] = expectedAfter
-                            break
-                        end
-                    end
-                end
-                prepared[#prepared + 1] = {
-                    note = note,
+                state.targets[index] = {
+                    note = validateFingerprint(state.group, noteIndex, fingerprint),
                     noteIndex = noteIndex,
-                    changes = changes,
-                    path = changesPath,
-                    effective = effective,
-                    expectedAfter = expectedAfter
+                    changes = edit.changes,
+                    path = path .. ".changes"
                 }
             end
-            table.sort(expectedContent)
-            return {
-                project = project,
-                trackIndex = trackIndex,
-                groupIndex = groupIndex,
-                groupUuid = groupUuid,
-                reference = reference,
-                group = group,
-                prepared = prepared,
-                changedCount = changedCount,
-                expectedContent = expectedContent
-            }
         end,
         preflight = function(state)
+            local afterByIndex, wanted = {}, {}
+            state.prepared = {}
+            for _, target in ipairs(state.targets) do
+                local changes, candidate =
+                    prepareNoteChanges(target.note, target.changes, target.path)
+                local before =
+                    runtimeState.makeNoteContentFingerprint(state.groupUuid, target.note)
+                local after =
+                    runtimeState.makeNoteContentFingerprint(state.groupUuid, candidate)
+                afterByIndex[target.noteIndex] = after
+                if after ~= before then
+                    wanted[after] = (wanted[after] or 0) + 1
+                    state.prepared[#state.prepared + 1] = {
+                        note = target.note,
+                        changes = changes,
+                        path = target.path
+                    }
+                end
+            end
+            if #state.prepared == 0 then return { changedCount = 0 } end
+
             return {
-                changedCount = state.changedCount
+                changedCount = #state.prepared,
+                expected = snapshotNoteContentCounts(state, afterByIndex),
+                wanted = wanted
             }
         end,
         alreadySatisfied = function(state, _plan)
@@ -8482,6 +8548,7 @@ function handlers.edit_notes(payload)
                 trackIndex = state.trackIndex,
                 groupIndex = state.groupIndex,
                 groupUuid = state.groupUuid,
+                changedCount = 0,
                 editedCount = 0,
                 notes = json.array(),
                 verified = true,
@@ -8489,64 +8556,48 @@ function handlers.edit_notes(payload)
             }
         end,
         mutate = function(state, _plan)
-            for index = 1, #state.prepared do
-                local edit = state.prepared[index]
-                if edit.effective then
-                    applyPreparedNoteChanges(
-                        edit.note,
-                        edit.changes,
-                        edit.path
-                    )
-                end
+            for _, edit in ipairs(state.prepared) do
+                applyPreparedNoteChanges(edit.note, edit.changes, edit.path)
             end
         end,
-        verify = function(state, _plan)
+        verify = function(state, plan)
             local _project, _track, trackIndex, reference, group, groupIndex =
                 resolveGroup(payload)
-            local actualContent =
-                runtimeState.snapshotNoteContent(group)
-            if not runtimeState.noteContentSnapshotsEqual(
-                actualContent,
-                state.expectedContent
-            ) then
+            local actualCount = group:getNumNotes()
+            local function contentMismatch()
                 raiseBridgeError(
                     "HOST_POSTCONDITION_FAILED",
                     "SynthV did not retain the complete requested note edit",
                     {
                         trackIndex = trackIndex,
                         groupIndex = groupIndex,
-                        expectedNoteCount = #state.expectedContent,
-                        actualNoteCount = #actualContent
+                        expectedNoteCount = state.noteCount,
+                        actualNoteCount = actualCount
                     }
                 )
             end
-
-            local wanted = {}
-            for index = 1, #state.prepared do
-                local edit = state.prepared[index]
-                if edit.effective then
-                    wanted[edit.expectedAfter] =
-                        (wanted[edit.expectedAfter] or 0) + 1
-                end
-            end
+            if actualCount ~= state.noteCount then contentMismatch() end
             local notes = json.array()
             local groupUuid = group:getUUID()
-            for noteIndex = 1, group:getNumNotes() do
+            for noteIndex = 1, actualCount do
                 local note = group:getNote(noteIndex)
                 local content =
                     runtimeState.makeNoteContentFingerprint(groupUuid, note)
-                if (wanted[content] or 0) > 0 then
+                local remaining = plan.expected[content] or 0
+                if remaining == 0 then contentMismatch() end
+                plan.expected[content] = remaining - 1
+                if (plan.wanted[content] or 0) > 0 then
                     notes[#notes + 1] =
                         serializeNote(group, reference, note, noteIndex)
-                    wanted[content] = wanted[content] - 1
+                    plan.wanted[content] = plan.wanted[content] - 1
                 end
             end
-            if #notes ~= state.changedCount then
+            if #notes ~= plan.changedCount then
                 raiseBridgeError(
                     "HOST_POSTCONDITION_FAILED",
                     "SynthV retained the Group snapshot but not every edited-note identity",
                     {
-                        expectedEditedCount = state.changedCount,
+                        expectedEditedCount = plan.changedCount,
                         actualEditedCount = #notes
                     }
                 )
@@ -8555,6 +8606,7 @@ function handlers.edit_notes(payload)
                 trackIndex = trackIndex,
                 groupIndex = groupIndex,
                 groupUuid = groupUuid,
+                changedCount = plan.changedCount,
                 editedCount = #notes,
                 notes = notes,
                 verified = true,
