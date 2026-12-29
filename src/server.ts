@@ -2772,11 +2772,16 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       title: "Control SynthV Playback",
       description:
-        "Play, pause, stop, seek, loop, or read the current playback state. Times are in seconds.",
+        "Control playback in seconds. audition loops [timeSeconds, endSeconds) until explicitly stopped or restored. It requires stopped or playing status. restore uses the returned auditionId once to recover only the previous status and playhead. Other playback commands supersede it. Manual seeks inside the window or changes to loop endpoints may be undetectable.",
       inputSchema: z.object({
-        operation: z.enum(["status", "play", "pause", "stop", "seek", "loop"]),
+        operation: z.enum([
+          "status", "play", "pause", "stop", "seek", "loop", "audition", "restore",
+        ]),
         timeSeconds: z.number().finite().min(0).optional(),
         endSeconds: z.number().finite().min(0).optional(),
+        auditionId: z.string().min(1).optional().describe(
+          "Required for restore in the same session. Omit both times or repeat the original audition window exactly.",
+        ),
       }),
       annotations: {
         readOnlyHint: false,

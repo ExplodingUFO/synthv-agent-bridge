@@ -12088,36 +12088,133 @@ function handlers.set_track_mixer(payload)
     })
 end
 
-function handlers.playback(payload)
-    payload = requireObject(payload, "payload")
-    local operation = requireString(payload.operation, "operation", false)
-    local playback = SV:getPlayback()
+do
+-- Local to this executor load. A reload must never restore an earlier session.
+local audition, auditionRevision = nil, 0
 
-    if operation == "play" then
-        playback:play()
-    elseif operation == "pause" then
-        playback:pause()
-    elseif operation == "stop" then
-        playback:stop()
-    elseif operation == "seek" then
-        playback:seek(requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0))
-    elseif operation == "loop" then
-        local beginSeconds = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
-        local endSeconds = requireFiniteNumber(payload.endSeconds, "endSeconds", 0)
-        if endSeconds <= beginSeconds then
-            raiseBridgeError("INVALID_ARGUMENT", "endSeconds must be greater than timeSeconds")
-        end
-        playback:loop(beginSeconds, endSeconds)
-    elseif operation ~= "status" then
-        raiseBridgeError("INVALID_ARGUMENT", "Unsupported playback operation", { operation = operation })
+local function playbackWindow(payload)
+    local first = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
+    local last = requireFiniteNumber(payload.endSeconds, "endSeconds", 0)
+    if last <= first then
+        raiseBridgeError("INVALID_ARGUMENT", "endSeconds must be greater than timeSeconds")
     end
+    return first, last
+end
 
+local function readPlayback(playback, operation)
     return {
         operation = operation,
         status = playback:getStatus(),
         playheadSeconds = playback:getPlayhead()
     }
 end
+
+local function observablePlayhead(seconds)
+    return type(seconds) == "number" and seconds >= 0 and seconds < math.huge
+end
+
+-- The host exposes neither loop endpoints nor a seek event. This is an
+-- interference check, not proof that the original loop is still in effect.
+local function inAuditionWindow(state, window)
+    return state.status == "looping" and observablePlayhead(state.playheadSeconds)
+        and state.playheadSeconds >= window.timeSeconds
+        and state.playheadSeconds < window.endSeconds
+end
+
+local function restorePlayback(playback, payload)
+    local id = requireString(payload.auditionId, "auditionId", false)
+    if not audition or id ~= audition.auditionId then
+        raiseBridgeError("STALE_AUDITION", "This audition is no longer active in this session")
+    end
+    if isProvided(payload.timeSeconds) or isProvided(payload.endSeconds) then
+        local first, last = playbackWindow(payload)
+        if first ~= audition.timeSeconds or last ~= audition.endSeconds then
+            raiseBridgeError("INVALID_ARGUMENT", "The supplied window does not match this audition")
+        end
+    end
+    -- Consume before reading or mutating the host, including on failure.
+    local saved = audition
+    audition = nil
+    if not inAuditionWindow(readPlayback(playback, "status"), saved) then
+        raiseBridgeError("AUDITION_INTERRUPTED", "Playback changed or could not be confirmed. Restore cancelled.")
+    end
+    playback:pause()
+    if playback:getStatus() ~= "stopped" then
+        raiseBridgeError("RESTORE_FAILED", "The host did not pause the audition")
+    end
+    playback:seek(saved.previous.playheadSeconds)
+    local result = readPlayback(playback, "restore")
+    if result.status ~= "stopped" or result.playheadSeconds ~= saved.previous.playheadSeconds then
+        raiseBridgeError("RESTORE_FAILED", "The host did not restore the saved playhead")
+    end
+    if saved.previous.status == "playing" then
+        playback:play()
+        result = readPlayback(playback, "restore")
+        if result.status ~= "playing" or not observablePlayhead(result.playheadSeconds) then
+            raiseBridgeError("RESTORE_FAILED", "The host did not confirm resumed playback")
+        end
+    end
+    return result
+end
+
+function handlers.playback(payload)
+    payload = requireObject(payload, "payload")
+    local operation = requireString(payload.operation, "operation", false)
+    local playback = SV:getPlayback()
+
+    if operation == "audition" or operation == "restore" then
+        if not ownsSession() then
+            audition = nil
+            raiseBridgeError("SYNTHV_SESSION_CHANGED", "The playback session has changed")
+        end
+        if operation == "restore" then return restorePlayback(playback, payload) end
+        local first, last = playbackWindow(payload)
+        local before = readPlayback(playback, "status")
+        if audition and not inAuditionWindow(before, audition) then audition = nil end
+        if (before.status ~= "playing" and before.status ~= "stopped")
+            or not observablePlayhead(before.playheadSeconds) then
+            raiseBridgeError("AUDITION_UNAVAILABLE", "Audition needs a known playhead and stopped or playing status. Existing loops cannot be restored.")
+        end
+        auditionRevision = auditionRevision + 1
+        local id = table.concat({
+            SESSION_TOKEN, "aud", runtimeState.currentRequestTraceId, auditionRevision
+        }, "-")
+        playback:loop(first, last)
+        local result = readPlayback(playback, "audition")
+        if not inAuditionWindow(result, payload) then
+            raiseBridgeError("AUDITION_UNCONFIRMED", "The host did not confirm looping inside the requested window. Check playback manually.")
+        end
+        result.timeSeconds, result.endSeconds = first, last
+        result.auditionId = id
+        result.previous = { status = before.status, playheadSeconds = before.playheadSeconds }
+        audition = result
+        return result
+    elseif operation == "play" then
+        audition = nil
+        playback:play()
+    elseif operation == "pause" then
+        audition = nil
+        playback:pause()
+    elseif operation == "stop" then
+        audition = nil
+        playback:stop()
+    elseif operation == "seek" then
+        local seconds = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
+        audition = nil
+        playback:seek(seconds)
+    elseif operation == "loop" then
+        local beginSeconds, endSeconds = playbackWindow(payload)
+        audition = nil
+        playback:loop(beginSeconds, endSeconds)
+    elseif operation ~= "status" then
+        raiseBridgeError("INVALID_ARGUMENT", "Unsupported playback operation", { operation = operation })
+    end
+
+    local result = readPlayback(playback, operation)
+    if audition and not inAuditionWindow(result, audition) then audition = nil end
+    return result
+end
+end -- playback session
 
 local function invokeActionHandler(action, payload)
     validateSharedGroupWriteSafety(action, payload)
