@@ -300,7 +300,7 @@ function compactTrackNoteGroups(
   }
 }
 
-function stripDiagnostics(root: JsonRecord, preserveComputedPending = false): void {
+export function stripDiagnostics(root: JsonRecord, preserveComputedPending = false): void {
   for (const field of DIAGNOSTIC_FIELDS) {
     if (
       preserveComputedPending &&

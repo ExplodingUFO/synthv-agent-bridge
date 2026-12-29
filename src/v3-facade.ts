@@ -1,3 +1,6 @@
+import { type JsonRecord, asRecord } from "./records.js";
+import { V3_INCLUDE_VALUES } from "./phrase-projection.js";
+import type { ActionToolDefinitions } from "./action-registry.js";
 import type { SessionAccess } from "./access-policy.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -6,7 +9,6 @@ import { z } from "zod";
 import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
 import {
   BridgeError,
-  BridgeProtocolError,
   sessionChangedError,
 } from "./errors.js";
 import { lookupIpcReceipt } from "./ipc/receipts.js";
@@ -25,8 +27,7 @@ import {
 } from "./v3-command-dispatcher.js";
 import {
   createV3Runtime,
-  V3_INCLUDE_VALUES,
-  type ActionToolDefinitions,
+
 } from "./v3-surface.js";
 import { commandPolicyFor } from "./v3-command-policy.js";
 
@@ -54,20 +55,13 @@ function runRequest(
   );
 }
 
-type JsonRecord = Record<string, unknown>;
+
 type RegisterTool = McpServer["registerTool"];
 
 interface SidebarBuildIdentity {
   readonly state: "absent" | "stale" | "matched" | "mismatch";
   readonly buildId?: string;
   readonly ageMs?: number;
-}
-
-function asRecord(value: unknown, path: string): JsonRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new BridgeProtocolError(`${path} must be an object`);
-  }
-  return value as JsonRecord;
 }
 
 function jsonResult(value: unknown, isError = false): CallToolResult {

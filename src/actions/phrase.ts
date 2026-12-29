@@ -5,7 +5,7 @@ import {
   resolvePhraseCursorPayload,
   resolvePhonemeGuardPayload,
 } from "../compact-results.js";
-import { V3_INCLUDE_VALUES } from "../v3-surface.js";
+import { V3_INCLUDE_VALUES } from "../phrase-projection.js";
 import type { ActionDependencies } from "./index.js";
 import {
   indexSchema,

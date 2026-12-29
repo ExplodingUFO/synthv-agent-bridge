@@ -1,3 +1,4 @@
+import { expandContext } from "../src/context-expansion.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -14,7 +15,6 @@ import { parseBridgeRequest } from "../src/protocol.js";
 import { createServer } from "../src/server.js";
 import { V3ContextStore } from "../src/v3-context-store.js";
 import { commandPolicyFor } from "../src/v3-command-policy.js";
-import { v3Testing } from "../src/v3-surface.js";
 
 function toolJson(result: unknown): Record<string, unknown> {
   const root = result as {
@@ -139,7 +139,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
 
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_group_reference",
         {
           cloneIntent: "isolated",
@@ -155,7 +155,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
   );
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_group_reference",
         {
           sourceTrackIndex: 1,
@@ -169,7 +169,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
   );
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_track",
         {
           cloneIntent: "linked",
@@ -181,7 +181,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
     /cloneIntent must be isolated/u,
   );
   assert.deepEqual(
-    v3Testing.expandContext(
+    expandContext(
       "clone_track_shell",
       {
         cloneIntent: "shell",

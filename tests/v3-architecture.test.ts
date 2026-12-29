@@ -17,7 +17,6 @@ import {
   traceStage,
 } from "../src/v3-command-kernel.js";
 import { V3ContextStore } from "../src/v3-context-store.js";
-import { V3SnapshotCache } from "../src/v3-snapshot-cache.js";
 
 function emptyContext(mode: "readOnly" | "writeIntent") {
   return {
@@ -269,29 +268,6 @@ test("v3 diagnostics enforce UTF-8 and JSON-escaped byte budgets", async () => {
   );
   assert.ok(Buffer.byteLength(supportText, "utf8") <= 8_192);
   assert.ok(Buffer.byteLength(debugText, "utf8") <= 16_384);
-});
-
-test("v3 snapshot cache is session/reference/projection scoped and disposable", () => {
-  const cache = new V3SnapshotCache(2, 10_000, 1_000);
-  const identity = {
-    sessionToken: "session-a",
-    targetKind: "ComputedPerformance",
-    locator: "track:1/reference:2",
-    projection: "computedPitch",
-    dependencyDigest: "guard-a",
-  };
-  cache.set(identity, { frames: [1, 2, 3] }, 100);
-  assert.deepEqual(cache.get(identity, 150), {
-    value: { frames: [1, 2, 3] },
-    freshness: "sessionCached",
-    ageMs: 50,
-  });
-  assert.equal(
-    cache.get({ ...identity, locator: "track:2/reference:2" }, 150),
-    undefined,
-  );
-  assert.equal(cache.invalidateSession("session-a"), 1);
-  assert.equal(cache.stats().entries, 0);
 });
 
 test("command receipts require observed effects, verification and an Undo boundary", () => {

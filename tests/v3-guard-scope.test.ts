@@ -1,3 +1,5 @@
+import { expandContext } from "../src/context-expansion.js";
+import { addNestedContexts } from "../src/context-capture.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -14,7 +16,6 @@ import { GuardTokenStore } from "../src/guard-token-store.js";
 import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
 import { createServer } from "../src/server.js";
 import { V3ContextStore } from "../src/v3-context-store.js";
-import { v3Testing } from "../src/v3-surface.js";
 
 type Args = Record<string, unknown>;
 const group = { trackIndex: 1, groupIndex: 2, groupUuid: "private-group" };
@@ -27,7 +28,7 @@ test("two identical compact reads can be transferred to Contexts in either order
   const first = compact();
   const second = compact();
   for (const root of [second, first]) {
-    v3Testing.addNestedContexts("get_automation", root, contexts, tokens, "writeIntent");
+    addNestedContexts("get_automation", root, contexts, tokens, "writeIntent");
     assert.doesNotMatch(JSON.stringify(root), /guardToken|private-/u);
     assert.equal(contexts.resolve(root.contextId as string).automationFingerprints.get("tension"),
       curve.fingerprint);
@@ -37,8 +38,8 @@ test("two identical compact reads can be transferred to Contexts in either order
 test("a sample read binds the exact positions and parameter", () => {
   const contexts = new V3ContextStore();
   const root: Args = { ...curve, samples: [{ position: 0 }, { position: 100 }] };
-  v3Testing.addNestedContexts("sample_automation", root, contexts, new GuardTokenStore());
-  const update = (position: number) => v3Testing.expandContext(
+  addNestedContexts("sample_automation", root, contexts, new GuardTokenStore());
+  const update = (position: number) => expandContext(
     "set_automation_points",
     { parameter: curve.parameter, points: [{ position, value: 0.1 }] },
     root.contextId as string, contexts,
@@ -60,10 +61,10 @@ test("destructive commands require a guard and still accept explicit guarded req
     ["simplify_automation", { ...group, parameter: "tension" }, "expectedFingerprint"],
     ["set_automation_points", { ...group, parameter: "tension" }, "expectedFingerprint"],
   ] as const) {
-    assert.throws(() => v3Testing.expandContext(action, target, undefined, contexts),
+    assert.throws(() => expandContext(action, target, undefined, contexts),
       { code: "INVALID_ARGUMENT" }, action);
     const guarded = { ...target, [guard]: "fresh" };
-    assert.deepEqual(v3Testing.expandContext(action, guarded, undefined, contexts), guarded);
+    assert.deepEqual(expandContext(action, guarded, undefined, contexts), guarded);
   }
 });
 
