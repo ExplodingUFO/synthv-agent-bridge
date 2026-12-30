@@ -7,7 +7,7 @@ import type { LocalCommandOptions } from "../action-registry.js";
 import { BridgeError, BridgeProtocolError } from "../errors.js";
 import { integratedLufs, measureLoudness } from "./loudness.js";
 import { prepareRender } from "./render-files.js";
-import { readWaveWindow } from "./wave.js";
+import { readMappedWave } from "./wave.js";
 
 interface Window {
   startSeconds: number;
@@ -65,10 +65,13 @@ async function prepareClip(
   const source = input.sources[index]!;
   const { fileStartSeconds = 0, expectedFileFingerprint, filePath } = source;
   const reference = input.phrase ?? input;
-  const wave = await readWaveWindow(
+  const wave = await readMappedWave(
     filePath,
-    reference.startSeconds - fileStartSeconds,
-    reference.endSeconds - fileStartSeconds,
+    () => ({
+      startSeconds: reference.startSeconds,
+      endSeconds: reference.endSeconds,
+      fileStartSeconds,
+    }),
     expectedFileFingerprint,
   );
   ensureActive(signal);
@@ -179,6 +182,56 @@ function sameEntry(a: BigIntStats, b: BigIntStats) {
   return a.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs;
 }
 
+interface Output {
+  bytes: Buffer;
+  fingerprint: string;
+}
+
+interface CreatedOutput extends Output {
+  file: string;
+  saved: BigIntStats;
+}
+
+function checkOutput(output: CreatedOutput, current: BigIntStats) {
+  if (
+    !current.isFile() ||
+    !sameEntry(output.saved, current) ||
+    current.nlink !== 1n ||
+    current.size !== BigInt(output.bytes.length)
+  )
+    throw new Error("Output changed");
+}
+
+async function verifyOutput(
+  output: CreatedOutput,
+  buffer: Buffer,
+  signal: AbortSignal,
+) {
+  const { file, bytes, fingerprint } = output;
+  checkOutput(output, await lstat(file, { bigint: true }));
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  const handle = await open(file, flags);
+  try {
+    checkOutput(output, await handle.stat({ bigint: true }));
+    const hash = createHash("sha256");
+    for (let offset = 0; offset < bytes.length; ) {
+      ensureActive(signal);
+      const size = Math.min(bytes.length - offset, buffer.length);
+      const { bytesRead } = await handle.read(buffer, 0, size, offset);
+      if (!bytesRead) throw new Error("Short readback");
+      hash.update(buffer.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    if (hash.digest("hex") !== fingerprint) throw new Error("Readback failed");
+    checkOutput(output, await handle.stat({ bigint: true }));
+  } finally {
+    await handle.close();
+  }
+}
+
 async function writableDirectory(folder: string) {
   try {
     const entry = await lstat(folder, { bigint: true });
@@ -198,60 +251,46 @@ async function writableDirectory(folder: string) {
 async function publish(
   folder: string,
   directory: BigIntStats,
-  files: Map<string, Buffer>,
+  files: Map<string, Output>,
   signal: AbortSignal,
 ) {
-  const created = new Map<string, BigIntStats>();
+  const created: CreatedOutput[] = [];
   async function checkDirectory() {
     const now = await lstat(folder, { bigint: true });
     if (!now.isDirectory() || !sameEntry(directory, now))
       throw new Error("Directory changed");
   }
   try {
-    const check = Buffer.allocUnsafe(256 * 1024);
-    for (const [name, bytes] of files) {
+    for (const [name, output] of files) {
       await checkDirectory();
       ensureActive(signal);
       const file = path.join(folder, name);
-      const handle = await open(file, "wx+", 0o600);
+      const handle = await open(file, "wx", 0o600);
       try {
-        created.set(file, await handle.stat({ bigint: true }));
-        await handle.writeFile(bytes, { signal });
-        await handle.sync();
-        for (let offset = 0; offset < bytes.length; ) {
-          ensureActive(signal);
-          const size = Math.min(bytes.length - offset, check.length);
-          const { bytesRead } = await handle.read(check, 0, size, offset);
-          const expected = bytes.subarray(offset, offset + bytesRead);
-          if (!bytesRead || !check.subarray(0, bytesRead).equals(expected))
-            throw new Error("Readback failed");
-          offset += bytesRead;
-        }
         const saved = await handle.stat({ bigint: true });
-        if (saved.size !== BigInt(bytes.length))
-          throw new Error("Output size changed");
-        created.set(file, saved);
+        created.push({ file, saved, ...output });
+        await handle.writeFile(output.bytes, { signal });
+        await handle.sync();
       } finally {
         await handle.close();
       }
     }
-    await checkDirectory();
-    for (const [file, saved] of created) {
-      const current = await lstat(file, { bigint: true });
-      if (
-        !sameEntry(saved, current) ||
-        current.nlink !== 1n ||
-        current.size !== saved.size ||
-        current.mtimeNs !== saved.mtimeNs ||
-        current.ctimeNs !== saved.ctimeNs
-      )
-        throw new Error("Output changed");
+    // Writers can finalize timestamps at close. Verify the published bytes
+    // through fresh handles after all writes, including the manifest.
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    for (const output of created) {
+      ensureActive(signal);
+      await checkDirectory();
+      await verifyOutput(output, buffer, signal);
     }
+    await checkDirectory();
+    for (const output of created)
+      checkOutput(output, await lstat(output.file, { bigint: true }));
     ensureActive(signal);
   } catch {
     // Never remove an unrelated replacement or an existing destination.
     const remaining: string[] = [];
-    for (const [file, saved] of created) {
+    for (const { file, saved } of created) {
       try {
         await checkDirectory();
         if (!sameEntry(saved, await lstat(file, { bigint: true })))
@@ -349,7 +388,12 @@ export async function exportListeningTest(
     requested,
     ...clips.map((c) => c.level + peakCeilingDbtp - c.peak - 0.001),
   );
-  const output = new Map<string, Buffer>();
+  const output = new Map<string, Output>();
+  function addOutput(name: string, bytes: Buffer) {
+    const fingerprint = createHash("sha256").update(bytes).digest("hex");
+    output.set(name, { bytes, fingerprint });
+    return fingerprint;
+  }
   const files = [];
   const mapping = [];
   const levels = [];
@@ -375,6 +419,7 @@ export async function exportListeningTest(
     levels.push(matchedLufs);
     const id = ids[i]!;
     const name = path.basename(target.paths[i]!);
+    const fileFingerprint = addOutput(name, wav);
     const details = { ...source, gainDb, matchedLufs };
     const frames = pcm[0]!.length;
     files.push({
@@ -385,12 +430,11 @@ export async function exportListeningTest(
       frames,
       fadeFrames,
       durationSeconds: frames / sampleRate,
-      fileFingerprint: createHash("sha256").update(wav).digest("hex"),
+      fileFingerprint,
       ...measured,
       ...(blind ? {} : { source: details }),
     });
     mapping.push({ id, name, ...details });
-    output.set(name, wav);
   }
   const loudnessSpreadLu = Math.max(...levels) - Math.min(...levels);
   if (loudnessSpreadLu > 0.3) matchFailed();
@@ -420,8 +464,8 @@ export async function exportListeningTest(
   };
   const json = (data: unknown) =>
     Buffer.from(JSON.stringify(data, null, 2) + "\n");
-  if (revealFile) output.set(revealFile, json({ manifestFile, mapping }));
-  output.set(manifestFile, json(manifest));
+  if (revealFile) addOutput(revealFile, json({ manifestFile, mapping }));
+  addOutput(manifestFile, json(manifest));
   const summary = {
     action: "export_listening_test",
     undoRecords: 0,

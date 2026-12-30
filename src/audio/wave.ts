@@ -38,6 +38,12 @@ interface Slice {
   totalFrames: number;
 }
 
+interface WindowSelection {
+  startSeconds: number;
+  endSeconds: number;
+  fileStartSeconds?: number;
+}
+
 function invalidWave(): never {
   throw new BridgeError("Malformed RIFF/WAVE file.", "MALFORMED_WAV");
 }
@@ -164,17 +170,26 @@ function parseFormat(bytes: Buffer): Format {
 function makeSlice(
   format: Format,
   dataSize: number,
-  startSeconds: number,
-  endSeconds: number,
+  window: WindowSelection,
 ): Slice {
+  const { startSeconds, endSeconds, fileStartSeconds = 0 } = window;
+  validateWindow(startSeconds, endSeconds, fileStartSeconds);
   if (!dataSize || dataSize % format.blockAlign) invalidWave();
   const totalFrames = dataSize / format.blockAlign;
-  const startFrame = Math.round(startSeconds * format.sampleRate);
-  const endFrame = Math.round(endSeconds * format.sampleRate);
+  const { sampleRate } = format;
+  const startFrame = Math.round((startSeconds - fileStartSeconds) * sampleRate);
+  const endPosition = (endSeconds - fileStartSeconds) * sampleRate;
+  const endFrame = Math.round(endPosition);
   const frames = endFrame - startFrame;
+  // Compare on the original clock when available. For already-subtracted
+  // times, allow only roundoff at the integer EOF (e.g. 4800.000000000001).
+  const pastEnd =
+    window.fileStartSeconds === undefined
+      ? endPosition - totalFrames > Number.EPSILON * totalFrames
+      : endSeconds > fileStartSeconds + totalFrames / sampleRate;
   if (
-    endSeconds > totalFrames / format.sampleRate ||
     endFrame > totalFrames ||
+    pastEnd ||
     frames <= 0 ||
     frames > MAX_FRAMES ||
     frames > MAX_SECONDS * format.sampleRate
@@ -221,7 +236,7 @@ function decode(format: Format, samples: Buffer): Float64Array[] {
 type SelectWindow = (
   sampleRate: number,
   totalFrames: number,
-) => { startSeconds: number; endSeconds: number };
+) => WindowSelection;
 async function scanWave(
   handle: FileHandle,
   fileSize: number,
@@ -295,12 +310,8 @@ async function scanWave(
       factFrames = (await read(Buffer.alloc(4))).readUInt32LE(0);
     } else if (id === "data") {
       if (!format || slice) invalidWave();
-      const { startSeconds, endSeconds } = select(
-        format.sampleRate,
-        size / format.blockAlign,
-      );
-      validateWindow(startSeconds, endSeconds);
-      slice = makeSlice(format, size, startSeconds, endSeconds);
+      const window = select(format.sampleRate, size / format.blockAlign);
+      slice = makeSlice(format, size, window);
       await readPayload(size, slice);
     } else if (id === "LIST") {
       // A wave list is an alternative segmented audio stream, not metadata.
@@ -349,11 +360,16 @@ export async function readWaveWindow(
   );
 }
 
-function validateWindow(startSeconds: number, endSeconds: number) {
+function validateWindow(
+  startSeconds: number,
+  endSeconds: number,
+  fileStartSeconds: number,
+) {
   if (
     !Number.isFinite(startSeconds) ||
     !Number.isFinite(endSeconds) ||
-    startSeconds < 0 ||
+    !Number.isFinite(fileStartSeconds) ||
+    startSeconds < fileStartSeconds ||
     endSeconds <= startSeconds ||
     endSeconds > startSeconds + MAX_SECONDS
   ) {

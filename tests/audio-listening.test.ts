@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
+import fs, {
+  lstat,
   mkdtemp,
   open,
   readFile,
   readdir,
+  rename,
   rm,
+  utimes,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { compareVocalLayers } from "../src/audio/layers.js";
 import { exportListeningTest } from "../src/audio/listening.js";
 import { measureLoudness } from "../src/audio/loudness.js";
 import { readWaveWindow } from "../src/audio/wave.js";
@@ -28,8 +33,8 @@ async function fixture(t: TestContext) {
     rate = 8000,
     channels = 1,
     fileStartSeconds = 2,
+    frames = rate * 2,
   ) {
-    const frames = rate * 2;
     const bytes = silence(channels, frames);
     bytes.writeUInt32LE(rate, 24);
     bytes.writeUInt32LE(rate * 2 * channels, 28);
@@ -61,6 +66,126 @@ async function fixture(t: TestContext) {
 }
 
 const tone = (t: number) => Math.sin(2 * Math.PI * 440 * t);
+
+test("a shifted window ending at EOF keeps all frames and rejects fractional overrun", async (t) => {
+  const { source, settings } = await fixture(t);
+  const sources = [
+    await source("one", tone, 8000, 1, 2, 4800),
+    await source("two", tone, 8000, 1, 2, 4800),
+  ];
+  const input = { ...settings, sources, endSeconds: 2.6 };
+  const layers = { ...settings, layers: { dry: sources[0]! }, endSeconds: 2.6 };
+  const preview = { ...execute, preview: true };
+  const result = await exportListeningTest(input, preview);
+  for (const file of result.files) {
+    assert.equal(file.frames, 4800);
+    assert.equal(file.source?.startFrame, 0);
+    assert.equal(file.source?.endFrameExclusive, 4800);
+  }
+  const comparison = await compareVocalLayers(layers);
+  assert.equal(comparison.layers.dry!.endFrameExclusive, 4800);
+  for (const extraFrames of [0.01, 1]) {
+    const endSeconds = 2.6 + extraFrames / 8000;
+    await assert.rejects(
+      exportListeningTest({ ...input, endSeconds }, preview),
+      { code: "INVALID_AUDIO_WINDOW" },
+    );
+    await assert.rejects(
+      compareVocalLayers({ ...layers, endSeconds }),
+      { code: "INVALID_AUDIO_WINDOW" },
+    );
+  }
+});
+
+async function onFirstOutputClose(
+  t: TestContext,
+  source: string,
+  afterClose: (file: string) => Promise<void>,
+) {
+  const root = path.dirname(source);
+  const probe = await open(source, "r");
+  const proto = Object.getPrototypeOf(probe);
+  await probe.close();
+  const sync = proto.sync;
+  t.mock.method(
+    proto,
+    "sync",
+    async function (this: typeof probe) {
+      await sync.call(this);
+      const close = this.close.bind(this);
+      t.mock.method(this, "close", async () => {
+        await close();
+        const name = (await readdir(root)).find((n) => n.endsWith("_A.wav"))!;
+        await afterClose(path.join(root, name));
+      });
+    },
+    { times: 1 },
+  );
+}
+
+test("a timestamp update at writer close does not invalidate identical bytes", async (t) => {
+  const { source, root, settings } = await fixture(t);
+  const sources = [await source("one", tone), await source("two", tone)];
+  await onFirstOutputClose(t, sources[0]!.filePath, (file) => {
+    const later = new Date(Date.now() + 60_000);
+    return utimes(file, later, later);
+  });
+  const result = await exportListeningTest({ ...settings, sources }, execute);
+  assert.ok("verified" in result && result.verified);
+  const first = result.files[0]!;
+  assert.equal(
+    fingerprint(await readFile(path.join(root, first.name))),
+    first.fileFingerprint,
+  );
+});
+
+test("same-length corruption at close fails verification even with unchanged timestamps", async (t) => {
+  const { source, root, settings } = await fixture(t);
+  const sources = [await source("one", tone), await source("two", tone)];
+  const before = await readdir(root);
+  await onFirstOutputClose(t, sources[0]!.filePath, async (file) => {
+    const { mtimeNs, ctimeNs } = await lstat(file, { bigint: true });
+    const bytes = await readFile(file);
+    bytes[44] = bytes[44]! ^ 1;
+    await writeFile(file, bytes, { flag: "r+" });
+    // Model coarse timestamp resolution without relying on the test filesystem.
+    const original = fs.lstat;
+    const mock = t.mock.method(
+      fs,
+      "lstat",
+      async (...args: Parameters<typeof original>) => {
+        const current = await original(...args);
+        if (args[0] === file) Object.assign(current, { mtimeNs, ctimeNs });
+        return current;
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    });
+  });
+  await assert.rejects(exportListeningTest({ ...settings, sources }, execute), {
+    code: "AUDIO_EXPORT_FAILED",
+  });
+  assert.deepEqual(await readdir(root), before);
+});
+
+test("a byte-identical replacement at close is rejected and left untouched", async (t) => {
+  const { source, root, settings } = await fixture(t);
+  const sources = [await source("one", tone), await source("two", tone)];
+  const original = path.join(root, "original.wav");
+  let replacement = "";
+  await onFirstOutputClose(t, sources[0]!.filePath, async (file) => {
+    await rename(file, original);
+    await writeFile(file, await readFile(original), { flag: "wx" });
+    replacement = file;
+  });
+  await assert.rejects(exportListeningTest({ ...settings, sources }, execute), {
+    code: "AUDIO_CLEANUP_INCOMPLETE",
+  });
+  assert.deepEqual(await readFile(replacement), await readFile(original));
+});
 
 test("preview, guarded file readback, aligned fades, 0.3 LU spread and -1 dBTP estimate", async (t) => {
   const { source, root, settings } = await fixture(t);
