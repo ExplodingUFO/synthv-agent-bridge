@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const bundle = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).bundledRuntime;
 const folder = "SynthV Agent Bridge";
 const executor = "SynthVAgentBridge.lua";
 const sidebar = "SynthVAgentSidebar.lua";
@@ -100,10 +101,12 @@ function updateCheckout(dryRun) {
 
 async function verifyBuild() {
   run(process.execPath, ["--check", "dist/src/cli.js"]);
+  if (bundle) await import("../dist/src/server.js");
   const { readComponentBuildIdentity } = await import("./component-build-identity.mjs");
   const source = await readComponentBuildIdentity(root);
   const { BUILD_IDENTITY } = await import("../dist/src/build-info.js");
   if (
+    (bundle && BUILD_IDENTITY.node.buildFingerprint !== bundle.buildFingerprint) ||
     BUILD_IDENTITY.version !== source.version || BUILD_IDENTITY.protocolVersion !== 3 ||
     BUILD_IDENTITY.executor.buildId !== source.executorBuildId ||
     BUILD_IDENTITY.sidebar.buildId !== source.sidebarBuildId
@@ -111,6 +114,23 @@ async function verifyBuild() {
     throw new Error("Compiled server and Lua builds differ. Installation stopped.");
   }
   return source;
+}
+
+function printConnection() {
+  const command = path.join(root, "runtime", process.platform === "win32" ? "node.exe" : "node");
+  const args = [path.join(root, "dist", "src", "cli.js")];
+  const config = JSON.stringify({ mcpServers: { "synthv-agent-bridge": { command, args } } }, null, 2) + "\n";
+  const destination = path.join(root, "mcp-config.json");
+  // Leave any user-edited settings intact. The console always shows the current paths.
+  try {
+    writeFileSync(destination, config, { flag: "wx", mode: 0o600 });
+    console.log(`MCP connection settings saved to ${destination}`);
+  } catch (error) {
+    if (error.code !== "EEXIST") console.warn(`Could not save ${destination} (${error.code}).`);
+  }
+  console.log("In SynthV, choose Scripts > SynthV Agent Bridge > Start SynthV Agent Bridge.");
+  console.log("Connect a local stdio MCP client with these settings:");
+  console.log(config);
 }
 
 function install(target, source, withoutSidebar, noReload) {
@@ -187,17 +207,25 @@ async function setup() {
   if (!dryRun && lstat(path.join(root, "node_modules"))?.isSymbolicLink()) {
     throw new Error("Setup cannot replace linked node_modules. Run Setup in a standalone copy.");
   }
-  updateCheckout(dryRun);
+  if (bundle && (process.platform !== bundle.platform || process.arch !== bundle.arch)) {
+    throw new Error(`Open Setup from the ${bundle.platform} ${bundle.arch} package using its included Node.js runtime.`);
+  }
+  if (!bundle) updateCheckout(dryRun);
   if (dryRun) {
-    console.log("Would run npm ci --ignore-scripts and npm run build, then verify the server and back up changed scripts.");
+    console.log(bundle
+      ? "Would verify the bundled server and back up changed scripts."
+      : "Would run npm ci --ignore-scripts and npm run build, then verify the server and back up changed scripts.");
     console.log(`Would install the Bridge ${withoutSidebar ? "without" : "with"} Sidebar${values["no-reload"] ? " without reload" : " and request reload if running"}.`);
     return;
   }
-  npm("ci", "--ignore-scripts", "--include=dev", "--no-audit", "--no-fund");
-  npm("run", "build");
+  if (!bundle) {
+    npm("ci", "--ignore-scripts", "--include=dev", "--no-audit", "--no-fund");
+    npm("run", "build");
+  }
   const source = await verifyBuild();
   install(target, source, withoutSidebar, values["no-reload"]);
   console.log(`Setup complete (${source.version}). Follow any restart instructions above, then reconnect your MCP host.`);
+  if (bundle) return printConnection();
   console.log(`For stdio, configure your host to run node dist/src/cli.js from ${root}`);
   console.log("Use npm run doctor to check the connection.");
 }

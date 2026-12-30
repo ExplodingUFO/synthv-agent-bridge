@@ -1,315 +1,99 @@
 # SynthV Agent Bridge
 
-[English](README.md) | [简体中文](README_CN.md)
+[English](README.md) · [简体中文](README_CN.md) · [Releases](https://github.com/ExplodingUFO/synthv-agent-bridge/releases) · [Changelog](CHANGELOG.md)
 
-A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
-that lets any stdio MCP host read and edit the project open in **Synthesizer V
-Studio 2 Pro**.
+[![CI](https://github.com/ExplodingUFO/synthv-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ExplodingUFO/synthv-agent-bridge/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-- Uses SynthV's public Lua scripting API for project edits. It never parses or rewrites
-  `.svp` files.
-- Stays local. It opens no network port and calls no AI API.
-- Checks the target before each project write, opens one SynthV Undo record
-  for the change and reports what the host can verify.
+Connect your AI assistant to **Synthesizer V Studio 2 Pro** through MCP. Work with the phrase selected in the editor, preview changes, and compare a fresh vocal render against a reference without starting playback.
 
-**Silent rendering and tuning.** Stop playback, open the Render panel and select
-the destination and WAV outputs. `render_audio` uses macOS Accessibility or
-experimental Windows UI Automation. It exports all selected tracks and mixes.
-Use `export_audio_window` to cut up to eight stems and `analyze_audio_window`
-to inspect levels, peaks and FFT bins without playback.
+> “Compare this phrase with my reference vocal. Find where the pitch drifts, try a correction on the selected notes, then render again and show me the difference.”
 
-Copy the [example plan](docs/tune.example.json), set local paths, target, bounds
-and goals, and confirm audio rights. Preview with `npm run tune -- --config plan.json`.
-Add `--apply` to measure, adjust one control, re-render and keep the best verified
-value. Add `--restore` as well to return to the original value. Each edit has
-its own Undo record. See the [action reference](docs/actions.md#silent-tuning).
+## Download v0.5.0
 
-**Vocal comparison.** On authorized isolated vocals, use `detect_vocal_pitch`
-for F0 and periodic modulation, then `compare_vocal_performance` for timing,
-dynamics and pitch after transposition. Inspect sampled curves with
-`analyze_correlations` and controlled trials with `analyze_parameter_sensitivity`.
+Pick the package for your computer. Each includes Node.js, the MCP server, the SynthV scripts and the installer. Setup runs offline.
 
-**Video demo:** [SynthV Agent Bridge on Bilibili](https://www.bilibili.com/video/BV1kU3P6LEoF)
+| System | x64 | ARM64 | Run after extraction |
+| --- | --- | --- | --- |
+| Windows | [Intel / AMD](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-windows-x64.zip) | [Windows on Arm](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-windows-arm64.zip) | Double-click `Setup.cmd` |
+| macOS | [Intel](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-macos-x64.zip) | [Apple silicon](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-macos-arm64.zip) | Double-click `Setup.command` |
+| Linux | [x64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-linux-x64.tar.gz) | [ARM64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-linux-arm64.tar.gz) | Run `./Setup.sh` |
 
-## Status
+[Release notes](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0) · [SHA-256 checksums](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/SHA256SUMS.txt) · [Video demo](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
-**v0.5.0 candidate · protocol v3.** Silent tuning was tested on macOS with
-SynthV Studio 2 Pro 2.3.1. Windows UIA still needs real-host validation. Rebuild the server, install and reload the matching Lua scripts, and
-reconnect the MCP client. Test writes on a saved working copy.
+## Connect your editor
 
-## What it can do
+Use Synthesizer V Studio 2 Pro 2.1.2 or later and an MCP client that supports local stdio servers.
 
-| Area | Capabilities |
-|---|---|
-| Project inspection | Tracks, Note Groups, notes, selection, tempo and time signatures, computed phonemes and pitch, Automation, mixer and editor state. |
-| Notes and lyrics | Add, edit, delete, transpose and humanize notes; fit lyrics; set language, sing/rap type, detune and note attributes. |
-| Voice and phonemes | Group Voice and Vocal Mode parameters, copying stored Voice settings between Groups, phoneme sequences, phoneset (X-SAMPA) overrides, syllable timing and per-phoneme strength. |
-| Pitch and expression | Smart Pitch controls, AI Retakes, and scoop, falloff, vibrato, crescendo and breathiness presets. |
-| Automation | Read, add, sample, simplify and clear parameter curves, including Vocal Mode curves; set curve interpolation on SynthV 2.3.0+. |
-| Tracks and Groups | Create, update and delete Tracks, library Note Groups and linked Group references; set a Note Group's scale on SynthV 2.3.0+. |
-| Score import | Inspect a local MusicXML or MIDI file and import one monophonic lane you have the rights to use. |
-| Editor and playback | Selection, viewport, grid snapping, coordinate and time conversion, clipboard, dialogs and playback. |
+1. **Install.** Open SynthV once. Extract the whole archive to a permanent, writable folder and run Setup. Keep the folder there. Your MCP client runs the server from it.
+2. **Start the Bridge.** In SynthV choose **Scripts → Rescan**, then **SynthV Agent Bridge → Start SynthV Agent Bridge**. Reopen SynthV to load the optional connection sidebar.
+3. **Connect your assistant.** Copy the server entry from the generated `mcp-config.json` into your client's MCP settings. Reconnect and ask the assistant to run `sv_status`. Look for `connected: true` and `fresh: true`.
 
-## How it works
+For a custom script location, choose **Scripts → Open Scripts Folder** and pass that directory to Setup with `--target`.
 
-```text
-MCP host (Codex, Claude Code, …)
-        │  MCP over stdio
-        ▼
-TypeScript MCP server ── node dist/src/cli.js
-        │  JSON request/response files in a shared local directory
-        ▼
-SynthVAgentBridge.lua ── a persistent script inside SynthV
-        │  SynthV scripting API
-        ▼
-The project open in Synthesizer V Studio 2 Pro
+**Upgrading** · Close the MCP connection. Extract the new package into a fresh folder, run Setup and reconnect using the new configuration. Setup backs up changed Lua scripts. Rescan and restart the Bridge when prompted.
+
+## Work with a performance
+
+| Task | What to ask your assistant |
+| --- | --- |
+| Inspect a phrase | “Show the selected phrase, its note boundaries and the pitch curve. Flag gaps between notes.” |
+| Edit precisely | “Preview a 2 dB rise across the last two beats. Keep all points outside the selection.” |
+| Compare vocals | “Align the two vocal clips. Compare pitch shape, dynamics and vibrato, and tell me how much voiced audio matched.” |
+| Export silently | “Save seconds 12–18 from the lead and harmony as separate WAVs and show their spectral peaks.” |
+
+A preview shows the proposed changes. Each applied project edit creates one SynthV Undo record. Choose the singer in SynthV and share the Vocal Mode names from its panel when editing singing styles.
+
+### Silent rendering and tuning
+
+Stop playback, open **Render**, and select the WAV outputs and folder. The native helper uses Accessibility on macOS or UI Automation on Windows. Linux uses desktop handoff. In handoff mode the operator or desktop agent exports the requested prefix, then processing resumes automatically.
+
+SynthV exports every checked track and mix. The Bridge verifies fresh files, cuts matching windows from up to eight stems, and measures pitch, loudness and spectrum locally. A tuning run changes one control at a time, compares the new render with your reference and keeps the best measured value.
+
+<details>
+<summary>Run a tuning plan from the terminal</summary>
+
+Copy [tune.example.json](docs/tune.example.json) to `plan.json`. Choose the project, reference, track, time range, control and goals. Set `rightsConfirmed` to true for authorized audio. From the extracted folder, preview the plan first.
+
+```sh
+./runtime/node scripts/tune-vocal.mjs --config plan.json
+./runtime/node scripts/tune-vocal.mjs --config plan.json --apply
 ```
 
-The Agent decides what to change. The MCP server validates and routes the
-request. The Lua script reads live state, checks guards, writes inside one Undo
-record and verifies what SynthV kept. You listen and approve. See
-[responsibility boundaries](docs/responsibility-boundaries.md) and
-[architecture](docs/architecture.md).
+On Windows use `.\runtime\node.exe`. Add `--restore` to the second command to restore the starting value after measuring. [Tuning parameters and examples](docs/actions.md#silent-tuning)
 
-## Requirements
+</details>
 
-- Synthesizer V Studio **2 Pro 2.1.2 or later** (the Basic edition has no
-  scripting).
-- Node.js **20.10 or later**.
-- An MCP host that can launch a local stdio server.
+## MCP interface
 
-## Quick start
-
-The [Quickstart](docs/quickstart.md) ([中文](docs/quickstart_cn.md)) covers
-each step in detail.
-
-**One-click install or upgrade.** With Node.js and npm installed, double-click
-`Setup.command` on macOS or `Setup.cmd` on Windows, or run `npm run setup`.
-Then continue at step 3. Setup backs up changed scripts. A clean checkout on
-`main` tracking a remote `main` can fast-forward. Other branches use the current
-revision. For ZIP upgrades, unpack the new version and run its launcher.
-Use `npm run setup -- --dry-run` to check the destination or follow steps 1–2
-for manual installation.
-
-1. **Build the server.**
-
-   ```bash
-   git clone https://github.com/SynthVCopilot/synthv-agent-bridge.git
-   cd synthv-agent-bridge
-   npm install
-   npm run build
-   ```
-
-2. **Install the SynthV scripts.** In SynthV, choose **Scripts → Open Scripts
-   Folder** and pass that folder to the installer:
-
-   ```bash
-   npm run install:synthv -- --target "/path/to/Synthesizer V Studio 2/scripts"
-   ```
-
-   This creates a `SynthV Agent Bridge` subfolder. Add `--without-sidebar` to
-   skip the optional status panel.
-
-3. **Start the Bridge.** In SynthV, choose **Scripts → SynthV Agent Bridge →
-   Start SynthV Agent Bridge**. It keeps running in the background.
-
-4. **Connect your MCP host.** This repository ships project profiles for
-   [Codex](docs/hosts/codex.md) (`.codex/config.toml`) and
-   [Claude Code](docs/hosts/claude-code.md) (`.mcp.json`). Any other stdio
-   host can run `node dist/src/cli.js`.
-
-5. **Check the connection.** Ask the Agent to call `sv_status`. A healthy
-   Bridge reports `"connected": true` and `"fresh": true`. For a local report,
-   run:
-
-   ```bash
-   npm run doctor -- --target "/path/to/Synthesizer V Studio 2/scripts"
-   ```
-
-The guided *Twinkle Star* demo and the Agent's working rules are a separate
-[`synthv-copilot` skill plugin](https://github.com/SynthVCopilot/SKILLS).
-
-### Updating
-
-To check for a new release:
-
-```bash
-npm run doctor -- --check-updates
-```
-
-Doctor works offline unless you pass this flag.
-
-To update:
-
-```bash
-npm run update
-```
-
-This fast-forwards your checkout, reinstalls dependencies, rebuilds, and
-reinstalls the SynthV scripts where you last installed them. It stops without
-changing anything if you have uncommitted edits. Afterwards:
-
-1. If it says the Bridge runtime changed, choose **Scripts → Rescan** in SynthV
-   and start the Bridge again. Rescan stops a running Bridge.
-2. Reconnect your MCP host so it loads the new build.
-
-To hear about new releases on GitHub, choose **Watch → Custom → Releases** on
-the repository page.
-
-## Singers and Vocal Modes
-
-SynthV's scripting API cannot tell which singer a Group uses, and it does not
-list Vocal Modes (singing styles) whose values you have never changed. Before
-the Agent edits Vocal Modes:
-
-1. Select the Note Group and choose its singer in SynthV.
-2. Give the Agent the full list of Vocal Mode names exactly as the panel shows
-   them, or attach a screenshot of the complete panel.
-
-```text
-Current singer Vocal Modes: Airy, Bright, Cool, Dark, Emotional, Power, Solid, Sweet.
-```
-
-Repeat this after changing the singer. Edits that do not touch Vocal Modes do
-not need it.
-
-## Using the tools
-
-The six MCP tools provide a catalog of 74 actions, including disabled actions.
-Use `sv_describe` to check availability, input schemas and required guards.
+Six tools expose 74 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.
 
 | Tool | Purpose |
-|---|---|
-| `sv_status` | Check connection and builds. Use `host` for edit limits, `receipt` with a `traceId` for outcomes and `stopWrites` to stop further project writes and audio exports in this process. |
-| `sv_describe` | Inspect the catalog, an action schema or the target and guard coverage of a `contextId`. |
-| `sv_query` | Read project state, phrases and metadata. Select note columns with `noteFields`. |
-| `sv_command` | Preview and apply guarded project edits with one Undo record or render and cut local WAVs with no project Undo. |
-| `sv_ui` | Selection, viewport, clipboard, dialogs, snapping, coordinates and playback. |
-| `sv_review` | Optional side-panel status. |
+| --- | --- |
+| `sv_status` | Check the connection, editor capabilities and command receipts |
+| `sv_describe` | Discover actions, schemas and target context |
+| `sv_query` | Read the project or analyze local audio |
+| `sv_command` | Preview edits, apply changes, render and slice WAVs |
+| `sv_ui` | Control selection, view and playback |
+| `sv_review` | Inspect sidebar status |
 
-For edits that use a Context, follow these steps.
+The server communicates with a persistent Lua script through local files. SynthV owns the open project. Audio processing runs on your machine.
 
-1. Read the target with `sv_query` and `contextMode: "writeIntent"`.
-2. Pass that `contextId` to `sv_command`. To preflight first, set the top-level
-   `preview: true`, review the result, then submit again without that flag.
-3. If the result reports `STALE_*` or `SYNTHV_SESSION_CHANGED`, read again.
-   Never guess.
+## Build from source
 
-Indices are 1-based, note positions are Group-local blicks, and playback times
-are seconds. The [action reference](docs/actions.md) lists every action and
-explains Contexts, Guard Tokens, paging and compact responses.
+With Node.js 20.10 or later, npm and Git installed, run these commands.
 
-## Example requests
-
-```text
-Read the selected notes. Show the planned change, then lengthen only the final
-note by half a quarter note.
+```sh
+git clone https://github.com/ExplodingUFO/synthv-agent-bridge.git
+cd synthv-agent-bridge
+npm run setup
 ```
 
-```text
-Read the current Group's loudness and add a gentle 3 dB crescendo across the
-selected phrase without touching points outside it.
-```
+The stdio entry point is `node dist/src/cli.js`. Run `npm run doctor` to check the connection and `npm run check` to run the test suite. On macOS, Command Line Tools build the native render helper.
 
-```text
-Set the current Note Group's scale to D Dorian.
-```
+[Action reference](docs/actions.md) · [Source setup](https://github.com/ExplodingUFO/synthv-agent-bridge/blob/main/docs/quickstart.md) · [Configuration](https://github.com/ExplodingUFO/synthv-agent-bridge/blob/main/.env.example) · [Architecture](https://github.com/ExplodingUFO/synthv-agent-bridge/blob/main/docs/architecture-v3.md) · [Security](SECURITY.md) · [Contributing](https://github.com/ExplodingUFO/synthv-agent-bridge/blob/main/CONTRIBUTING.md)
 
-```text
-Inspect D:\scores\melody.musicxml without editing SynthV. Show the parts,
-overlaps and a note preview. Import one lane only after I confirm I have the
-rights to use it.
-```
+## Credits
 
-More examples are in [examples/prompts.md](examples/prompts.md).
+This fork builds on [SynthVCopilot/synthv-agent-bridge](https://github.com/SynthVCopilot/synthv-agent-bridge) and Haruki Okada’s [mcp-svstudio](https://github.com/ocadaruma/mcp-svstudio). Synthesizer V and Synthesizer V Studio are trademarks of Dreamtonics.
 
-## Configuration
-
-The MCP server and the SynthV script must use the **same IPC directory**.
-
-| Variable | Default | Meaning |
-|---|---:|---|
-| `SYNTHV_AGENT_BRIDGE_DIR` | OS temp directory | Shared IPC directory. Create it before starting the SynthV script. |
-| `SYNTHV_AGENT_BRIDGE_TIMEOUT_MS` | `30000` | Maximum wait for a response. |
-| `SYNTHV_AGENT_BRIDGE_POLL_MS` | `10` | Response polling interval. |
-| `SYNTHV_AGENT_BRIDGE_LOCK_WAIT_MS` | `1000` | Wait for the single-writer lock before `BRIDGE_BUSY`. |
-| `SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS` | `60000` | Age after which abandoned requests and locks are recovered. Must exceed the timeout. |
-| `SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS` | `5000` | Maximum heartbeat age treated as connected. |
-
-Optionally set `SYNTHV_AGENT_BRIDGE_POLICY` at launch to limit actions,
-write targets, count and duration. See [.env.example](.env.example).
-The default permits all actions allowed by the stability and target guards.
-
-**Windows with WSL:** the simplest setup runs the MCP server with Windows
-Node.js. If the server runs inside WSL, leave the variable unset for SynthV
-(it uses `%TEMP%`) and set
-`SYNTHV_AGENT_BRIDGE_DIR=/mnt/c/Users/<you>/AppData/Local/Temp` for the server.
-
-## Limitations
-
-- **Stability limits.** Native crash risks keep isolated reference clones,
-  Note Group clones, Track and Track-shell clones, harmony Tracks and
-  transactions disabled. Linked references work. `copy_group_voice` is experimental.
-- **Not in SynthV's scripting API:** saving the project, rendering audio,
-  reading or choosing the singer, and listing untouched Vocal Modes.
-- **SynthV 2.3.0:**
-  - Notes can no longer go into a Track's main Group; the Bridge puts new notes
-    in a separate Group by default.
-  - Track FX parameters are read-only.
-  - See the [2.3.0 runtime notes](docs/sv2-api-coverage-v3.md#synthv-230-runtime-delta).
-- **One request at a time.** A second client waits briefly, then gets
-  `BRIDGE_BUSY`.
-- **Timeouts are ambiguous.** SynthV may still finish a timed-out write, so the
-  Agent should check the receipt and reread the target before retrying.
-- **Partial recovery.** A failed write that reports `undoRequired: true` needs
-  one **Edit → Undo** in SynthV before anything else.
-- **Score import limits.** Imports are limited to 512 notes from one monophonic
-  lane of a local file. Source tempo is reported, never applied.
-
-Full coverage of the SynthV API is in the
-[API coverage matrix](docs/sv2-api-coverage-v3.md). Planned work is in the
-[roadmap](docs/roadmap.md).
-
-## Development
-
-```bash
-npm run check          # type-check, build and run all tests
-npm run doctor         # check local Runtime, Bridge and MCP state
-npm run inspector      # open the MCP Inspector
-luac5.4 -p synthv/SynthVAgentBridge.lua synthv/StopSynthVAgentBridge.lua synthv/SynthVAgentSidebar.lua
-```
-
-CI runs the TypeScript tests on Node 20 and 22, parses the Lua scripts with
-Lua 5.4, and runs the Bridge and side panel against a mock SynthV host. See
-[CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
-
-## Documentation
-
-| Topic | Document |
-|---|---|
-| Setup | [Quickstart](docs/quickstart.md) · [快速开始](docs/quickstart_cn.md) · [Codex](docs/hosts/codex.md) · [Claude Code](docs/hosts/claude-code.md) |
-| Using the tools | [Action reference](docs/actions.md) · [Errors](docs/errors-v3.md) · [Example prompts](examples/prompts.md) |
-| Design | [Architecture](docs/architecture.md) · [v3 architecture](docs/architecture-v3.md) · [Protocol](docs/protocol.md) · [Responsibility boundaries](docs/responsibility-boundaries.md) · [ADRs](docs/adr/README.md) |
-| Side panel | [Native connection panel](docs/sidebar.md) |
-| Coverage and status | [SynthV API coverage](docs/sv2-api-coverage-v3.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) |
-
-## Security and privacy
-
-The Bridge uploads nothing. Any MCP host you connect can read your project and
-request edits, so connect only clients you trust and review destructive
-changes. See [SECURITY.md](SECURITY.md).
-
-## Acknowledgements
-
-The design was inspired by Haruki Okada's proof of concept
-[`ocadaruma/mcp-svstudio`](https://github.com/ocadaruma/mcp-svstudio), which
-showed that an MCP server and a persistent SynthV Lua script can talk through
-files.
-
-Synthesizer V and Synthesizer V Studio are products and trademarks of
-Dreamtonics. This independent project is not affiliated with or endorsed by
-Dreamtonics.
-
-## License
-
-Apache License 2.0. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE)

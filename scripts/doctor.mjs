@@ -180,7 +180,9 @@ record(
 const buildFresh =
   newestBuildInputMtimeMs !== null &&
   buildInfoStat !== null &&
-  buildInfoStat.mtimeMs + 1_000 >= newestBuildInputMtimeMs &&
+  (packageManifest.bundledRuntime
+    ? packageManifest.bundledRuntime.buildFingerprint === expectedBuildFingerprint
+    : buildInfoStat.mtimeMs + 1_000 >= newestBuildInputMtimeMs) &&
   buildInfo?.EXECUTOR_BUILD_ID === sourceExecutorBuildId &&
   buildInfo?.SIDEBAR_BUILD_ID === sourceSidebarBuildId &&
   typeof expectedBuildFingerprint === "string" &&

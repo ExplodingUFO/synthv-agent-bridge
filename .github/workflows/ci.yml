@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [windows-latest, macos-15-intel, ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,38 +97,30 @@ jobs:
           dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
       - name: Test configuration and installer behavior
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
-
-  release-assets:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [node, setup]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Package the tagged setup sources and verify checksums
+      - name: Build offline packages and exercise the native installer
         shell: bash
         run: |
-          version="$(jq -er .version package.json)"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "Tag must match package.json version v$version" >&2
-            exit 1
+          set -euo pipefail
+          arch="$(node -p 'process.arch')"
+          args=(--arch "$arch")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args=()
           fi
-          name="synthv-agent-bridge-$version"
-          mkdir assets
-          for format in zip tar.gz; do
-            git archive --format="$format" --prefix="$name/" -o "assets/$name.$format" HEAD -- \
-              .npmrc .mcp.json ':(glob).*/config.toml' package.json package-lock.json tsconfig.json Setup.command Setup.cmd \
-              src legacy-sv1 scripts synthv docs LICENSE README.md README_CN.md
+          node scripts/package-release.mjs "${args[@]}"
+          for file in output/release/*-"$arch".{tar.gz,zip}; do
+            if [[ -f "$file" ]]; then
+              node scripts/test-release.mjs "$file"
+              exit 0
+            fi
           done
-          cd assets
-          sha256sum "$name.zip" "$name.tar.gz" > SHA256SUMS
-          sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          echo "No package for $arch" >&2
+          exit 1
+      - name: Store verified release packages
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-${{ github.ref_name }}
-          path: assets/
+          name: release-assets-${{ github.ref_name }}-${{ matrix.os }}
+          path: output/release/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

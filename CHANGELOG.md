@@ -2,59 +2,33 @@
 
 All notable changes will be documented in this file.
 
-## 0.5.0 (unreleased)
+## 0.5.0 - 2026-12-30
 
-Rebuild Node and reinstall and reload the matching Lua scripts together.
-Tested on macOS with Synthesizer V Studio 2 Pro 2.3.1. Long-run and cross-platform
-host verification remain open.
+[Download for Windows, macOS and Linux](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0)
 
-### Changes
+### Installation
 
-- Automate silent WAV exports from the Render panel with macOS AX, an
-  experimental Windows UIA driver or a desktop handoff. Verify fresh outputs.
-- Run a bounded, single-control vocal tuning loop over stdio. Reuse reference
-  features after fresh SHA-256 checks and remeasure reapplied improvements.
+- Ship x64 and ARM64 packages with Node.js, production dependencies, and the compiled MCP server. Run Setup offline and use the generated `mcp-config.json` to connect.
+- Preserve changed Lua scripts during upgrades. Verify the packaged server by its content fingerprint.
+- Run installation, repeat upgrade and stdio connection tests in GitHub Actions on Windows, macOS and Linux.
 
-- Track vocal F0 and periodic modulation, compare aligned phrasing across
-  different timbres, estimate lagged correlations and measure single-parameter
-  sensitivity from local renders or numeric observations.
+### Vocal editing and analysis
 
-- Run `Setup.command`, `Setup.cmd` or `npm run setup` to install and upgrade.
-  CI checks the runtime on Linux and setup on Windows and macOS.
-- Analyze local WAV windows and save fingerprint-checked aligned clips
-  without playback. Use SynthV's Render panel to produce source WAVs.
-- Resolve a phrase from a single arrangement selection, distinguish empty
-  phoneme slots from valid results and honor full phoneme detail requests.
+- Render the selected WAV outputs directly from the SynthV Render panel with macOS Accessibility or Windows UI Automation. Support desktop handoff for other setups.
+- Save matching windows from up to eight stems. Measure levels, spectral peaks, individual FFT bins, fundamental frequency and vibrato locally.
+- Align two performances by timeline, lag or elastic timing. Measure pitch contour, dynamics, voicing coverage, correlations and parameter sensitivity.
+- Tune track gain, Group Voice or note detune against a reference. Preview the plan, verify each trial and keep the best value or restore the original. Reuse measured reference features after a fresh file hash.
 
-- Keep the six MCP tools and protocol v3. Discover action schemas, availability,
-  Context coverage and executor edit limits on demand. Register actions by domain.
-- Preview ordinary commands without opening Undo. Inspect late receipts by trace
-  ID, stop pending writes, and optionally scope each process with a launch policy.
-- Follow selection revisions, request phrase coordinates and tuning controls,
-  audition a loop, and restore the previous playhead and playback status once.
-- Select note columns, inspect Group references and read scoped metadata with
-  `get_script_data`. Reduce repeated scans and size automatic pages by UTF-8 bytes.
-- Recheck session, shared references, object identity, mixer state and host effects.
-  Reject ambiguous score lanes. Bind import to one hash-checked local snapshot.
-- Mark intentional note gaps with `restBefore`. Expression presets require explicit
-  strength or curve endpoints. Retake activation reports its verification limits.
-- Check the installed executor, compiled build and fresh reload results in
-  diagnostics and release validation.
+### Editor integration
 
-### Security
+- Keep the six MCP tools and protocol v3. Discover action availability, target context and SynthV edit ranges on demand.
+- Preview edits, look up delayed command receipts by trace ID, limit per-process writes and restore the playhead after a loop audition.
+- Resolve phrase selections in the arrangement, select note columns, page large results by UTF-8 size and reduce repeated scans of shared groups.
+- Verify session, target, mixer state and shared references on writes. Bind score imports to the inspected file and preserve explicit note gaps.
 
-- Updated transitive `hono` to `4.13.28` for `GHSA-fchq-xxfc-3c5m`.
+### Dependencies
 
-- Refreshed `cross-spawn` from `7.0.6` to `7.1.2` in `package-lock.json` to
-  clear advisory `GHSA-ghv9-86vm-4v8m` caught by CI `npm audit`.
-
-### Documentation
-
-- Documented responsibility boundaries and timing, coordinate, async-read,
-  playback-tracking, and audio-rights invariants for audio-capable MCP hosts in
-  `docs/responsibility-boundaries.md`, `docs/responsibility-boundaries_cn.md`,
-  and `skill/synthv-bridge-skill/SKILL.md`, keeping the Runtime deterministic,
-  offline and client-neutral.
+- Update `hono` to 4.13.28 and `cross-spawn` to 7.1.2.
 
 ## 0.3.2 - 2026-11-03
 

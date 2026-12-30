@@ -1,7 +1,7 @@
-# Quickstart
+# Build from source
 
-This guide installs the host-neutral SynthV Agent Bridge Runtime. It does not
-install Agent prompts or edit any user-global Codex/Claude configuration.
+For an offline installation, [choose a release package](../README.md#download-v050).
+The following steps cover a development checkout with Node.js and npm.
 
 ## 1. Requirements
 
@@ -23,7 +23,7 @@ npm --version
 Choose any non-system drive or workspace you control:
 
 ```powershell
-git clone https://github.com/SynthVCopilot/synthv-agent-bridge.git D:\synthv-agent-bridge
+git clone https://github.com/ExplodingUFO/synthv-agent-bridge.git D:\synthv-agent-bridge
 Set-Location D:\synthv-agent-bridge
 npm install
 npm run build

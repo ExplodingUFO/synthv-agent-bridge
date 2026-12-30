@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { loadConfig, SERVER_VERSION } from "../dist/src/config.js";
@@ -25,7 +26,7 @@ export async function openClient(traceEnabled) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["dist/src/cli.js"],
-    cwd: process.cwd(),
+    cwd: fileURLToPath(new URL("../", import.meta.url)),
     env: validationEnvironment(process.env, traceEnabled),
     stderr: "pipe",
   });

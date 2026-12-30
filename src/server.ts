@@ -16,7 +16,7 @@ export function createServer(config: BridgeConfig): McpServer {
     {
       name: SERVER_NAME,
       version: SERVER_VERSION,
-      websiteUrl: "https://github.com/SynthVCopilot/synthv-agent-bridge",
+      websiteUrl: "https://github.com/ExplodingUFO/synthv-agent-bridge",
     },
     {
       instructions:

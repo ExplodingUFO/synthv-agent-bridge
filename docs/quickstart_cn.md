@@ -1,7 +1,6 @@
-# 中文快速开始
+# 从源码构建
 
-本指南只安装宿主中立的 SynthV Agent Bridge Runtime，不安装 Agent 提示词，
-也不修改 Codex 或 Claude 的用户全局配置。
+离线安装请[下载对应平台的安装包](../README_CN.md#下载-v050)。下面介绍如何使用 Node.js 和 npm 从源码构建。
 
 ## 1. 要求
 
@@ -23,7 +22,7 @@ npm --version
 可把仓库放在任意有权限的非系统盘或工作目录：
 
 ```powershell
-git clone https://github.com/SynthVCopilot/synthv-agent-bridge.git D:\synthv-agent-bridge
+git clone https://github.com/ExplodingUFO/synthv-agent-bridge.git D:\synthv-agent-bridge
 Set-Location D:\synthv-agent-bridge
 npm install
 npm run build

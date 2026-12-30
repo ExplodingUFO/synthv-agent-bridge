@@ -15,6 +15,10 @@ if (process.platform === "darwin") {
       "/usr/bin/xcrun",
       [
         "clang",
+        "-arch",
+        "arm64",
+        "-arch",
+        "x86_64",
         "-O2",
         "-Wall",
         "-Wextra",
