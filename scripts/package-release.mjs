@@ -108,6 +108,7 @@ function prepareApp() {
     "SECURITY.md",
     "tsconfig.json",
     "docs/tune.example.json",
+    "docs/phrase.example.json",
     "docs/actions.md",
     "docs/actions_cn.md",
     "synthv/SynthVAgentBridge.lua",
@@ -120,6 +121,7 @@ function prepareApp() {
     "scripts/project-profiles.mjs",
     "scripts/stdio-client.mjs",
     "scripts/tune-vocal.mjs",
+    "scripts/try-phrase.mjs",
   ]) {
     copy(file);
   }
@@ -216,6 +218,7 @@ function addRuntime(arch) {
       setup: scripts.setup,
       start: scripts.start,
       tune: scripts.tune,
+      "try-phrase": scripts["try-phrase"],
       doctor: scripts.doctor,
     },
     bundledRuntime: {

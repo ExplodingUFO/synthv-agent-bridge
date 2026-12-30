@@ -73,6 +73,10 @@ try {
   );
   assert.ok(existsSync(path.join(root, "runtime", "LICENSE")));
   assert.ok(!existsSync(path.join(root, "node_modules", "typescript")));
+  assert.match(execFileSync(runtime, ["scripts/try-phrase.mjs", "--help"], {
+    cwd: root, encoding: "utf8",
+  }), /--candidate/u);
+  assert.ok(existsSync(path.join(root, "docs", "phrase.example.json")));
   if (windows)
     assert.ok(
       existsSync(path.join(root, "scripts", "native", "render-windows.ps1")),

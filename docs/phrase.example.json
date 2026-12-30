@@ -1,0 +1,63 @@
+{
+  "originalProjectFile": "/absolute/path/original.svp",
+  "projectFile": "/absolute/path/experiment.svp",
+  "isolatedProjectConfirmed": false,
+  "rightsConfirmed": false,
+  "outputDirectory": "/absolute/path/renders",
+  "suffix": "Lead",
+  "trackIndex": 1,
+  "groupIndex": 1,
+  "firstNote": 2,
+  "lastNote": 2,
+  "startSeconds": 0,
+  "endSeconds": 1.5,
+  "allowed": [
+    "detune",
+    "strength",
+    "loudness"
+  ],
+  "candidates": [
+    {
+      "noteEdits": [
+        {
+          "noteIndex": 2,
+          "detune": 5,
+          "phonemes": [
+            {
+              "phonemeIndex": 1,
+              "field": "strength",
+              "value": 0.25
+            }
+          ]
+        }
+      ],
+      "loudness": [
+        {
+          "position": 1058400000,
+          "value": -2
+        }
+      ]
+    },
+    {
+      "noteEdits": [
+        {
+          "noteIndex": 2,
+          "detune": -7,
+          "phonemes": [
+            {
+              "phonemeIndex": 1,
+              "field": "strength",
+              "value": 1
+            }
+          ]
+        }
+      ],
+      "loudness": [
+        {
+          "position": 1058400000,
+          "value": 2
+        }
+      ]
+    }
+  ]
+}

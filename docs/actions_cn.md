@@ -309,6 +309,14 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 - 当音高需要复核时，`expression.reviewWindows` 标出至多三个两侧都连续至少 200 毫秒的窗口。窗口按局部音高一致性筛选，相对走势只供复听定位，不能作为优化目标。
 - `timbreBaseline` 指向目标歌手自己的原始干声，需提供相同时间窗和 `expectedFileFingerprint`。静默调音计划可设置 `timbreGuard`，用 `maxDistanceDb`、`maxP90Db` 和 `minCoverage` 指定整体与局部频谱漂移上限及最低覆盖比例。循环以第一次渲染为基准，超限时停止探索，重新应用早先候选后再次渲染核验。音色距离反映频谱包络变化，声库身份和主观听感仍需复核。
 
+### 单乐句联合试调
+
+复制[示例](phrase.example.json)为 `phrase.json`，填入原工程和独立副本的绝对路径。打开副本，停止播放，设置渲染目录和干声后缀。确认使用权与工程隔离后将两项确认改为 `true`。示例假定三个相邻四分音符、每拍 0.5 秒。请根据当前组的实际数据替换所有数值。
+
+- `firstNote` 到 `lastNote` 指定同一组内的目标音符，编号从 1 开始。在 0.4 至 30 秒的窗口内留出前后邻字。两版均按绝对值填写，`allowed` 限定可改字段。支持音分微调、已有音素的起始偏移（秒）与力度、局部线性响度曲线。曲线点使用组内 blick，替换目标区间内部的点，保留边界采样值。
+- `npm run try-phrase -- --config phrase.json` 预检修改和恢复。加 `--trial` 后，原版与两版候选分别渲染。两次试写和两次恢复各用一个撤销记录。含导出需要 8 次写入额度。查看 `evidence` 的目标和邻字测量，`insufficient` 表示证据不足。先用 `blind.manifestFile` 盲听，再用 `blind.revealFile` 核对标签。
+- 试调完成时已经恢复原版。保留原版或都不选时无需操作。决定采用一版时，在同一会话、同一副本下运行 `npm run try-phrase -- --config phrase.json --commit --baseline <baselineId> --candidate <candidateId>`，仅提交一次。若写入结果未知，先用 `sv_status` 的 `receipt` 和返回的 `traceId` 查询，再重读工程。`diagnostics` 的 `support` 级别可附同一追踪号的阶段、耗时、错误码和回执。最近 100 条工程写入回执按会话和构建隔离。
+
 ### 多参数试唱
 
 运行 `npm run tune -- --config <文件>` 先预览。要共同调整同一组内的多个 Voice 参数，设置 `target.kind` 为 `groupVoice`，保留轨道索引、轨道名和组索引，省略 `parameter` 和 `controls`。在顶层 `variables` 列出 2–16 个含 `name`、`min`、`max`、`step` 的对象。参数名与范围取自宿主，初始值从当前组读取。使用 `strategy: "response"` 时，规划器根据独立试探测得的有符号误差变化求解联合步长。省略时按单步网格探索。

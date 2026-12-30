@@ -11,6 +11,13 @@ import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
 import { loadConfig } from "../src/config.js";
 import { createServer } from "../src/server.js";
 
+import { createActionDefinitions } from "../src/actions/index.js";
+import { GuardTokenStore } from "../src/guard-token-store.js";
+import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
+import { projectIdentity, phraseTrialSchema, runPhraseTrial } from "../src/loop/phrase-trial.js";
+import type { Call } from "../src/loop/contract.js";
+
 const lua = [process.env.SYNTHV_AGENT_LUA54, "lua54", "lua5.4", "lua"].find(
   (name) => name && spawnSync(name, ["-v"]).status === 0,
 );
@@ -501,3 +508,164 @@ arrangementSelection:selectGroup(second)
     );
   },
 );
+
+test("isolated Lua phrase trial restores both joint edits before explicit commit", options, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "sv-trial-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const projectFile = join(dir, "experiment.placeholder");
+  const originalProjectFile = join(dir, "original.placeholder");
+  for (const file of [originalProjectFile, projectFile]) {
+    await writeFile(file, "", { flag: "wx" });
+  }
+
+  const call = await mockEditor(t, `
+function project:getFileName() return ${JSON.stringify(projectFile)} end
+for i=1,3 do
+    local n=makeNote()
+    n:setOnset((i-1)*SV.QUARTER)
+    n:setPitch(59+i)
+    n:setAttributes({phonemes={{strength=0.5,leftOffset=0},{strength=0.75}}})
+    group:addNote(n)
+end
+local curve=group:getParameter("loudness")
+curve:add(0,-3)
+curve:add(1.5*SV.QUARTER,0)
+curve:add(3*SV.QUARTER,3)
+`);
+  const where = { trackIndex: 1, groupIndex: 1 };
+  const quarter = 705600000;
+  const candidate = (detune: number, strength: number, value: number) => ({
+    noteEdits: [{
+      noteIndex: 2, detune, phonemes: [{ phonemeIndex: 1, field: "strength", value: strength }],
+    }],
+    loudness: [{ position: 1.5 * quarter, value }],
+  });
+  const plan = phraseTrialSchema.parse({
+    ...where, projectFile, originalProjectFile, isolatedProjectConfirmed: true,
+    outputDirectory: dir, suffix: "solo", rightsConfirmed: true,
+    firstNote: 2, lastNote: 2, startSeconds: 0, endSeconds: 1.5,
+    allowed: ["detune", "strength", "loudness"],
+    candidates: [candidate(5, 0.25, -2), candidate(-7, 1, 2)],
+  });
+  const expectedIdentity = await projectIdentity(plan);
+  const review = await call("sv_review", { operation: "status" });
+  assert.equal(review.sidebar.state, "absent");
+  const ui = await call("sv_ui", { action: "get_selection", args: { summary: true } });
+  assert.equal(ui.playback.status, "stopped");
+
+  // Read the actual Lua state independently of the trial's projections and receipts.
+  async function snapshot() {
+    const track = await call("sv_query", {
+      action: "get_track_notes", args: { ...where, offset: 0, limit: 3 }, dense: "never",
+      noteFields: ["onset", "duration", "pitch", "lyrics", "detune", "attributes", "pitchAutoMode"],
+    });
+    const curve = await call("sv_query", {
+      action: "get_automation", fields: ["points"],
+      args: { ...where, parameter: "loudness", rangeBegin: 0, rangeEnd: 3 * quarter },
+    });
+    return { notes: track.groups[0].notes, points: curve.points };
+  }
+  const baseline = await snapshot();
+  assert.equal(baseline.notes.length, 3);
+  assert.equal(baseline.points.length, 3);
+  function edited(detune: number, strength: number, value: number) {
+    const state = structuredClone(baseline);
+    state.notes[1].detune = detune;
+    state.notes[1].attributes.phonemes[0].strength = strength;
+    state.points = [
+      baseline.points[0], { position: quarter, value: -1 },
+      { position: 1.5 * quarter, value }, { position: 2 * quarter, value: 1 },
+      baseline.points[2],
+    ];
+    return state;
+  }
+  const first = edited(5, 0.25, -2);
+  const second = edited(-7, 1, 2);
+  const writes: (typeof baseline)[] = [];
+
+  // Validate the three synthetic audio requests against the real action schemas.
+  // Never invoke their native panel, audio readers or file exporters.
+  const config = loadConfig({}, dir);
+  const actions = createActionDefinitions({
+    client: new FileIpcClient(config),
+    sidebar: new SidebarStatusMonitor(config),
+    guardTokens: new GuardTokenStore(),
+  });
+  const preview = { outcome: "preview", wrote: false, undoRecords: 0 };
+  const panel = { bypassGain: false, bypassEffects: true };
+  let renders = 0;
+  const invoke: Call = async (name, input) => {
+    if (name === "sv_command" && input.action === "render_audio") {
+      actions.get(input.action)!.inputSchema.parse(input.args);
+      assert.deepEqual(input.args, {
+        projectFile, outputDirectory: dir, startSeconds: 0, endSeconds: 1.5,
+        suffixes: ["solo"], timeoutMs: plan.timeoutMs, rightsConfirmed: true,
+      });
+      if (input.preview) return { ...preview, ...panel };
+      assert.deepEqual(await snapshot(), [baseline, first, second][renders]);
+      renders++;
+      return { ...panel, verified: true, files: [{
+        filePath: join(dir, `synthetic-${renders}.wav`), fileFingerprint: String(renders).repeat(64),
+        channels: 1, sampleRate: 48000,
+      }] };
+    }
+    if (name === "sv_query" && input.action === "compare_vocal_performance") {
+      actions.get(input.action)!.inputSchema.parse(input.args);
+      return {
+        summary: {}, timbre: { reliable: false, baselineFingerprint: "1".repeat(64) },
+        quality: { canUseFor: { pitch: "review", rhythm: "review", diction: "no", dynamics: "yes" } },
+      };
+    }
+    if (name === "sv_command" && input.action === "export_listening_test") {
+      actions.get(input.action)!.inputSchema.parse(input.args);
+      assert.equal((input.args as { blind: boolean }).blind, true);
+      assert.deepEqual(await snapshot(), baseline);
+      return input.preview ? preview : {
+        verified: true, blind: true, manifestFile: join(dir, "manifest"),
+        revealFile: join(dir, "reveal"), loudnessSpreadLu: 0,
+      };
+    }
+    // Fail closed if the loop ever introduces another external audio operation.
+    if (name === "sv_query") {
+      assert.ok([
+        "get_project_info", "get_group_voice", "get_track_mixer", "get_phrase_context",
+        "get_track_notes", "get_automation", "sample_automation",
+      ].includes(String(input.action)));
+    }
+    if (name === "sv_command") assert.equal(input.action, "apply_group_tuning");
+    const result = await call(name, input);
+    if (name === "sv_command" && !input.preview) {
+      assert.equal(input.expectedEffect, "mustChange");
+      assert.equal(result.undoRecords, 1);
+      assert.equal(result.noteEditedCount, 1);
+      assert.equal(result.automationChangedCount, 1);
+      writes.push(await snapshot());
+    }
+    return result;
+  };
+
+  const options = { mode: "trial" as const, expectedIdentity };
+  await assert.rejects(runPhraseTrial({ ...plan, rightsConfirmed: false }, invoke, options), /rightsConfirmed/);
+  await assert.rejects(runPhraseTrial(plan, invoke, { ...options, expectedIdentity: "stale" }), /identity changed/);
+  assert.equal(writes.length + renders, 0);
+  const trial = await runPhraseTrial(plan, invoke, options);
+  assert.equal(trial.outcome, "restored");
+  assert.deepEqual(trial.undoRecords, { trial: 2, restore: 2, commit: 0 });
+  assert.deepEqual(writes, [first, baseline, second, baseline]);
+  assert.equal(renders, 3);
+  assert.equal(trial.evidence?.length, 6);
+  const choice = {
+    mode: "commit" as const, expectedIdentity,
+    baselineId: trial.baselineId!, candidateId: trial.candidates![1]!.candidateId,
+  };
+  await assert.rejects(runPhraseTrial(plan, invoke, { ...choice, candidateId: "unknown" }), /Confirm/);
+  assert.equal(writes.length, 4);
+  assert.deepEqual(await snapshot(), baseline);
+  const committed = await runPhraseTrial(plan, invoke, choice);
+  assert.equal(committed.outcome, "committed");
+  assert.equal(committed.candidateId, choice.candidateId);
+  assert.deepEqual(committed.undoRecords, { trial: 0, restore: 0, commit: 1 });
+  assert.deepEqual(writes, [first, baseline, second, baseline, second]);
+  assert.deepEqual(await snapshot(), second);
+  assert.equal(renders, 3);
+});
