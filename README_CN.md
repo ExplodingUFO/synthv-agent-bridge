@@ -8,6 +8,8 @@
 
 > “对比选中的乐句和参考人声，找出音高开始偏离的位置。试着微调这些音符，重新渲染后告诉我误差改善了多少。”
 
+**[v0.8.4](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.8.4)** 现在可以在独立工程里试调同一句的两个版本，逐版恢复原值，检查邻字变化，再导出等响盲听包。遇到叠唱时，助手会标出可疑的八度差异，分别评估参考轨的音高、节奏、吐字和力度。
+
 ## 一行安装并连接
 
 先打开一次 Synthesizer V Studio 2 Pro 2.1.2 或更高版本。下方命令自动选择安装包，校验 SHA-256 并完成安装，随后为检测到的 **Codex、Claude Code 和 Cursor** 注册用户级 MCP 服务。所有项目都能使用。
@@ -29,8 +31,24 @@ irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/inst
 
 每次修改客户端配置前都会在本机备份原文件，并显示备份路径。已有的同名服务会保留。装了新客户端后，重新运行上面的命令即可接入。
 
+## 一行升级
+
+断开正在使用的 MCP 连接，按系统选择一条命令。升级会保留原有客户端配置和上一版程序。完成后，在 SynthV 中重新扫描并启动 Bridge，再重连客户端。
+
+**macOS 和 Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh -s -- upgrade
+```
+
+**Windows PowerShell**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1))) upgrade
+```
+
 <details>
-<summary>升级、断开、卸载与项目级安装</summary>
+<summary>查看连接、卸载与项目级安装</summary>
 
 先断开正在使用的 MCP 连接。以下命令卸载由连接工具管理的服务、程序和脚本，保留备份及用户后续修改的配置。
 
@@ -42,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/ma
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1))) uninstall
 ```
 
-将末尾的 `uninstall` 换成 `status` 查看配置，`disconnect` 只移除自动添加的服务，`upgrade` 升级并重新连接。备份位于用户数据目录的 `synthv-agent-bridge/backups`。
+将末尾的 `uninstall` 换成 `status` 查看配置，`disconnect` 只移除自动添加的服务。备份位于用户数据目录的 `synthv-agent-bridge/backups`。
 
 仅在一个项目中使用时，设置 `SYNTHV_AGENT_PROJECT` 后运行下面的项目安装命令。默认项目是用户主目录下的 `SynthV Agent Bridge`。自定义脚本目录可用 `SYNTHV_SCRIPTS_DIR` 指定。
 
@@ -56,17 +74,17 @@ irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/inst
 
 </details>
 
-## 离线安装包 v0.5.0
+## 离线安装包 v0.8.4
 
 选择与你的电脑匹配的安装包。每份都包含 Node.js、MCP 服务、SynthV 脚本和离线安装器。
 
 | 系统 | x64 | ARM64 | 解压后运行 |
 | --- | --- | --- | --- |
-| Windows | [Intel / AMD](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-windows-x64.zip) | [Windows on Arm](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-windows-arm64.zip) | 双击 `Setup.cmd` |
-| macOS | [Intel](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-macos-x64.zip) | [Apple 芯片](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-macos-arm64.zip) | 双击 `Setup.command` |
-| Linux | [x64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-linux-x64.tar.gz) | [ARM64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/synthv-agent-bridge-0.5.0-linux-arm64.tar.gz) | 运行 `./Setup.sh` |
+| Windows | [Intel / AMD](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-windows-x64.zip) | [Windows on Arm](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-windows-arm64.zip) | 双击 `Setup.cmd` |
+| macOS | [Intel](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-macos-x64.zip) | [Apple 芯片](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-macos-arm64.zip) | 双击 `Setup.command` |
+| Linux | [x64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-linux-x64.tar.gz) | [ARM64](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/synthv-agent-bridge-0.8.4-linux-arm64.tar.gz) | 运行 `./Setup.sh` |
 
-[版本说明](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0) · [SHA-256 校验文件](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/SHA256SUMS.txt) · [视频演示](https://www.bilibili.com/video/BV1kU3P6LEoF)
+[版本说明](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.8.4) · [SHA-256 校验文件](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.8.4/SHA256SUMS.txt) · [视频演示](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
 <details>
 <summary>离线安装与手动配置 MCP</summary>
@@ -96,7 +114,7 @@ irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/inst
 
 停止播放，打开**渲染**面板，选择需要导出的音轨、WAV 格式和输出目录。macOS 通过辅助功能操作面板，Windows 使用 UI 自动化，Linux 可由桌面智能体接力。接力模式下，按任务给出的前缀导出文件，程序会自动继续分析。
 
-SynthV 导出面板中勾选的全部音轨和混音。Bridge 核验新文件，按同一时间范围切分最多 8 条音轨，并在本机测量音高、响度与频谱。自动调音每次优化一个控制量，反复渲染并与参考人声比较，保留实测最佳值。
+SynthV 导出面板中勾选的全部音轨和混音。Bridge 核验新文件，按同一时间范围切分最多 8 条音轨，并在本机测量音高、响度与频谱。自动调音支持单个控制量或多个声线参数联合试调。每轮重新渲染，与参考人声比较，再用预留乐句复核联合试调结果。
 
 <details>
 <summary>在终端运行调音任务</summary>
@@ -112,7 +130,7 @@ Windows 使用 `.\runtime\node.exe`。在第二条命令末尾加上 `--restore`
 
 </details>
 
-**从源码试调一条乐句**　[配置两版候选](docs/actions_cn.md#单乐句联合试调)，用 `npm run try-phrase -- --config phrase.json` 预检。加上 `--trial` 可逐版导出、恢复原值并生成等响盲听包。可以保留原版，也可以确认后单独提交一版。
+**试调一条乐句**　[配置两版候选](docs/actions_cn.md#单乐句联合试调)，用 `./runtime/node scripts/try-phrase.mjs --config phrase.json` 预检。加上 `--trial` 可逐版导出、恢复原值并生成等响盲听包。可以保留原版，也可以确认后单独提交一版。
 
 ## 对照实际演唱
 
@@ -122,7 +140,7 @@ Windows 使用 `.\runtime\node.exe`。在第二条命令末尾加上 `--restore`
 
 换一位歌手时，可以比较相对音高走向、力度、滑音和颤音。以目标歌手原始干声为基准设置音色变化上限，让调音循环自动渲染、筛选和复测候选。可选的本地歌声模型还能估计每个音素的起止位置。[本地歌声对齐和音色保护](docs/actions_cn.md#本地歌声对齐和音色保护)
 
-源码版支持[多参数试唱](docs/actions_cn.md#多参数试唱)、[人工标注校准](docs/actions_cn.md#校准音素起点)和[从叠唱中提取主声部候选](docs/actions_cn.md#提取主声部候选)。
+安装包还支持[多参数试唱](docs/actions_cn.md#多参数试唱)、[人工标注校准](docs/actions_cn.md#校准音素起点)和[从叠唱中提取主声部候选](docs/actions_cn.md#提取主声部候选)。
 
 ## MCP 接口
 

@@ -1,0 +1,64 @@
+name: Published installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  install:
+    if: github.ref_type == 'tag' && !github.event.release.prerelease
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest, windows-11-arm]
+    env:
+      EXPECTED_TAG: ${{ github.ref_name }}
+      SYNTHV_AGENT_NO_RELOAD: '1'
+    steps:
+      - name: Install and upgrade from the public release
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/Test Home"
+          export SYNTHV_AGENT_HOME="$HOME/Bridge"
+          export SYNTHV_SCRIPTS_DIR="$HOME/SynthV scripts"
+          export SYNTHV_AGENT_BRIDGE_DIR="$HOME/ipc"
+          mkdir -p "$SYNTHV_SCRIPTS_DIR" "$SYNTHV_AGENT_BRIDGE_DIR"
+          verify() {
+            local app="$SYNTHV_AGENT_HOME/current"
+            test -s "$SYNTHV_SCRIPTS_DIR/SynthV Agent Bridge/SynthVAgentBridge.lua"
+            test "v$("$app/runtime/node" -p 'require(process.argv[1]).version' "$app/.online-install.json")" = "$EXPECTED_TAG"
+            "$app/runtime/node" "$app/installer/manage.mjs" status
+          }
+          curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh
+          verify
+          curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh -s -- upgrade
+          verify
+      - name: Install and upgrade from the public release in PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'Test Home'
+          $env:SYNTHV_AGENT_HOME = Join-Path $env:USERPROFILE 'Bridge'
+          $env:SYNTHV_SCRIPTS_DIR = Join-Path $env:USERPROFILE 'SynthV scripts'
+          $env:SYNTHV_AGENT_BRIDGE_DIR = Join-Path $env:USERPROFILE 'ipc'
+          New-Item -ItemType Directory -Force -Path $env:SYNTHV_SCRIPTS_DIR, $env:SYNTHV_AGENT_BRIDGE_DIR | Out-Null
+          function Test-Installation {
+            $app = Join-Path $env:SYNTHV_AGENT_HOME 'current'
+            $receipt = Get-Content -Raw -LiteralPath "$app\.online-install.json" | ConvertFrom-Json
+            if ("v$($receipt.version)" -ne $env:EXPECTED_TAG) { throw 'Unexpected release' }
+            if (!(Test-Path -LiteralPath "$env:SYNTHV_SCRIPTS_DIR\SynthV Agent Bridge\SynthVAgentBridge.lua")) { throw 'Missing script' }
+            & "$app\runtime\node.exe" "$app\installer\manage.mjs" status
+            if ($LASTEXITCODE -ne 0) { throw 'Status check failed' }
+          }
+          irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1 | iex
+          Test-Installation
+          & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1))) upgrade
+          Test-Installation

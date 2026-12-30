@@ -2,7 +2,16 @@
 
 All notable changes will be documented in this file.
 
-## Unreleased
+## 0.8.4 - 2026-12-30
+
+[Download for Windows, macOS and Linux](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.8.4)
+
+This release includes the changes since v0.5.0. Use the [upgrade command](README.md#upgrade-in-one-command) to keep your client profiles and a copy of the previous installation.
+
+### Installation and upgrades
+
+- Register a global MCP server for detected clients, back up changed profiles and preserve existing entries with the same name.
+- Verify the published install and upgrade commands on x64 and ARM64 for all three platforms.
 
 ### 0.8.4
 
