@@ -306,4 +306,5 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 - [普通话三段式模型](https://github.com/Isogelun/Singing-Synthesis/releases/tag/20251124) 可传 `"forcedAlignment":{"language":"zh","aliases":{"ng":"_ng","-n":"_n","aa":"A","iz":"i0"}}`。按模型词表补齐映射，一个原音素可映射为多个标签。立体声需指定从 1 开始的 `channel`。每段含邻字和留白共 0.25–15 秒。
 - `alignedPhones` 按原音符起点计时。查看 `onsetMs`、原文件采样帧 `onsetFileFrame`、路径支持区间 `onsetRangeMs` 和弃权原因 `reason`。模型路径区间未经人工标注校准。试唱后用 `phoneReview` 比较目标音素，另看 `measured` 中的声学证据。
 - 给 `compare_vocal_performance` 传 `expression: true`，查看 `expression.metrics`、`coverage` 和局部复听证据。自动调音目标可直接使用 `exprPitchShapeMaeCents`、`exprDynamicsShapeMaeDb`、`exprSlideSpeedDeltaCentsPerSecond`、`exprVibratoRateDeltaHz` 等指标。声明 `transposeSemitones` 后，迭代用可信帧的移调残差，原始统计仍保留。
+- 当音高需要复核时，`expression.reviewWindows` 标出至多三个两侧都连续至少 200 毫秒的窗口。窗口按局部音高一致性筛选，相对走势只供复听定位，不能作为优化目标。
 - `timbreBaseline` 指向目标歌手自己的原始干声，需提供相同时间窗和 `expectedFileFingerprint`。静默调音计划可设置 `timbreGuard`，用 `maxDistanceDb`、`maxP90Db` 和 `minCoverage` 指定整体与局部频谱漂移上限及最低覆盖比例。循环以第一次渲染为基准，超限时停止探索，重新应用早先候选后再次渲染核验。音色距离反映频谱包络变化，声库身份和主观听感仍需复核。

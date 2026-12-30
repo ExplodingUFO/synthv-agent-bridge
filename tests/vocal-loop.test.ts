@@ -561,3 +561,26 @@ for (const at of [1, 2, 4]) {
     },
   );
 }
+
+test("review-only windows cannot rescue a trial that loses reference quality", async () => {
+  const { config, options, service, state } = protectedFixture();
+  const call = service(() => ({}));
+  const invoke: Call = async (tool, input) => {
+    const output = await call(tool, input);
+    if (input.action === "compare_vocal_performance" && state.renders === 2) {
+      const row = output as {
+        quality: { canUseFor: { dynamics: string } };
+        expression: Record<string, unknown>;
+      };
+      row.quality.canUseFor.dynamics = "review";
+      row.expression.reviewWindows = [
+        { reviewOnly: true, pairs: 200, dynamicsShapeMaeDb: 0 },
+      ];
+    }
+    return output;
+  };
+  const result = await runLoop(config, invoke, options);
+  assert.ok("reason" in result);
+  assert.equal(result.reason, "referenceReview");
+  assert.equal(state.gain, 0);
+});

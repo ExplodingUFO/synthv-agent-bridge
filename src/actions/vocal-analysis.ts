@@ -180,7 +180,7 @@ export function registerVocalAnalysis({
           .boolean()
           .optional()
           .describe(
-            "Compare register- and gain-relative performance features. Includes per-goal reliability checks.",
+            "Compare register- and gain-relative performance features with per-goal reliability. Only metrics can guide optimization. reviewWindows locate local passages for inspection.",
           ),
         timbreBaseline: waveSource
           .extend(timelineWindow)

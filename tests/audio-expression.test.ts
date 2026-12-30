@@ -418,3 +418,73 @@ test("long clips retain bounded local evidence with finite errors", () => {
   assert.ok(result.evidence.length > 0 && result.evidence.length <= 7);
   assert.ok(JSON.stringify(result).length < 4096);
 });
+
+test("screened windows describe relative shape without authorizing a layered reference", () => {
+  const a = signal(
+    30,
+    (i) => 4 * i,
+    (i) => -38 + i / 3,
+  );
+  const b = signal(
+    30,
+    (i) => 1217 + 4 * i,
+    (i) => -26 + i / 3,
+  );
+  const opts = { referenceKind: "layered", transposeSemitones: 12 } as const;
+  const x = compare(a, b, opts);
+  assert.deepEqual(x.evidence, []);
+  assert.ok(Object.values(x.metrics).every((n) => n === null));
+  assert.equal(x.reviewWindows.length, 1);
+  const win = x.reviewWindows[0]!;
+  assert.equal(win.reviewOnly, true);
+  assert.equal(win.pairs, 30);
+  close(win.pitchShapeMaeCents, 0);
+  close(win.dynamicsShapeMaeDb, 0);
+  assert.deepEqual(
+    compare(a, b, { referenceKind: "layered" }).reviewWindows,
+    [],
+  );
+  assert.deepEqual(
+    compare(a, b, { ...opts, matchScope: "differentLyrics" }).reviewWindows,
+    [],
+  );
+  assert.deepEqual(compare(a, a).reviewWindows, []);
+  assert.equal(
+    compare(a.slice(0, 11), b.slice(0, 11), opts).reviewWindows.length,
+    1,
+  );
+  assert.equal(
+    compare(a.slice(0, 10), b.slice(0, 10), opts).reviewWindows.length,
+    0,
+  );
+});
+
+test("short runs cannot be combined across octave, stereo, low-confidence or single-sided gaps", () => {
+  const a = signal(90, () => 0);
+  const opts = { referenceKind: "layered" } as const;
+  for (const fault of [
+    { confidence: 0.1 },
+    { f0Hz: 440 },
+    { stereoPitchConflict: true as const },
+  ]) {
+    const b = a.map((f, i) => (i % 10 === 9 ? { ...f, ...fault } : f));
+    assert.deepEqual(compare(a, b, opts).reviewWindows, []);
+  }
+  const b = a.filter((_, i) => i % 10 !== 0);
+  const path = comparePerformancesWithQuality(a, b, { ...timeline, ...opts });
+  assert.deepEqual(compareExpression(a, b, path, options).reviewWindows, []);
+  const repeated = comparePerformancesWithQuality(a, a, {
+    ...timeline,
+    ...opts,
+  });
+  for (const [i, m] of repeated.matches.entries())
+    if (i % 10 === 0) m.usedForMetrics = 0;
+  assert.deepEqual(
+    compareExpression(a, a, repeated, options).reviewWindows,
+    [],
+  );
+  const broken = signal(90, (i) => (i % 16 === 15 ? null : 0));
+  const windows = compare(broken, broken, opts).reviewWindows;
+  assert.equal(windows.length, 3);
+  assert.ok(windows.every((r) => r.pairs === 15));
+});

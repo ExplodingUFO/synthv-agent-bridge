@@ -102,7 +102,7 @@ function contour(
   pairs: Pair[],
   metric: Metric,
   value: (f: VocalFrame) => number,
-  mark: Mark,
+  mark?: Mark,
 ) {
   if (!pairs.length) return null;
   function distribution(side: keyof Pair) {
@@ -118,7 +118,7 @@ function contour(
   for (const pair of pairs) {
     const delta = value(pair.b) - b.center - (value(pair.a) - a.center);
     error += Math.abs(delta);
-    mark(metric, delta, pair);
+    mark?.(metric, delta, pair);
   }
   return {
     mae: error / pairs.length,
@@ -139,6 +139,45 @@ function* continuous(pairs: Pair[], hop: number) {
     start = i;
   }
   if (start < pairs.length) yield pairs.slice(start);
+}
+
+// A screened subset is biased towards small pitch errors. Keep these local
+// descriptions separate from both the goal metrics and scored evidence.
+function reviewWindows(pairs: Pair[], hop: number, withLevels: boolean) {
+  const minLength = Math.max(minimumPairs, 1 + Math.ceil(0.2 / hop));
+  const screened = pairs.filter(
+    ({ a, b }) => !a.stereoPitchConflict && !b.stereoPitchConflict,
+  );
+  const runs = Array.from(continuous(screened, hop))
+    .filter((run) => run.length >= minLength)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+  return runs.map((run) => {
+    const first = run[0]!,
+      last = run.at(-1)!;
+    const pitch = contour(
+      run,
+      "exprPitchShapeMaeCents",
+      (f) => 1200 * Math.log2(f.f0Hz!),
+    );
+    const dynamics =
+      withLevels &&
+      run.every(
+        ({ a, b }) => Number.isFinite(a.rmsDbfs) && Number.isFinite(b.rmsDbfs),
+      )
+        ? contour(run, "exprDynamicsShapeMaeDb", (f) => f.rmsDbfs!)
+        : null;
+    return {
+      reviewOnly: true,
+      pairs: run.length,
+      referenceStartSeconds: first.a.timeSeconds,
+      referenceLastSeconds: last.a.timeSeconds,
+      candidateStartSeconds: first.b.timeSeconds,
+      candidateLastSeconds: last.b.timeSeconds,
+      pitchShapeMaeCents: pitch!.mae,
+      dynamicsShapeMaeDb: dynamics?.mae ?? null,
+    };
+  });
 }
 
 function movement(
@@ -424,6 +463,18 @@ export function compareExpression(
     else if (Math.abs(value) < 1e-8) metrics[key] = 0;
   }
   const hints: string[] = [];
+  const windows =
+    canUseFor.pitch === "review" && comparison.matchScope !== "differentLyrics"
+      ? reviewWindows(
+          pairs.pitch,
+          options.hopMs / 1000,
+          canUseFor.dynamics !== "no",
+        )
+      : [];
+  if (windows.length)
+    hints.push(
+      "Review only. These locally centered windows were selected for pitch agreement. Check the voice and alignment by ear. Do not score or optimize them.",
+    );
   if (!usePitch)
     hints.push(
       "Check isolation, intended key and alignment before using pitch.",
@@ -448,6 +499,7 @@ export function compareExpression(
   const replay = differences.length ? differences : [...marks].slice(0, 1);
   return {
     metrics,
+    reviewWindows: windows,
     dimensions: expressionDimensions,
     coverage: {
       referenceVoicedFrames: summary.referenceVoicedFrames,
