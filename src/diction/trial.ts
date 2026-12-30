@@ -336,7 +336,9 @@ export async function runTrial(
           cause: code,
           restored,
           partialWritePossible: true,
-          undoRequired: uncertain,
+          // A later manual edit or a completed restoration can own the top
+          // Undo record. Never instruct a client to undo an unknown write.
+          ...(uncertain ? { outcomeUnknown: true } : { undoRequired: false }),
           completedFiles: files.length,
           ...(error instanceof BridgeError &&
           error.details &&

@@ -439,6 +439,7 @@ export function createV3Runtime(
     input: ActionRequest,
     category: "edit" | "delete" | "transaction",
     preview: boolean,
+    reservation?: symbol,
   ) {
     const { action } = input;
     access.check(action);
@@ -477,11 +478,23 @@ export function createV3Runtime(
     const context = input.contextId
       ? contexts.resolve(input.contextId, "writeIntent")
       : undefined;
-    return access.write(action, args, context, async () => {
-      const result = await invoke();
-      const session = verifiedSession(await getSessionToken?.());
-      return minimalWriteResult(action, result, contexts, guardTokens, session);
-    });
+    return access.write(
+      action,
+      args,
+      context,
+      async () => {
+        const result = await invoke();
+        const session = verifiedSession(await getSessionToken?.());
+        return minimalWriteResult(
+          action,
+          result,
+          contexts,
+          guardTokens,
+          session,
+        );
+      },
+      reservation,
+    );
   }
 
   /** Local effects use the launch policy, never project credentials or Undo. */
@@ -489,6 +502,7 @@ export function createV3Runtime(
     input: ActionRequest,
     preview: boolean,
     requestSignal: AbortSignal,
+    reservation?: symbol,
   ) {
     const { action, args } = input;
     access.check(action);
@@ -505,7 +519,9 @@ export function createV3Runtime(
       : AbortSignal.any([requestSignal, access.signal]);
     const invoke = async () =>
       asRecord(await definition.invoke(args, { preview, signal }), "result");
-    return preview ? invoke() : access.write(action, args, undefined, invoke);
+    return preview
+      ? invoke()
+      : access.write(action, args, undefined, invoke, reservation);
   }
 
   // An audition delegates every side effect to a normal, policy-checked
@@ -534,6 +550,7 @@ export function createV3Runtime(
         "CONTEXT_REQUIRED",
       );
     const context = contexts.resolve(input.contextId, "writeIntent");
+    let reservation: ReturnType<typeof access.reserveWrites> | undefined;
     const trial: import("./diction/trial.js").TrialDriver = {
       verify({ session, host }, scope, writes) {
         if (
@@ -553,19 +570,14 @@ export function createV3Runtime(
             "Trial context no longer matches this phrase.",
             "CONTEXT_SCOPE_MISMATCH",
           );
-        const policy = access.describe();
-        if (
-          !preview &&
-          (!access.writesAllowed ||
-            policy.writeTargets ||
-            (policy.remainingWrites ?? Infinity) < writes)
-        )
+        if (!preview && access.describe().writeTargets)
           throw new BridgeError(
             "Insufficient access for rendering, the trial and its recovery.",
             "ACCESS_DENIED",
           );
+        if (!preview) reservation = access.reserveWrites(writes);
       },
-      async edit({ host }, edits, stage, check) {
+      async edit({ host, fileName }, edits, stage, check) {
         const { trackIndex, groupIndex, groupUuid } = host;
         const noteEdits = edits.map((e) => ({
           ...e,
@@ -603,6 +615,7 @@ export function createV3Runtime(
               groupIndex,
               groupUuid,
               noteEdits,
+              expectedProjectFile: fileName,
               summary:
                 stage === "probe"
                   ? "Audition selected phonemes"
@@ -611,15 +624,25 @@ export function createV3Runtime(
           },
           "edit",
           check,
+          reservation?.token,
         );
       },
       render: (args, check) =>
-        localCommand({ action: "render_audio", args }, check, signal),
+        localCommand(
+          { action: "render_audio", args },
+          check,
+          signal,
+          reservation?.token,
+        ),
     };
-    return asRecord(
-      await definition.invoke(input.args, { preview, signal, trial }),
-      "result",
-    );
+    try {
+      return asRecord(
+        await definition.invoke(input.args, { preview, signal, trial }),
+        "result",
+      );
+    } finally {
+      reservation?.release();
+    }
   }
 
   async function ui(input: ActionRequest) {

@@ -12,6 +12,7 @@ import { createV3Runtime } from "../src/v3-surface.js";
 import { SessionAccess } from "../src/access-policy.js";
 import { commandPayload } from "../src/command-preview.js";
 import { BridgeError } from "../src/errors.js";
+import { failedOutcome } from "../src/v3-command-kernel.js";
 import { loadConfig } from "../src/config.js";
 import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
 import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
@@ -52,6 +53,8 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
     shared: false,
     staleWrite: false,
     partialWrite: false,
+    failedFinalRead: false,
+    competingWrite: false,
     mixChanged: false,
     takeChanged: false,
   };
@@ -71,6 +74,8 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
     send: async (action: string, payload: JsonRecord = {}) => {
       switch (action) {
         case "get_project_info":
+          if (live.failedFinalRead && live.writes === 2)
+            throw new BridgeError("Lost final read", "BRIDGE_TIMEOUT");
           return {
             fileName,
             quarterBlicks: 1000,
@@ -121,6 +126,7 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
           });
         }
         case "apply_group_tuning": {
+          assert.equal(payload.expectedProjectFile, fileName);
           const edits = payload.noteEdits as {
             noteIndex: number;
             fingerprint: string;
@@ -179,6 +185,13 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
       if (options!.preview) return panel;
       live.renders++;
       if (live.renders === 2) {
+        if (live.competingWrite)
+          await assert.rejects(
+            access.write("render_audio", {}, undefined, async () => ({
+              outcome: "changed",
+            })),
+            { code: "ACCESS_DENIED" },
+          );
         if (live.conflict) notes[0]!.lyrics = "manual";
         if (live.failRender)
           throw new BridgeError("Export incomplete", "RENDER_STALE");
@@ -334,10 +347,32 @@ test("trial requires budget for both renders and both host edits", async (t) => 
 });
 
 test("a wrong baseline cannot authorize a probe", async (t) => {
-  const { run, live } = await fixture(t);
+  const { run, live, access } = await fixture(t, 4);
   live.wrongStem = true;
   await assert.rejects(run(), { code: "SOURCE_MISMATCH" });
   assert.equal(live.writes, 0);
+  assert.equal(access.describe().remainingWrites, 3);
+});
+
+test("a competing request cannot spend the reserved restoration", async (t) => {
+  const { run, live, notes, expected, access } = await fixture(t, 4);
+  live.competingWrite = true;
+  assert.equal((await run()).restored, true);
+  assert.equal(access.describe().remainingWrites, 0);
+  assert.deepEqual(notes, expected);
+});
+
+test("a lost final read never suggests undoing an already restored audition", async (t) => {
+  const { run, live, notes, expected } = await fixture(t);
+  live.failedFinalRead = true;
+  await assert.rejects(run(), (error: unknown) => {
+    const result = failedOutcome(error, "readback");
+    assert.equal(result.undoRequired, null);
+    assert.equal(result.retry, "check_receipt_then_query");
+    return true;
+  });
+  assert.deepEqual(notes, expected);
+  assert.equal(live.writes, 2);
 });
 
 test("failed rendering restores only an unchanged verified candidate", async (t) => {
@@ -359,7 +394,13 @@ for (const kind of [
   test("stop after " + kind + " without an unsafe restore", async (t) => {
     const { run, live } = await fixture(t);
     live[kind] = true;
-    await assert.rejects(run(), { code: "RESTORE_UNVERIFIED" });
+    await assert.rejects(run(), (error: unknown) => {
+      assert.ok(
+        error instanceof BridgeError && error.code === "RESTORE_UNVERIFIED",
+      );
+      assert.equal(failedOutcome(error, "readback").undoRequired, null);
+      return true;
+    });
     assert.equal(live.writes, 1);
   });
 

@@ -208,6 +208,13 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
       inputSchema: z.object({
         ...groupLocatorShape,
         summary: z.string().min(1).max(1000),
+        expectedProjectFile: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Require an exact match with the active saved project file and stopped playback for preview and execution.",
+          ),
         referenceFingerprint: fingerprintSchema
           .optional()
           .describe("Required when voice changes are included."),
