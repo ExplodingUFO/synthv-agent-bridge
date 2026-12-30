@@ -190,6 +190,8 @@ function queryArguments(action, target, scoreFile, waveFile, analysisId) {
       };
     case "resolve_vocal_timeline":
       return { score, source: {filePath:waveFile}, rightsConfirmed:true };
+    case "analyze_vocal_acoustics":
+      return { source: {filePath:waveFile},startSeconds:0,endSeconds:0.1,rightsConfirmed:true,limit:0 };
     case "analyze_sung_diction":
       return { score, lead: {filePath:waveFile}, rightsConfirmed:true };
     case "plan_diction_trial":

@@ -285,6 +285,86 @@ function copyDurableIdentifiers(source: JsonRecord, target: JsonRecord): void {
   }
 }
 
+function fitsAcknowledgement(value: JsonRecord): boolean {
+  const encoded = JSON.stringify(value);
+  return (
+    encoded.length <= V3_PERFORMANCE_BUDGETS.commandAcknowledgementCharacters &&
+    Buffer.byteLength(encoded, "utf8") <= V3_PERFORMANCE_BUDGETS.commandAcknowledgementBytes
+  );
+}
+
+// Keep all curves in preview order, even for 32 long, multi-byte mode names.
+// Only project scalar readback evidence and bounded clamp locations.
+function projectFusionReports(receipt: JsonRecord, value: unknown): void {
+  const invalid = (): never => {
+    throw new BridgeProtocolError("Invalid fusion readback evidence.", {
+      ...(receipt.undoRecords === 1
+        ? { partialWritePossible: true, undoRequired: true }
+        : { outcomeUnknown: true }),
+    });
+  };
+  if (!Array.isArray(value) || !value.length || value.length > 32)
+    return invalid();
+  const rows = value.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      return invalid();
+    const row = entry as JsonRecord;
+    if (
+      typeof row.parameter !== "string" ||
+      !row.parameter ||
+      typeof row.maxOutsideDelta !== "number" ||
+      !Number.isFinite(row.maxOutsideDelta) ||
+      row.maxOutsideDelta < 0
+    )
+      return invalid();
+    const report: JsonRecord = {
+      parameter: row.parameter,
+      maxOutsideDelta: row.maxOutsideDelta,
+    };
+    for (const key of [
+      "maxInsideDelta", "maxError", "clampedCount", "afterCount",
+      "rangeBegin", "rangeEnd", "beforeCount", "insideSamples",
+      "outsideSamples", "min", "max", "maxRatePerSecond",
+    ]) {
+      if (Number.isFinite(row[key])) report[key] = row[key];
+    }
+    if (typeof row.changed === "boolean") report.changed = row.changed;
+    if (typeof row.alreadyApplied === "boolean")
+      report.alreadyApplied = row.alreadyApplied;
+    if (row.mode === "add" || row.mode === "replace" || row.mode === "blend")
+      report.mode = row.mode;
+    if (typeof row.interpolation === "string" && row.interpolation.length <= 32)
+      report.interpolation = row.interpolation;
+    if (Array.isArray(row.clampedPositions))
+      report.clampedPositions = row.clampedPositions.slice(0, 16).filter(Number.isSafeInteger);
+    return report;
+  });
+  receipt.curveReports = rows;
+  if (fitsAcknowledgement(receipt)) return;
+  receipt.curveReports = rows.map(row => ({
+    parameter: row.parameter,
+    maxOutsideDelta: row.maxOutsideDelta,
+    maxInsideDelta: row.maxInsideDelta,
+    maxError: row.maxError,
+    clampedCount: row.clampedCount,
+    afterCount: row.afterCount,
+  }));
+  if (fitsAcknowledgement(receipt)) return;
+  receipt.curveReports = rows.map(({ parameter, maxOutsideDelta }) => ({
+    parameter, maxOutsideDelta,
+  }));
+  if (fitsAcknowledgement(receipt)) return;
+
+  receipt.curveReportOrder = "preview";
+  receipt.curveReports = rows.map(({ maxOutsideDelta }) => ({ maxOutsideDelta }));
+  if (!fitsAcknowledgement(receipt)) {
+    // Reserve the worst case (32 full-precision deltas) over optional metadata.
+    delete receipt.verificationScope;
+    delete receipt.activationVerified;
+    if (!fitsAcknowledgement(receipt)) invalid();
+  }
+}
+
 export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
   const effect = readVerifiedEffect(result);
   if (!effect) {
@@ -314,9 +394,15 @@ export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
     if (typeof value === "boolean" || typeof value === "number")
       projected[key] = value;
   }
-  copyDurableIdentifiers(result, projected);
-  if (typeof result.contextId === "string") {
-    projected.contextId = result.contextId;
+  if (action === "apply_group_tuning" && result.curveReports !== undefined) {
+    const { trackIndex, groupIndex } = result;
+    copyDurableIdentifiers({ trackIndex, groupIndex }, projected);
+    projectFusionReports(projected, result.curveReports);
+  } else {
+    copyDurableIdentifiers(result, projected);
+    if (typeof result.contextId === "string") {
+      projected.contextId = result.contextId;
+    }
   }
   const warnings = [
     ...(Array.isArray(result.warnings) ? result.warnings : []),
@@ -329,15 +415,11 @@ export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
       .slice(0, 4)
       .map((warning) => redactValue(warning));
   }
-  if (
-    JSON.stringify(projected).length >
-      V3_PERFORMANCE_BUDGETS.commandAcknowledgementCharacters ||
-    serializedUtf8ByteCount(projected) >
-      V3_PERFORMANCE_BUDGETS.commandAcknowledgementBytes
-  ) {
+  if (!fitsAcknowledgement(projected)) {
     projected.warnings = [
       "Additional warnings were omitted to satisfy the public response budget.",
     ];
+    if (!fitsAcknowledgement(projected)) delete projected.warnings;
   }
   return projected;
 }
@@ -412,6 +494,7 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
   const traceId = traceIdForCurrentOperation();
   const trace = traceStorage.getStore();
   if (trace) trace.failure = { code: publicError.code, phase };
+  const checkBridge = interrupted || ["BUILD_MISMATCH", "BRIDGE_NOT_CONNECTED", "BRIDGE_UNAVAILABLE", "PROTOCOL_MISMATCH"].includes(publicError.code);
   const queryAgain =
     interrupted ||
     publicError.code === "SYNTHV_SESSION_CHANGED" ||
@@ -443,6 +526,13 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
           },
         }
       : {}),
+    ...(checkBridge && !unknown && !renderPending ? {
+      recovery: {
+        tool: "sv_status",
+        arguments: { operation: "bridge", waitForReadyMs: interrupted ? 3000 : 0 },
+        nextAction: "verify_readiness_then_refresh_target",
+      },
+    } : {}),
     error: publicError,
   };
   if (

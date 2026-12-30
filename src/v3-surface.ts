@@ -226,6 +226,7 @@ export function createV3Runtime(
         : undefined;
     if (reloadPreviousSessionToken !== undefined) {
       observeSessionToken(reloadPreviousSessionToken);
+      pinIpcSession({ token: reloadPreviousSessionToken });
     }
     const result = await invokeActionTool(
       definitions,

@@ -215,6 +215,7 @@ export class SidebarStatusMonitor {
   public async getRuntimeBuildIdentity(): Promise<{
     readonly state: "absent" | "stale" | "matched" | "mismatch";
     readonly buildId?: string;
+    readonly version?: string;
     readonly ageMs?: number;
   }> {
     const raw = await readLimitedText(
@@ -228,16 +229,19 @@ export class SidebarStatusMonitor {
       ? Math.max(0, Date.now() - updatedAtEpochMs)
       : Number.POSITIVE_INFINITY;
     const buildId = lineValue(raw, "buildId");
+    const version = lineValue(raw, "version");
     if (ageMs > Math.max(5_000, this.config.statusStaleMs * 2)) {
       return {
         state: "stale",
         ...(buildId === undefined ? {} : { buildId }),
+      ...(version ? { version } : {}),
         ageMs,
       };
     }
     return {
       state: buildId === SIDEBAR_BUILD_ID ? "matched" : "mismatch",
       ...(buildId === undefined ? {} : { buildId }),
+      ...(version ? { version } : {}),
       ageMs,
     };
   }

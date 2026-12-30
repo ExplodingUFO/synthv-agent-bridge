@@ -165,7 +165,7 @@ test("SDK discovery and one-note Context previews preserve guards and dictionari
   assert.equal(command.additionalProperties, false);
   assert.equal((command.properties?.preview as Args).default, false);
   const catalog = await call("sv_describe", {});
-  assert.equal(Object.values(catalog.categories).flat().length, 80);
+  assert.equal(Object.values(catalog.categories).flat().length, 81);
   const page = await call("sv_query", {
     action: "get_track_notes", contextMode: "writeIntent",
     args: { trackIndex: 1, limit: 1 },

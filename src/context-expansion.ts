@@ -227,6 +227,7 @@ function bindAutomation(
 function expandTuning(
   args: JsonRecord,
   context: V3ContextEntry | undefined,
+  preview: boolean,
 ): void {
   if (args.voice === undefined && args.referenceFingerprint !== undefined) {
     throw new BridgeError(
@@ -247,6 +248,34 @@ function expandTuning(
     const seen = new Set<string>();
     args.automations = args.automations.map((value) => {
       const update = { ...asRecord(value, "automations[]") };
+      if (update.fusion !== undefined) {
+        // Fusion previews issue a revision for a later write. Neither raw
+        // fingerprints nor a previous command receipt can stand in for a read.
+        if (
+          context?.mode !== "writeIntent" ||
+          !context.sessionToken ||
+          (context.sourceAction !== "get_automation" &&
+            context.sourceAction !== "get_phrase_context")
+        ) {
+          throw new BridgeError(
+            "Read the fusion target with contextMode=writeIntent before preview and application.",
+            "CONTEXT_NOT_WRITE_CAPABLE",
+          );
+        }
+        if (!context.groupUuid || !context.trackIndex || !context.groupIndex) {
+          scopeMismatch(
+            "Fusion requires the exact Group reference",
+            "contextId",
+          );
+        }
+        if (!preview && !optionalString(args.fusionRevision)) {
+          throw new BridgeError(
+            "Preview this batch and supply impact.fusionRevision before applying fusion.",
+            "INVALID_ARGUMENT",
+            { field: "fusionRevision" },
+          );
+        }
+      }
       const parameter = bindAutomation("apply_group_tuning", update, context);
       if (seen.has(parameter)) {
         throw new BridgeError(
@@ -260,6 +289,34 @@ function expandTuning(
   }
   if (args.pitchControls !== undefined) {
     const controls = { ...asRecord(args.pitchControls, "pitchControls") };
+    if (context?.sourceAction === "get_phrase_context") {
+      const checkAnchor = (position: unknown) => {
+        if (
+          context.pitchControlsRead !== true ||
+          typeof position !== "number" ||
+          !context.automationRanges?.some(
+            ([a, b]) => position >= a && position <= b,
+          )
+        )
+          scopeMismatch(
+            "Read pitchControls in the target window first",
+            "pitchControls",
+          );
+      };
+      if (Array.isArray(controls.add)) {
+        for (const item of controls.add)
+          checkAnchor(asRecord(item, "add[]").position);
+      }
+      if (Array.isArray(controls.edits)) {
+        for (const edit of controls.edits) {
+          const { position } = asRecord(
+            asRecord(edit, "edits[]").changes,
+            "changes",
+          );
+          if (position !== undefined) checkAnchor(position);
+        }
+      }
+    }
     if (controls.add !== undefined && context?.targetKind === "automation") {
       scopeMismatch(
         "A curve context cannot create pitch controls",
@@ -679,7 +736,8 @@ export function expandContext(
   ) {
     bindAutomation(action, result, context);
   }
-  if (action === "apply_group_tuning") expandTuning(result, context);
+  if (action === "apply_group_tuning")
+    expandTuning(result, context, requiredMode === "preview");
   return result;
 }
 

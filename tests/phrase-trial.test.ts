@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
+import { digest } from "../src/diction/phrase.js";
+import { silence } from "./fixtures/pcm.js";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import {
   mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
   writeFileSync,
   rmSync,
   linkSync,
@@ -70,6 +76,11 @@ function fixture(t: TestContext) {
     session: "first",
     playback: "stopped",
     remaining: 8,
+    writesExpireAtMs: undefined as number | undefined,
+    protectedLanes: new Map<string, { position: number; value: number }[]>([
+      ["pitchDelta", []],
+      ["gender", []],
+    ]),
     renders: 0,
     writes: 0,
     contexts: 0,
@@ -79,6 +90,7 @@ function fixture(t: TestContext) {
     vibrato: 1,
     round: false,
     takeCount: 0,
+    trackedTakeIds: [] as number[],
     rawReads: 0,
     inverseChecks: 0,
     previews: [] as string[],
@@ -97,21 +109,29 @@ function fixture(t: TestContext) {
         connected: true,
         fresh: true,
         coherence: { state: "matched", writesAllowed: true },
-        access: { remainingWrites: host.remaining },
+        access: {
+          remainingWrites: host.remaining,
+          writesExpireAtMs: host.writesExpireAtMs,
+        },
       };
     const where = { trackIndex: 1, groupIndex: 1 };
     if (name === "sv_describe") {
       const raw = String(request.contextId).startsWith("raw");
+      const take = request.contextId === "take";
       return {
         context: {
           targetId: "group",
           mode: "writeIntent",
           ...where,
           kind: "group",
-          notes: 3,
+          notes: take ? 1 : 3,
           pitchControls: 0,
-          parameters: raw ? [] : ["loudness"],
-          source: raw ? "get_track_notes" : "get_phrase_context",
+          parameters: raw || take ? [] : ["loudness", "pitchDelta", "gender"],
+          source: take
+            ? "get_note_retakes"
+            : raw
+              ? "get_track_notes"
+              : "get_phrase_context",
         },
       };
     }
@@ -132,6 +152,15 @@ function fixture(t: TestContext) {
       }).publicProjection;
     };
     switch (request.action) {
+      case "get_note_retakes":
+        return {
+          ...where,
+          noteIndex: args.noteIndex,
+          takeCount: host.takeCount,
+          trackedTakeIds: host.trackedTakeIds,
+          defaultTakeId: 0,
+          contextId: "take",
+        };
       case "get_project_info":
         return {
           fileName: config.projectFile,
@@ -199,28 +228,35 @@ function fixture(t: TestContext) {
           ],
         });
       }
-      case "get_automation":
+      case "get_automation": {
+        const points =
+          args.parameter === "loudness"
+            ? host.points
+            : host.protectedLanes.get(String(args.parameter))!;
         return project({
           ...where,
           interpolation: "Linear",
-          parameter: "loudness",
-          pointCount: host.points.length,
-          totalPointCount: host.points.length,
-          points: host.points,
+          parameter: args.parameter,
+          pointCount: points.length,
+          totalPointCount: points.length,
+          points,
           definition: { range: [-48, 12] },
           returnedRange: { beginPosition: 0, endPosition: 300 },
         });
+      }
       case "sample_automation":
         return project({
           ...where,
-          parameter: "loudness",
+          parameter: args.parameter,
           interpolation: "native",
           sampleCount: 2,
-          samples: [100, 200].map((position) => ({
+          samples: (args.positions as number[]).map((position) => ({
             position,
             value:
-              host.points.find((p) => p.position === position)?.value ??
-              (host.round ? position / 300 : 0),
+              args.parameter !== "loudness"
+                ? 0
+                : (host.points.find((p) => p.position === position)?.value ??
+                  (host.round ? position / 300 : 0)),
           })),
         });
       case "apply_group_tuning": {
@@ -405,6 +441,138 @@ test("preview, reversible joint trials, blind comparison and one confirmed commi
   assert.equal(host.writes, 5);
   assert.equal(host.notes[1]!.detune, 2);
   assert.equal(host.renders, 3);
+});
+
+for (const parameter of ["pitchDelta", "gender"]) {
+  for (const mode of ["phonemes", "loudness"]) {
+    test(
+      mode + " alone rejects changed " + parameter + " before preview",
+      async (t) => {
+        const { config, call, host } = fixture(t);
+        const edit = config.candidates[0]!;
+        const candidate =
+          mode === "loudness"
+            ? { loudness: edit.loudness }
+            : {
+                noteEdits: [
+                  { noteIndex: 2, phonemes: edit.noteEdits[0]!.phonemes },
+                ],
+              };
+        const invoke: Call = async (name, request) => {
+          if (request.action === "get_phrase_context" && host.contexts === 1)
+            host.protectedLanes
+              .get(parameter)!
+              .push({ position: 150, value: 1 });
+          return call(name, request);
+        };
+        await assert.rejects(
+          runPhraseTrial({ ...config, candidates: [candidate] }, invoke, {
+            mode: "trial",
+          }),
+          /external changes/,
+        );
+        assert.equal(host.writes + host.renders + host.previews.length, 0);
+      },
+    );
+  }
+}
+
+test("short authorization blocks trials and a shortened deadline allows only recovery", async (t) => {
+  const { config, call, host } = fixture(t);
+  const run = () => runPhraseTrial(config, call, { mode: "trial" });
+  host.writesExpireAtMs = Date.now() + 10_000;
+  await assert.rejects(run(), /expires too soon/);
+  assert.equal(host.writes + host.renders, 0);
+  host.writesExpireAtMs = Date.now() + 600_000;
+  host.onWrite = () => {
+    if (host.writes === 1) host.writesExpireAtMs = Date.now() + 20_000;
+  };
+  await assert.rejects(run(), /expires too soon/);
+  assert.equal(host.renders, 1);
+  assert.equal(host.writes, 2);
+  assert.equal(host.notes[1]!.detune, 0);
+});
+
+test("expiry during export reports an unrestored trial without replaying the write", async (t) => {
+  const { config, call, host } = fixture(t);
+  host.writesExpireAtMs = Date.now() + 600_000;
+  host.onRender = () => {
+    if (host.renders === 2) host.writesExpireAtMs = Date.now() - 1;
+  };
+  const events: unknown[] = [];
+  await assert.rejects(
+    runPhraseTrial(config, call, {
+      mode: "trial",
+      emit: (event) => events.push(event.event),
+    }),
+    (e) =>
+      e instanceof TrialFailure &&
+      e.report.stage === "restore" &&
+      e.report.restored === false,
+  );
+  assert.deepEqual(events, ["trialStarting"]);
+  assert.equal(host.writes, 1);
+  assert.equal(host.renders, 2);
+});
+
+test("target-only dry clip and completed evidence survive a later analysis failure", async (t) => {
+  const { config, call, host } = fixture(t);
+  const dryBaseline = {
+    filePath: resolve(config.outputDirectory, "target.wav"),
+    fileStartSeconds: 1,
+    expectedFileFingerprint: "d".repeat(64),
+  };
+  const events: Record<string, unknown>[] = [];
+  const invoke: Call = async (name, request) => {
+    const result = await call(name, request);
+    if (request.action !== "compare_vocal_performance") return result;
+    if (host.renders === 3) throw Error("second analysis failed");
+    const { timbreBaseline: clip } = request.args as {
+      timbreBaseline: typeof dryBaseline & {
+        startSeconds: number;
+        endSeconds: number;
+      };
+    };
+    const target = clip.startSeconds === 1 && clip.endSeconds === 2;
+    assert.equal(
+      clip.expectedFileFingerprint,
+      target ? "d".repeat(64) : "1".repeat(64),
+    );
+    return {
+      ...(result as object),
+      summary: { rmsDeltaDb: 0 },
+      timbre: {
+        reliable: true,
+        distanceDb: 0,
+        p90Db: 0,
+        coverage: 1,
+        baselineFingerprint: clip.expectedFileFingerprint,
+      },
+    };
+  };
+  await assert.rejects(
+    runPhraseTrial(
+      {
+        ...config,
+        dryBaseline,
+        timbreGuard: { maxDistanceDb: 1, maxP90Db: 2, minCoverage: 0.5 },
+        holdouts: [{ startSeconds: 0, endSeconds: 0.5, maxRmsDeltaDb: 1 }],
+      },
+      invoke,
+      { mode: "trial", emit: (event) => events.push(event) },
+    ),
+    /second analysis failed/,
+  );
+  const completed = events.filter((e) => e.event === "candidateEvaluated");
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0]!.label, "candidate-1");
+  assert.equal(completed[0]!.restored, true);
+  assert.equal((completed[0]!.evidence as unknown[]).length, 4);
+  assert.equal(
+    JSON.stringify(completed).includes(config.outputDirectory),
+    false,
+  );
+  assert.equal(host.writes, 4);
 });
 
 for (const fault of [
@@ -740,3 +908,726 @@ for (const stage of ["trial", "restore", "render", "commit"]) {
     },
   );
 }
+
+test("a derived ID without a completed trial never permits a commit", async (t) => {
+  const { config, host, call } = fixture(t);
+  const { baselineId } = await runPhraseTrial(config, call, {
+    mode: "preview",
+  });
+  const candidateId = digest({
+    plan: phraseTrialSchema.parse(config),
+    baselineId,
+    index: 1,
+  });
+  await assert.rejects(
+    runPhraseTrial(config, call, {
+      mode: "commit",
+      baselineId: baselineId!,
+      candidateId,
+    }),
+    /eligible/,
+  );
+  assert.equal(host.writes, 0);
+});
+
+test("a persistent confirmation is scoped, authenticated and single use", async (t) => {
+  const { config, host, call } = fixture(t);
+  const confirmationDirectory = resolve(config.outputDirectory, "private");
+  const result = await runPhraseTrial(config, call, {
+    mode: "trial",
+    confirmationDirectory,
+  });
+  const choice = {
+    mode: "commit" as const,
+    confirmationDirectory,
+    baselineId: result.baselineId!,
+    candidateId: result.candidates![0]!.candidateId,
+  };
+  const proof = resolve(
+    confirmationDirectory,
+    readdirSync(confirmationDirectory).find((p) => p.endsWith(".proof"))!,
+  );
+  if (process.getuid) {
+    assert.equal(statSync(proof).mode & 0o077, 0);
+    assert.equal(statSync(confirmationDirectory).mode & 0o077, 0);
+  }
+  const record = readFileSync(proof);
+  assert.equal(record.includes(config.projectFile), false);
+  const modified = Buffer.from(record);
+  modified[0] = modified[0]! ^ 1;
+  writeFileSync(proof, modified);
+  await assert.rejects(runPhraseTrial(config, call, choice), /eligible/);
+  writeFileSync(proof, record);
+  const changed = { ...config, suffix: "other" };
+  await assert.rejects(
+    runPhraseTrial(changed, call, {
+      ...choice,
+      candidateId: digest({
+        plan: phraseTrialSchema.parse(changed),
+        baselineId: choice.baselineId,
+        index: 1,
+      }),
+    }),
+    /eligible/,
+  );
+  assert.equal(host.writes, 4);
+  const notes = structuredClone(host.notes);
+  const points = structuredClone(host.points);
+  await runPhraseTrial(config, call, choice);
+  host.notes.splice(0, host.notes.length, ...notes);
+  host.points = points;
+  writeFileSync(proof, record, { flag: "wx", mode: 0o600 });
+  await assert.rejects(runPhraseTrial(config, call, choice), /eligible/);
+  assert.equal(host.writes, 5);
+});
+
+test("a linked confirmation directory fails before any export or edit", async (t) => {
+  const { config, call, host } = fixture(t);
+  const confirmationDirectory = resolve(config.outputDirectory, "linked");
+  symlinkSync(config.outputDirectory, confirmationDirectory, "junction");
+  await assert.rejects(
+    runPhraseTrial(config, call, { mode: "trial", confirmationDirectory }),
+    /Unsafe phrase confirmation/,
+  );
+  assert.equal(host.renders + host.writes, 0);
+});
+
+test("incomplete measurement invalidates the previous confirmation", async (t) => {
+  const { config, host, call } = fixture(t);
+  const first = await runPhraseTrial(config, call, { mode: "trial" });
+  host.renders = 0;
+  const fail: Call = async (tool, input) => {
+    if (input.action === "compare_vocal_performance") throw Error("unmeasured");
+    return call(tool, input);
+  };
+  await assert.rejects(
+    runPhraseTrial(config, fail, { mode: "trial" }),
+    /unmeasured/,
+  );
+  await assert.rejects(
+    runPhraseTrial(config, call, {
+      mode: "commit",
+      baselineId: first.baselineId!,
+      candidateId: first.candidates![0]!.candidateId,
+    }),
+    /eligible/,
+  );
+  assert.equal(host.writes, 6);
+});
+
+for (const rejected of ["earlyStop", "timbre", "holdout", "conflict"]) {
+  test("no commit proof for " + rejected, async (t) => {
+    const { plan, host, state, invoke } = dynamicFixture(t);
+    plan.feedback.stopOnTarget = true;
+    if (rejected === "timbre") state.drift = 3;
+    if (rejected === "holdout") state.leak = 3;
+    if (rejected === "conflict") state.conflict = true;
+    const trial = await runPhraseTrial(plan, invoke, { mode: "trial" });
+    const baselineId = trial.baselineId!;
+    const skipped = rejected === "earlyStop";
+    assert.equal(trial.candidates![0]!.commitEligible, skipped);
+    const candidateId = skipped
+      ? digest({ plan: phraseTrialSchema.parse(plan), baselineId, index: 2 })
+      : trial.candidates![0]!.candidateId;
+    const before = host.writes;
+    await assert.rejects(
+      runPhraseTrial(plan, invoke, { mode: "commit", baselineId, candidateId }),
+      /eligible/,
+    );
+    assert.equal(host.writes, before);
+    if (skipped) {
+      await runPhraseTrial(plan, invoke, {
+        mode: "commit",
+        baselineId,
+        candidateId: trial.candidates![0]!.candidateId,
+      });
+      assert.equal(host.writes, before + 1);
+    }
+  });
+}
+
+function dynamicFixture(t: TestContext) {
+  const { config, host, call } = fixture(t);
+  host.remaining = 12;
+  const where = { trackIndex: 1, groupIndex: 1 };
+  const parameters = [
+    "loudness",
+    "pitchDelta",
+    "gender",
+    "tension",
+    "vocalMode_Airy",
+    "breathiness",
+  ];
+  const lanes = new Map(parameters.map((p) => [p, [] as typeof host.points]));
+  lanes.set("tension", [
+    { position: 50, value: 0 },
+    { position: 120, value: 0.25 },
+    { position: 260, value: 0 },
+  ]);
+  const original = structuredClone(lanes);
+  const plan = {
+    ...config,
+    allowed: parameters.slice(3),
+    renderBudget: 4,
+    expectedRetakes: [
+      { noteIndex: 2, takeCount: 0, trackedTakeIds: [] as number[] },
+    ],
+    candidates: [1, 2, 3].map((i) => ({
+      automations: parameters.slice(3).map((parameter) => ({
+        parameter,
+        points: [{ position: 150, value: i / 4 }],
+      })),
+    })),
+    feedback: {
+      reference: {
+        filePath: resolve(config.outputDirectory, "ref.wav"),
+        expectedFileFingerprint: "a".repeat(64),
+      },
+      referenceStartSeconds: 5,
+      referenceKind: "solo",
+      metric: "rmsDeltaDb",
+      target: 0,
+      tolerance: 0.25,
+      stopOnTarget: false,
+    },
+    holdouts: [{ startSeconds: 0, endSeconds: 0.5, maxRmsDeltaDb: 0.2 }],
+    timbreGuard: { maxDistanceDb: 1, maxP90Db: 2, minCoverage: 0.5 },
+  };
+  const state = {
+    tracked: [] as number[],
+    batches: [] as number[],
+    conflict: false,
+    drift: 0,
+    leak: 0,
+  };
+  const preview = { outcome: "preview", wrote: false, undoRecords: 0 };
+  const invoke: Call = async (name, request) => {
+    if (name === "sv_describe") {
+      const { context } = (await call(name, request)) as {
+        context: Record<string, unknown>;
+      };
+      if (context.source === "get_phrase_context")
+        context.parameters = parameters;
+      return { context };
+    }
+    const args = request.args as Record<string, unknown>;
+    const parameter = String(args?.parameter);
+    const points = lanes.get(parameter)!;
+    switch (request.action) {
+      case "get_phrase_context":
+        assert.deepEqual(args.automationParameters, parameters);
+        break;
+      case "get_note_retakes":
+        return {
+          ...where,
+          noteIndex: 2,
+          takeCount: 0,
+          trackedTakeIds: state.tracked,
+          defaultTakeId: 0,
+          contextId: "take",
+        };
+      case "get_automation":
+        return {
+          ...where,
+          parameter,
+          interpolation: parameter.startsWith("vocalMode_")
+            ? "cubic"
+            : "linear",
+          pointCount: points.length,
+          totalPointCount: points.length,
+          points,
+          definition: { range: [-2, 2], defaultValue: 0 },
+          returnedRange: { beginPosition: 0, endPosition: 300 },
+        };
+      case "sample_automation":
+        return {
+          ...where,
+          parameter,
+          interpolation: "native",
+          sampleCount: 2,
+          samples: (args.positions as number[]).map((position) => ({
+            position,
+            value: 0,
+          })),
+        };
+      case "apply_group_tuning": {
+        assert.equal(args.noteEdits, undefined);
+        const items = args.automations as {
+          parameter: string;
+          points: typeof host.points;
+          clearMode: string;
+          rangeBegin: number;
+          rangeEnd: number;
+        }[];
+        assert.deepEqual(
+          items.map((a) => a.parameter),
+          parameters.slice(3),
+        );
+        const restore = args.summary === "Restore phrase trial";
+        const changed = !restore || host.writes % 2 !== 0;
+        if (request.preview)
+          return {
+            ...preview,
+            traceId: "preview",
+            action: request.action,
+            target: where,
+            plannedChanges: changed ? 3 : 0,
+            wouldChange: changed,
+            impact: {
+              referenceCount: 1,
+              voice: false,
+              pitchControls: 0,
+              notes: 0,
+              automations: changed ? 3 : 0,
+            },
+          };
+        assert.equal(restore, host.writes % 2 !== 0);
+        if (!restore) assert.deepEqual(lanes, original);
+        for (const a of items) {
+          assert.deepEqual(
+            [a.rangeBegin, a.rangeEnd, a.clearMode],
+            [100, 200, "range"],
+          );
+          if (!restore)
+            assert.deepEqual(
+              a.points.map((p) => p.position),
+              [100, 150, 200],
+            );
+          const outside = lanes
+            .get(a.parameter)!
+            .filter((p) => p.position < 100 || p.position > 200);
+          lanes.set(
+            a.parameter,
+            [...outside, ...a.points].sort((a, b) => a.position - b.position),
+          );
+        }
+        host.writes++;
+        host.onWrite();
+        return {
+          ...where,
+          traceId: "write",
+          action: request.action,
+          verified: true,
+          undoRecords: 1,
+          outcome: "changed",
+          changedCount: 3,
+          voiceChanged: false,
+          pitchControlChangedCount: 0,
+          noteEditedCount: 0,
+          automationChangedCount: 3,
+        };
+      }
+      case "render_audio": {
+        const panel = { bypassGain: false, bypassEffects: true };
+        if (request.preview) return { ...preview, ...panel };
+        host.renders++;
+        host.onRender();
+        return {
+          ...panel,
+          verified: true,
+          renderStrategy: "fullThenCrop",
+          verifiedWindow: { startSeconds: 0, endSeconds: 3 },
+          files: [
+            {
+              filePath: resolve(
+                config.outputDirectory,
+                "audio-" + host.renders + ".wav",
+              ),
+              fileFingerprint: String(host.renders).repeat(64),
+              channels: 1,
+              sampleRate: 48000,
+            },
+          ],
+        };
+      }
+      case "compare_vocal_performance": {
+        assert.deepEqual(lanes, original);
+        const ref = args.reference as { startSeconds: number };
+        const external = ref.startSeconds === 5;
+        // Synthetic unit-sine RMS, with a fixed gain offset on the baseline.
+        const rms = (gain: number) =>
+          Math.sqrt(
+            Array.from(
+              { length: 128 },
+              (_, i) => Math.sin((2 * Math.PI * i) / 32) * gain,
+            ).reduce((sum, x) => sum + x * x, 0) / 128,
+          );
+        const delta =
+          20 * Math.log10(rms(host.renders === 1 ? 0.5 : 1) / rms(1));
+        return {
+          summary: { rmsDeltaDb: external ? delta : state.leak },
+          quality: {
+            canUseFor: {
+              pitch: "review",
+              rhythm: "yes",
+              dynamics: "yes",
+              diction: "yes",
+            },
+            voiceReliability: state.conflict
+              ? "stereoPitchConflict"
+              : "consistent",
+          },
+          timbre: {
+            baselineFingerprint: (
+              args.timbreBaseline as { expectedFileFingerprint: string }
+            ).expectedFileFingerprint,
+            reliable: true,
+            distanceDb: state.drift,
+            p90Db: 1,
+            coverage: 1,
+          },
+        };
+      }
+      case "export_listening_test": {
+        const count = (args.sources as unknown[]).length;
+        assert.equal(args.blind, true);
+        if (request.preview) return preview;
+        state.batches.push(count);
+        return {
+          verified: true,
+          blind: true,
+          manifestFile: "m",
+          revealFile: "r",
+          loudnessSpreadLu: 0.1,
+        };
+      }
+    }
+    return call(name, request);
+  };
+  return { plan, host, invoke, lanes, state, original };
+}
+
+test("three joint absolute candidates restore empty cubic modes and populated linear lanes before analysis", async (t) => {
+  const { plan, host, invoke, lanes, original, state } = dynamicFixture(t);
+  const result = await runPhraseTrial(plan, invoke, { mode: "trial" });
+  assert.equal(result.renders, 4);
+  assert.equal(host.writes, 6);
+  assert.equal(result.controls?.seed, "unverified");
+  assert.equal(result.controls?.activeTake, "unverified");
+  assert.deepEqual(state.batches, [3, 2]);
+  assert.deepEqual(lanes, original);
+  assert.ok(result.candidates?.every((c) => c.evaluation.improvement! > 0));
+  assert.equal(result.evidence?.length, 12);
+});
+for (const fault of ["none", "conflict", "drift", "leak"]) {
+  test(
+    "feedback early stop requires clean target and holdout: " + fault,
+    async (t) => {
+      const { plan, invoke, state } = dynamicFixture(t);
+      plan.feedback.stopOnTarget = true;
+      if (fault === "conflict") state.conflict = true;
+      if (fault === "drift") state.drift = 3;
+      if (fault === "leak") state.leak = 2;
+      const result = await runPhraseTrial(plan, invoke, { mode: "trial" });
+      assert.equal(result.renders, fault === "none" ? 2 : 4);
+      assert.equal(
+        result.stopReason,
+        fault === "none" ? "targetReached" : "completed",
+      );
+      if (fault !== "none")
+        assert.equal(result.candidates![0]!.evaluation.improvement, null);
+    },
+  );
+}
+test("reject budget, alias, unauthorized or non-restorable edits before rendering", async (t) => {
+  const { plan, invoke, host, lanes } = dynamicFixture(t);
+  for (const bad of [
+    { renderBudget: 3 },
+    { allowed: ["Airy"] },
+    { allowed: ["pitchDelta"] },
+    { holdouts: [{ startSeconds: 0.5, endSeconds: 1.1, maxRmsDeltaDb: 1 }] },
+    {
+      candidates: [plan.candidates[0], plan.candidates[1], plan.candidates[0]],
+    },
+  ]) {
+    await assert.rejects(
+      runPhraseTrial({ ...plan, ...bad }, invoke, { mode: "trial" }),
+    );
+  }
+  host.remaining = 11;
+  await assert.rejects(
+    runPhraseTrial(plan, invoke, { mode: "trial" }),
+    /budget/,
+  );
+  host.remaining = 12;
+  lanes.get("vocalMode_Airy")!.push({ position: 40, value: 0 });
+  await assert.rejects(
+    runPhraseTrial(plan, invoke, { mode: "trial" }),
+    /empty cubic/,
+  );
+  assert.equal(host.renders + host.writes, 0);
+});
+for (const fault of ["PIT", "take", "restore"]) {
+  test("stop on " + fault + " drift and never replay a write", async (t) => {
+    const { plan, invoke, host, lanes, state } = dynamicFixture(t);
+    host.onRender = () => {
+      if (host.renders !== 2) return;
+      if (fault === "PIT")
+        lanes.get("pitchDelta")!.push({ position: 180, value: 1 });
+      if (fault === "take") state.tracked = [1];
+    };
+    host.onWrite = () => {
+      if (fault === "restore" && host.writes === 2)
+        lanes.get("breathiness")!.push({ position: 170, value: 1 });
+    };
+    await assert.rejects(
+      runPhraseTrial(plan, invoke, { mode: "trial" }),
+      /Unsafe/,
+    );
+    assert.equal(host.renders, 2);
+    assert.equal(host.writes, fault === "restore" ? 2 : 1);
+  });
+}
+
+test("legacy trial detects a tracked ID substitution even at identical take counts", async (t) => {
+  const { host, call, config } = fixture(t);
+  host.takeCount = 1;
+  host.trackedTakeIds = [4];
+  host.onRender = () => {
+    if (host.renders === 2) host.trackedTakeIds = [5];
+  };
+  await assert.rejects(
+    runPhraseTrial(config, call, { mode: "trial" }),
+    /Unsafe/,
+  );
+  assert.equal(host.writes, 1);
+});
+
+test("a settled export with invalid window allows one restore, no subsequent candidate", async (t) => {
+  const { host, call, config } = fixture(t);
+  const invalid: Call = async (name, args) => {
+    const result = await call(name, args);
+    return args.action === "render_audio" && host.renders === 2
+      ? {
+          ...(result as object),
+          verifiedWindow: { startSeconds: 0, endSeconds: 10 },
+        }
+      : result;
+  };
+  await assert.rejects(runPhraseTrial(config, invalid, { mode: "trial" }));
+  assert.equal(host.writes, 2);
+  assert.equal(host.renders, 2);
+  assert.equal(host.notes[1]!.detune, 0);
+});
+
+test("sub-note automation bounds cannot escape the note lock or touch endpoints", async (t) => {
+  const { config, call, host } = fixture(t);
+  const run = (rangeBegin: number, rangeEnd: number) =>
+    runPhraseTrial(
+      { ...config, automationRange: { rangeBegin, rangeEnd } },
+      call,
+      { mode: "preview" },
+    );
+  await assert.rejects(run(90, 190), /within/);
+  await assert.rejects(run(110, 150), /interior/);
+  const result = await run(110, 180);
+  assert.deepEqual(result.impacts![0]!.loudness, {
+    rangeBegin: 110,
+    rangeEnd: 180,
+  });
+  assert.equal(host.writes + host.renders, 0);
+});
+
+test("an external dry baseline must reproduce before the first candidate write", async (t) => {
+  const { host, invoke, state, plan } = dynamicFixture(t);
+  state.drift = 3;
+  const dryBaseline = {
+    filePath: resolve(plan.outputDirectory, "dry.wav"),
+    expectedFileFingerprint: "c".repeat(64),
+  };
+  await assert.rejects(
+    runPhraseTrial({ ...plan, dryBaseline }, invoke, { mode: "trial" }),
+    /dry timbre guard/,
+  );
+  assert.equal(host.renders, 1);
+  assert.equal(host.writes, 0);
+});
+
+test("preserve confirmed non-delivery and readiness hints without retrying", () => {
+  const recovery = {
+    tool: "sv_status",
+    arguments: { operation: "bridge", waitForReadyMs: 3000 },
+    nextAction: "verify_readiness_then_refresh_target",
+  };
+  assert.throws(
+    () =>
+      checkedPayload({
+        outcome: "failed",
+        wrote: false,
+        undoRequired: false,
+        recovery,
+        error: { code: "BRIDGE_TIMEOUT" },
+      }),
+    (e) => {
+      assert.ok(e instanceof TrialFailure);
+      assert.deepEqual(e.report.recovery, recovery);
+      assert.equal(e.report.outcomeUnknown, false);
+      return true;
+    },
+  );
+});
+
+for (const fault of [
+  "none",
+  "changedAudio",
+  "pending",
+  "differentBaseline",
+  "differentEvidence",
+]) {
+  test(
+    "same-session resume rechecks baseline and accepts only verified restores: " +
+      fault,
+    async (t) => {
+      const { config, call, host } = fixture(t);
+      const checkpoint = { evidence: "fixture-bank-take-1", resume: false };
+      let change = false;
+      let renders = 0;
+      let baseHash = "";
+      let cached = "";
+      const invoke: Call = async (name, request) => {
+        if (request.action === "render_audio" && !request.preview) {
+          const n = host.notes[1]!.detune;
+          if (n === 1 && fault === "pending") throw Error("unknown render");
+          const filePath = resolve(
+            config.outputDirectory,
+            "render" + ++renders + ".wav",
+          );
+          const buffer = silence(1, 24000);
+          buffer.writeInt16LE(256 + n + (change ? 30 : 0), 100);
+          writeFileSync(filePath, buffer);
+          const fileFingerprint = createHash("sha256")
+            .update(buffer)
+            .digest("hex");
+          if (!n) baseHash = fileFingerprint;
+          if (n === 1) cached = filePath;
+          return {
+            verified: true,
+            bypassGain: false,
+            bypassEffects: true,
+            files: [
+              { filePath, fileFingerprint, channels: 1, sampleRate: 8000 },
+            ],
+          };
+        }
+        const result = await call(name, request);
+        if (request.action === "compare_vocal_performance")
+          (
+            result as { timbre: { baselineFingerprint: string } }
+          ).timbre.baselineFingerprint = baseHash;
+        return result;
+      };
+      const original = structuredClone(host.notes);
+      const originalPoints = structuredClone(host.points);
+      await assert.rejects(
+        runPhraseTrial(config, invoke, {
+          mode: "trial",
+          checkpoint,
+          emit: (row) => {
+            if (row.event === "restored")
+              throw Error("process interrupted at a verified checkpoint");
+          },
+        }),
+        fault === "pending" ? /unknown/i : /interrupted/,
+      );
+      if (fault === "pending") {
+        // Simulate a manual reset. It still cannot convert an unknown render into a receipt.
+        host.notes.splice(0, host.notes.length, ...original);
+        host.points = originalPoints;
+      }
+      if (fault === "changedAudio") writeFileSync(cached, silence(1, 24000));
+      if (fault === "differentBaseline") change = true;
+      if (fault === "differentEvidence") checkpoint.evidence = "another-take";
+      const start = host.writes;
+      const resume = runPhraseTrial(config, invoke, {
+        mode: "trial",
+        checkpoint: { ...checkpoint, resume: true },
+      });
+      if (fault !== "none") {
+        await assert.rejects(resume);
+        assert.equal(host.writes, start);
+      } else {
+        const r = await resume;
+        assert.equal(r.reused, 1);
+        assert.equal(r.renders, 2);
+        assert.equal(r.candidates?.length, 2);
+        assert.deepEqual(r.undoRecords, { trial: 1, restore: 1, commit: 0 });
+        assert.deepEqual(host.notes, original);
+      }
+    },
+  );
+}
+
+test("phrase feedback ranks usable acoustic improvement without committing it", async (t) => {
+  const { plan, invoke, lanes, original } = dynamicFixture(t);
+  const config = {
+    ...plan,
+    feedback: {
+      ...plan.feedback,
+      metric: "cppDeltaDb",
+      candidateKind: "drySolo",
+      matchScope: "sameLyrics",
+      minUsableFrames: 3,
+      minUsableCoverage: 0.5,
+    },
+  };
+  const call: Call = async (tool, input) => {
+    if (input.action === "compare_vocal_performance") {
+      const result = (await invoke(tool, input)) as {
+        quality: { timeAlignment: string; canUseFor: { pitch: string } };
+      };
+      result.quality.canUseFor.pitch = "yes";
+      result.quality.timeAlignment = "consistent";
+      return {
+        ...result,
+        rawAndFiltered: { filtered: { pitchPairs: 18, coverage: 0.9 } },
+      };
+    }
+    if (input.action !== "analyze_vocal_acoustics") return invoke(tool, input);
+    assert.deepEqual(lanes, original);
+    const {
+      source: { expectedFileFingerprint: hash },
+    } = input.args as { source: { expectedFileFingerprint: string } };
+    const { startSeconds, endSeconds } = input.args as {
+      startSeconds: number;
+      endSeconds: number;
+    };
+    const value = hash.startsWith("a")
+      ? 10
+      : [0, 7, 9, 10, 11][Number(hash[0])];
+    return {
+      startSeconds,
+      endSeconds,
+      requiresReview: false,
+      source: {
+        kind: "solo",
+        fileFingerprint: hash,
+        warnings: [],
+        frameCount: 20,
+      },
+      reference: {
+        kind: "solo",
+        fileFingerprint: "a".repeat(64),
+        warnings: [],
+        frameCount: 20,
+      },
+      comparison: {
+        direction: "sourceMinusReference",
+        paired: {
+          referenceStartSeconds: 5,
+          canUseForFeedback: true,
+          usablePairs: 18,
+          coverage: 0.9,
+          deltas: { cppDeltaDb: value! - 10 },
+        },
+      },
+    };
+  };
+  assert.equal(
+    phraseTrialSchema.safeParse({ ...config, timbreGuard: undefined }).success,
+    false,
+  );
+  const r = await runPhraseTrial(config, call, { mode: "trial" });
+  assert.equal(r.recommendation?.label, "candidate-2");
+  assert.deepEqual(lanes, original);
+  assert.equal(r.undoRecords.commit, 0);
+});

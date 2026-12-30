@@ -144,7 +144,11 @@ The packages also include [joint Voice trials](docs/actions.md#joint-voice-trial
 
 ## MCP interface
 
-Six tools expose 80 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.
+The **0.9.0 source build** exposes 81 actions through six tools on protocol v3. The downloads above install v0.8.4.
+
+Discover up to 32 automation lanes in one phrase read, preview a local blend and check changes outside the edit. The [phrase trial runner](docs/actions.md#single-phrase-trials) compares up to eight candidates with a baseline, protects timbre and tests held-out windows. Use `analyze_vocal_acoustics` for phone-level measurements and `analyze_parameter_sensitivity` to model how a singer responds to one or two controls.
+
+Use `sv_describe` to discover each action's inputs and availability.
 
 | Tool | Purpose |
 | --- | --- |

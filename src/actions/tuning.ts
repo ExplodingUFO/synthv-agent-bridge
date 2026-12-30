@@ -99,15 +99,43 @@ const groupTuningNoteEditSchema = z
     { message: "Each tuning note edit must change note or phoneme data." },
   );
 
+const fusionSchema = z
+  .object({
+    mode: z.enum(["replace", "add", "blend"]),
+    weight: z.number().min(0).max(1).optional().describe("Required only for blend. Weight of the incoming absolute curve."),
+    fadeIn: blickSchema.optional().describe("Transition length inside the left edge in blicks."),
+    fadeOut: blickSchema.optional().describe("Transition length inside the right edge in blicks."),
+    clamp: z.object({ min: z.number().finite(), max: z.number().finite() }).optional()
+      .describe("Opt in to limiting incoming results within this host-valid interval before fading."),
+    maxRatePerSecond: z.number().positive().optional().describe("Reject excessive sampled absolute change per project second."),
+    maxError: z.number().nonnegative().optional().describe("Absolute approximation tolerance on the verification grid."),
+    projectSeconds: z.object({ start: z.number().nonnegative(), end: z.number().nonnegative() }).optional()
+      .describe("Resolve project seconds to group positions. Explicit range bounds must agree."),
+    noteIndex: indexSchema.optional().describe("Constrain the range to this note."),
+    phonemeIndex: indexSchema.optional().describe("1-based computed phone within noteIndex. Caller supplies its estimated range."),
+  })
+  .refine((v) => (v.mode === "blend") === (v.weight !== undefined), {
+    message: "Only blend requires a weight.",
+  })
+  .refine((v) => v.phonemeIndex === undefined || v.noteIndex !== undefined, {
+    message: "phonemeIndex requires noteIndex.",
+  });
+
 const groupTuningAutomationSchema = z
   .object({
     parameter: z.string().min(1).max(200),
-    expectedFingerprint: fingerprintSchema,
+    expectedFingerprint: contextFilledGuardSchema,
     interpolationMethod: z.never().optional().describe("Use set_automation_points to change interpolation."),
     clearMode: z.enum(["none", "all", "range"]).default("none"),
     rangeBegin: blickSchema.optional(),
     rangeEnd: blickSchema.optional(),
+    fusion: fusionSchema.optional().describe(
+      "Use fusion on every curve in the batch. Requires writeIntent, clearMode=range and increasing group-local points. A full curve read can derive omitted bounds from projectSeconds or a whole note. Linear input with constant tails, additive deltas for add. Two blicks at each edge retain the baseline. Matching the last verified fusion on unchanged curves is a no-op.",
+    ),
     points: z.array(automationPointSchema).max(10000).default([]),
+  })
+  .refine((v) => !v.fusion || (v.clearMode === "range" && v.points.length > 0), {
+    message: "Fusion requires a closed range and at least one point.",
   })
   .refine((value) => value.points.length > 0 || value.clearMode !== "none", {
     message: "Each automation update must add points or clear a curve.",
@@ -115,11 +143,14 @@ const groupTuningAutomationSchema = z
   .refine(
     (value) =>
       value.clearMode === "range"
-        ? value.rangeBegin !== undefined && value.rangeEnd !== undefined
+        ? (value.rangeBegin !== undefined && value.rangeEnd !== undefined) ||
+          (value.rangeBegin === undefined && value.rangeEnd === undefined &&
+            (value.fusion?.projectSeconds !== undefined ||
+              (value.fusion?.noteIndex !== undefined && value.fusion.phonemeIndex === undefined)))
         : value.rangeBegin === undefined && value.rangeEnd === undefined,
     {
       message:
-        "rangeBegin and rangeEnd are required only when clearMode is range.",
+        "Provide both bounds for clearMode=range or a resolvable fusion target.",
     },
   );
 
@@ -209,6 +240,9 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
       inputSchema: z.object({
         ...groupLocatorShape,
         summary: z.string().min(1).max(1000),
+        fusionRevision: z.string().min(1).max(200).optional().describe(
+          "For fusion, preview first with the exact target and resend the same batch with impact.fusionRevision and fresh writeIntent. Only the latest fusion preview is retained.",
+        ),
         expectedProjectFile: z
           .string()
           .min(1)
@@ -245,6 +279,9 @@ export function registerTuning({ actions, client }: ActionDependencies): void {
           .array(groupTuningAutomationSchema)
           .min(1)
           .max(32)
+          .refine((rows) => rows.every((row) => !!row.fusion === !!rows[0]?.fusion), {
+            message: "Fusion must protect every automation in the same batch.",
+          })
           .optional(),
         pitchControls: z
           .object({

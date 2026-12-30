@@ -110,7 +110,9 @@ jobs:
           node --test dist/tests/render-windows.test.js dist/tests/render-command.test.js
           dist/tests/ipc-receipts.test.js dist/tests/ipc-lifecycle.test.js
           dist/tests/phrase-trial.test.js dist/tests/phrase-trial-cli.test.js
-          dist/tests/audio-wave-scan.test.js
+          dist/tests/audio-acoustics.test.js dist/tests/audio-masking.test.js dist/tests/response-model.test.js
+          dist/tests/tuning-fusion.test.js dist/tests/tuning-fusion-public.test.js dist/tests/phrase-discovery.test.js
+          dist/tests/phrase-trial-confirmation.test.js dist/tests/audio-wave-scan.test.js
           dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
           dist/tests/audio-diction.test.js dist/tests/audio-quality.test.js dist/tests/audio-timeline.test.js
           dist/tests/audio-stereo-quality.test.js

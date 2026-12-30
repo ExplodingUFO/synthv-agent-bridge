@@ -1,11 +1,13 @@
 import * as z from "zod/v4";
 import {
   compactPhonemeGuards,
-  compactPhraseContextGuards,
   resolvePhraseCursorPayload,
   resolvePhonemeGuardPayload,
 } from "../compact-results.js";
-import { V3_INCLUDE_VALUES } from "../phrase-projection.js";
+import {
+  compactPhraseDiscovery,
+  V3_INCLUDE_VALUES,
+} from "../phrase-projection.js";
 import type { ActionDependencies } from "./index.js";
 import {
   indexSchema,
@@ -185,11 +187,28 @@ export function registerPhrase({
             "Disable for a faster pitch/rhythm/Guard refresh that does not need host-computed phonemes.",
           ),
         automationParameters: z
-          .array(z.string().min(1).max(200))
-          .max(8)
+          .union([
+            z.literal("all"),
+            z
+              .array(z.string().min(1).max(200))
+              .max(32, "Request at most 32 curves per phrase."),
+          ])
           .default(["loudness", "tension", "breathiness"])
           .describe(
-            "Parameters for automation summaries and automationDefinitions. Use automation with writeIntent to guard curve edits.",
+            "Up to 32 exact curve IDs or all (10 built-ins plus candidate and visible Vocal Modes, not a complete singer inventory). Include automation for summaries and automationDefinitions for host ranges. Bare mode names are not aliases.",
+          ),
+        vocalModeCandidates: z
+          .array(z.string().min(1).max(190))
+          .max(32)
+          .optional()
+          .describe(
+            "Panel names such as Airy to probe as vocalMode_Airy. At most 32 distinct curves including automationParameters.",
+          ),
+        includeAutomationGuards: z
+          .boolean()
+          .optional()
+          .describe(
+            "Defaults true. Set false for lightweight inventory without curve fingerprints. Keep true for preview or writeIntent.",
           ),
         pitchAnalysisFrames: z
           .number()
@@ -218,7 +237,11 @@ export function registerPhrase({
     async (input) => {
       const payload = resolvePhraseCursorPayload(input, guardTokens);
       const result = await client.send("get_phrase_context", payload);
-      return compactPhraseContextGuards(result, guardTokens);
+      return compactPhraseDiscovery(
+        result,
+        guardTokens,
+        input.includeAutomationGuards !== false,
+      );
     },
   );
 

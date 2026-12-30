@@ -39,10 +39,12 @@ function automationScope(
   const ranges = root.ranges.map((value) => asRecord(value, "ranges[]"));
   const offset = Math.max(...ranges.map((r) => Number(r.endPosition))) - end;
   return {
-    automationRanges: ranges.map((r) => [
-      Math.max(0, Number(r.startPosition) - offset),
-      Math.max(0, Number(r.endPosition) - offset),
-    ]),
+    automationRanges: ranges
+      .filter((r) => Number(r.endPosition) >= offset)
+      .map((r) => [
+        Math.max(0, Number(r.startPosition) - offset),
+        Math.max(0, Number(r.endPosition) - offset),
+      ]),
   };
 }
 
@@ -115,7 +117,12 @@ function contextEntry(
       ? { libraryIndex }
       : {}),
     ...(referenceCount === undefined ? {} : { referenceCount }),
-    ...(automationFingerprints.size > 0 ? automationScope(root) : {}),
+    ...(automationFingerprints.size > 0 || Array.isArray(root.pitchControls)
+      ? automationScope(root)
+      : {}),
+    ...(sourceAction === "get_phrase_context"
+      ? { pitchControlsRead: Array.isArray(root.pitchControls) }
+      : {}),
     ...(trackFingerprint === undefined ? {} : { trackFingerprint }),
     ...(mixer ? { mixer } : {}),
     ...(referenceFingerprint === undefined ? {} : { referenceFingerprint }),

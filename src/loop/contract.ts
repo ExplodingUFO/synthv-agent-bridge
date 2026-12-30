@@ -1,3 +1,4 @@
+import { isAcousticGoal } from "./acoustic-goals.js";
 import { jointIterationSchema } from "../actions/joint-iteration.js";
 import path from "node:path";
 import { z } from "zod";
@@ -37,6 +38,10 @@ const shared = z.strictObject({
   projectFile: absolute,
   reference: clipSource,
   referenceKind: z.enum(referenceKinds).default("unknown"),
+  candidateKind: z
+    .literal("drySolo")
+    .optional()
+    .describe("Confirm the selected export is the isolated dry target singer."),
   matchScope: z.enum(matchScopes).default("unknown"),
   transposeSemitones: z.number().int().min(-127).max(127).optional(),
   timbreGuard: z
@@ -130,6 +135,23 @@ export const loopSchema = z
     ({ startSeconds, endSeconds }) =>
       endSeconds > startSeconds && endSeconds <= startSeconds + 30,
     "Provide a nonempty render window of at most 30 seconds.",
+  )
+  .refine(
+    (c) =>
+      !c.goals.some((g) => isAcousticGoal(g.metric)) ||
+      (c.referenceKind === "solo" &&
+        c.candidateKind === "drySolo" &&
+        c.driver !== "desktop" &&
+        c.minVoicedCoverage > 0 &&
+        c.matchScope === "sameLyrics" &&
+        c.alignment === "timeline" &&
+        !!c.timbreGuard &&
+        Math.abs(
+          c.endSeconds -
+            c.startSeconds -
+            (c.reference.endSeconds - c.reference.startSeconds),
+        ) < 1e-6),
+    "Acoustic goals require aligned equal-duration same-lyrics solo windows, confirmed drySolo candidate, native FX bypass, positive coverage and a timbre guard.",
   );
 export type LoopConfig = z.output<typeof loopSchema>;
 export type Call = (

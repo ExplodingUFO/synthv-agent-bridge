@@ -1,8 +1,10 @@
 import { readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 const usage =
-  "node scripts/try-phrase.mjs --config plan.json [--trial | --original | --commit --baseline <baselineId> --candidate <candidateId>]";
+  "node scripts/try-phrase.mjs --config plan.json [--trial [--checkpoint <voice-take-export-id> [--resume]] | --original | --commit --baseline <baselineId> --candidate <candidateId>]";
 
 async function main() {
   const { values, tokens } = parseArgs({
@@ -10,6 +12,8 @@ async function main() {
     options: {
       config: { type: "string" },
       trial: { type: "boolean" },
+      checkpoint: { type: "string" },
+      resume: { type: "boolean" },
       original: { type: "boolean" },
       commit: { type: "boolean" },
       baseline: { type: "string" },
@@ -21,6 +25,9 @@ async function main() {
     throw new Error(usage);
   if (values.help) return console.log(usage);
   if (
+    (values.resume && !values.checkpoint) ||
+    (values.checkpoint !== undefined &&
+      (!values.trial || !values.checkpoint.trim())) ||
     !values.config?.toLowerCase().endsWith(".json") ||
     [values.trial, values.original, values.commit].filter(Boolean).length > 1 ||
     (values.commit
@@ -55,9 +62,11 @@ async function main() {
   let failed = false;
   try {
     const call = async (name, args, timeout = 60000) => {
+      // Let an in-flight native export settle. Aborting its transport would
+      // leave the outcome unknown and prevent a guarded restore.
       const cancellable = [
-        "render_audio",
         "compare_vocal_performance",
+        "analyze_vocal_acoustics",
         "export_listening_test",
       ].includes(args.action);
       const result = await client.callTool(
@@ -80,6 +89,10 @@ async function main() {
         signal: stop.signal,
         emit,
         expectedIdentity,
+        confirmationDirectory: join(homedir(), ".synthv-phrase-confirmations"),
+        ...(values.checkpoint && {
+          checkpoint: { evidence: values.checkpoint, resume: !!values.resume },
+        }),
       });
     const result =
       mode === "preview"

@@ -1,3 +1,4 @@
+import { registerAcoustics } from "./acoustics.js";
 import { ActionRegistry } from "../action-registry.js";
 import type { FileIpcClient } from "../ipc/file-ipc-client.js";
 import type { SidebarStatusMonitor } from "../sidebar-status-monitor.js";
@@ -42,6 +43,7 @@ export function createActionDefinitions(services: Services) {
   registerTuning(dependencies);
   registerAutomation(dependencies);
   registerAudio(dependencies);
+  registerAcoustics(dependencies);
   registerListening(dependencies);
   registerDiction(dependencies);
   registerIteration(dependencies);

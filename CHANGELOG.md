@@ -2,6 +2,14 @@
 
 All notable changes will be documented in this file.
 
+## 0.9.0 - Unreleased
+
+- Inspect host, write and offline readiness separately. An explicit reload checks the replacement build and session. Switching saved project paths invalidates old edit contexts.
+- Discover up to 32 automation lanes and Vocal Mode candidates per phrase. Preview local blends, apply them together in one Group undo record and inspect readback inside and outside the target.
+- Measure periodicity, cepstral prominence, formants and spectral balance by segment. Compare individual stems in short windows and restrict acoustic feedback to jointly reliable frames.
+- Try up to eight phrase candidates in a separate saved project, check timbre and holdout windows, resume verified checkpoints and require a confirmed trial before committing a candidate.
+- Fit a local one- or two-parameter response model with validation error and a singer-specific scope.
+
 ## 0.8.4 - 2026-12-30
 
 [Download for Windows, macOS and Linux](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.8.4)

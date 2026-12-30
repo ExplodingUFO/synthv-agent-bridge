@@ -340,7 +340,7 @@ test("same-Group tuning is one prevalidated Lua undo record", async () => {
   assert.match(handler, /guard = function\(state\)/);
   assert.match(
     handler,
-    /preflight = function\(state\)\s+return preparePlan\(state\)/,
+    /preflight = function\(state\)\s+local plan = preparePlan\(state\)\s+bindFusion\(state, payload\)\s+return plan/,
   );
   assert.match(handler, /executeCommandPipeline/);
   assert.match(handler, /snapshotPitchControlContent/);

@@ -28,6 +28,7 @@ export interface V3ContextEntry {
   readonly expectedFingerprint?: string;
   readonly referenceCount?: number;
   /** Closed Group-local intervals. Omitted for a full curve read. */
+  readonly pitchControlsRead?: boolean;
   readonly automationRanges?: readonly (readonly [number, number])[];
   readonly sampledPositions?: ReadonlySet<number>;
   readonly noteFingerprints: ReadonlyMap<number, string>;

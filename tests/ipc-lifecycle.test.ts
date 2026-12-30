@@ -261,7 +261,11 @@ test("the queue and pre-dispatch work consume the same deadline as the response"
   assert.equal(request.action, "ping");
   // Model pre-dispatch work consuming all but 50 ms of the queued request.
   const now = Date.now;
-  const clock = t.mock.method(Date, "now", () => now() - f.config.timeoutMs + 50);
+  const clock = t.mock.method(
+    Date,
+    "now",
+    () => now() - f.config.timeoutMs + 50,
+  );
   const pending = runWithIpcRequest(undefined, async () => {
     clock.mock.restore();
     return ipc.send("add_track");
@@ -329,18 +333,33 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
 
 test("support diagnostics correlate late receipts without sharing the request or reply", async (t) => {
   const { f, request } = await claimedTimeout(t);
-  await f.reply(request, { ...changed, lyrics: "secret", path: f.paths.directory, stack: "traceback" });
+  await f.reply(request, {
+    ...changed,
+    lyrics: "secret",
+    path: f.paths.directory,
+    stack: "traceback",
+  });
   const report = await f.call("sv_status", {
-    operation: "diagnostics", level: "support", traceId: request.traceId,
+    operation: "diagnostics",
+    level: "support",
+    traceId: request.traceId,
   });
   const [trace] = (report.observability as Json).traces as Json[];
-  assert.deepEqual(trace?.failure, { code: "BRIDGE_TIMEOUT", phase: "ipcClaimed" });
+  assert.deepEqual(trace?.failure, {
+    code: "BRIDGE_TIMEOUT",
+    phase: "ipcClaimed",
+  });
   assert.equal((report.receipt as Json).outcome, "changed");
   assert.equal((report.receipt as Json).traceId, request.traceId);
-  assert.doesNotMatch(JSON.stringify(report), /合成|secret|sv-ipc-|private-project|traceback|sessionToken/u);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /合成|secret|sv-ipc-|private-project|traceback|sessionToken/u,
+  );
   await f.status("B");
   const moved = await f.call("sv_status", {
-    operation: "diagnostics", level: "support", traceId: request.traceId,
+    operation: "diagnostics",
+    level: "support",
+    traceId: request.traceId,
   });
   assert.equal(moved.receipt, undefined);
 });
@@ -640,4 +659,109 @@ test("waiting for selection releases the writer and observes a completed drag", 
   assert.equal(poll.action, "get_selection");
   await f.reply(poll, { ...response, pianoRollHasUnfinishedEdits: false });
   assert.equal((await wait).waitTimedOut, false);
+});
+
+test("mismatched executor permits only an explicit session-pinned reload and checks the new heartbeat", async (t) => {
+  const f = await fixture(t);
+  const old = { bridgeVersion: "0.8.3", executorBuildId: "sv3-lua-0.8.3-old" };
+  await f.status("A", old);
+  const bridge = await f.call("sv_status", {});
+  assert.equal(bridge.readyForHostReads, false);
+  assert.equal(bridge.readyForWrites, false);
+  assert.equal(bridge.readyForOfflineAnalysis, true);
+  assert.deepEqual((bridge.connection as Json).mismatches, ["executor"]);
+  assert.equal((bridge.connection as Json).canReload, true);
+  const blocked = await f.query();
+  assert.equal(code(blocked), "BUILD_MISMATCH");
+  assert.equal((blocked.recovery as Json).tool, "sv_status");
+  assert.equal(code(await f.add()), "BUILD_MISMATCH");
+  await fs.access(f.paths.requestFile).then(
+    () => assert.fail("unexpected IPC"),
+    () => {},
+  );
+  const reload = f.call("sv_status", { operation: "reload" });
+  const request = await f.claim();
+  assert.equal(request.action, "reload_bridge");
+  assert.equal(request.expectedSessionToken, "A");
+  assert.equal(request.expectedExecutorBuildId, old.executorBuildId);
+  await publish(f.paths.responseFile, {
+    v: 3,
+    id: request.requestId,
+    t: request.traceId,
+    b: old.executorBuildId,
+    r: { reloading: true, ...old },
+  });
+  await fs.rm(f.paths.processingFile, { force: true });
+  await f.status("B");
+  const receipt = await reload;
+  assert.equal(receipt.reloadVerified, true);
+  assert.equal(receipt.readyForHostReads, true);
+  assert.equal(receipt.readyForWrites, true);
+  assert.equal(receipt.cachesCleared, true);
+});
+
+test("a new token alone never certifies a reload", async (t) => {
+  const f = await fixture(t);
+  const reload = f.call("sv_status", { operation: "reload" });
+  await f.reply(await f.claim(), {
+    reloading: true,
+    executorBuildId: EXECUTOR_BUILD_ID,
+  });
+  await f.status("B", { executorBuildId: "old" });
+  const result = await reload;
+  assert.equal(result.reloadVerified, false);
+  assert.equal(result.readyForWrites, false);
+  assert.equal(result.requiredAction, "rescan_and_start_matching_bridge");
+});
+
+test("readiness waits only on heartbeats, distinguishes busy, stale, stopped and policy blocks", async (t) => {
+  const f = await fixture(t);
+  await f.status("A", { state: "stopped" });
+  assert.equal(
+    ((await f.call("sv_status", {})).connection as Json).state,
+    "stopped",
+  );
+  await f.status("A", { updatedAtEpochMs: Date.now() - 3600000 });
+  const stale = await f.call("sv_status", {});
+  assert.equal((stale.connection as Json).state, "stale");
+  assert.equal(stale.readyForHostReads, false);
+  await f.status("A");
+  await fs.writeFile(f.paths.processingFile, "busy");
+  const busy = await f.call("sv_status", {});
+  assert.equal((busy.connection as Json).channel, "claimed");
+  assert.equal(busy.readyForWrites, false);
+  const next = f.call("sv_status", { waitForReadyMs: 2000 });
+  await delay(50);
+  await fs.unlink(f.paths.processingFile);
+  assert.equal((await next).readyForHostReads, true);
+  await f.call("sv_status", { operation: "stopWrites" });
+  const stopped = await f.call("sv_status", {});
+  assert.equal(stopped.readyForHostReads, true);
+  assert.equal(stopped.readyForWrites, false);
+  assert.equal(
+    code(await f.call("sv_status", { operation: "reload", waitForReadyMs: 1 })),
+    "INVALID_ARGUMENT",
+  );
+  await assert.rejects(fs.access(f.paths.requestFile));
+});
+
+test("ping refuses a response from a different project or session than the heartbeat", async (t) => {
+  const f = await fixture(t);
+  for (const mismatch of [{ sessionToken: "B" }, { projectFile: "copy" }]) {
+    const ping = f.call("sv_status", { operation: "ping" });
+    await f.reply(await f.claim(), {
+      sessionToken: "A",
+      projectFile: "private-project",
+      ...mismatch,
+    });
+    assert.equal(code(await ping), "SYNTHV_SESSION_CHANGED");
+  }
+});
+
+test("offline-only policy never advertises project reads", async (t) => {
+  const f = await fixture(t, 10000, { actions: ["analyze_vocal_acoustics"] });
+  const result = await f.call("sv_status", {});
+  assert.equal(result.readyForHostReads, false);
+  assert.equal(result.readyForWrites, false);
+  assert.equal(result.readyForOfflineAnalysis, true);
 });

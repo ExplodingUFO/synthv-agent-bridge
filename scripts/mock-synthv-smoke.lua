@@ -1151,6 +1151,96 @@ local function callExpectError(action,payload,errorCode)
     return response
 end
 
+-- Isolated discovery fixture. Only the lane definitions and counts mirror
+-- observed metadata. Positions and values below are entirely synthetic.
+if arg and arg[1] == "phrase-discovery" then
+    local oldSession = extractJsonString(call("ping","{}"), "sessionToken")
+    function project:getFileName() return "copy.svp" end
+    callExpectError("ping",'{"_expectedSessionToken":"'..oldSession..'"}',"SYNTHV_SESSION_CHANGED")
+    assert(extractJsonString(call("ping","{}"), "sessionToken") ~= oldSession)
+    local ref = project.tracks[1].refs[1]
+    local group = ref.group
+    local undo = project.undo
+    project.tracks[1]:addGroupReference(makeReference(group, false))
+    ref.voice.paramTension = 0.00800000037997961
+    ref.voice.vocalModeParams = {Airy={pitch=1,timbre=2,pronunciation=3}}
+    local specs = {
+        pitchDelta={-1200,1200,0,18619,612}, vibratoEnv={0,2,1},
+        loudness={-48,24,0,6618,178}, tension={-2,2,0}, breathiness={-2,2,0},
+        voicing={0,1,1}, gender={-2,2,0}, toneShift={-800,800,0},
+        mouthOpening={-1,1,0}, rapIntonation={0,1,0},
+    }
+    for _, name in ipairs({"Airy","Bright","Firm","Soft","Powerful"}) do
+        specs["vocalMode_"..name]={-150,150,0}
+    end
+    local first, last = SV.QUARTER // 2, SV.QUARTER
+    local fullReads = 0
+    function group:getParameter(id)
+        if id == "denied" then error("permission denied") end
+        if id == "pending" then
+            local curve = makeAutomation(id)
+            function curve:get() return nil end
+            return curve
+        end
+        if id == "constant" then
+            local curve = makeAutomation(id)
+            curve.points[first-1], curve.points[last+1] = 0.5, 0.5
+            return curve
+        end
+        local spec = specs[id]
+        if not spec then return nil end
+        local curve = makeAutomation(id)
+        function curve:getDefinition()
+            return {typeName=id, displayName=id:gsub("^vocalMode_",""),
+                range={spec[1],spec[2]}, defaultValue=spec[3]}
+        end
+        function curve:getInterpolationMethod()
+            return (id == "rapIntonation" or id:match("^vocalMode_")) and "cubic" or "linear"
+        end
+        function curve:getAllPoints()
+            fullReads = fullReads + 1
+            if not spec[4] then return {} end
+            local points = {{first-1,0}}
+            for i=1,spec[5] do
+                points[#points+1] = {first+(last-first)*(i-1)//(spec[5]-1), (i-1)/(spec[5]-1)}
+            end
+            for i=1,spec[4]-#points do points[#points+1] = {last+i,1} end
+            return points
+        end
+        function curve:get(position)
+            if spec[4] then return (position-first)/(last-first) end
+            return spec[3]
+        end
+        function curve:getPoints() error("redundant range fetch") end
+        return curve
+    end
+    local prefix = '{"trackIndex":1,"groupIndex":1,"startSeconds":0.25,"endSeconds":0.5,'
+    local inventory = call("get_phrase_context", prefix ..
+        '"include":["automation","automationDefinitions"],"automationParameters":"all",'..
+        '"includeAutomationGuards":false,"vocalModeCandidates":["Airy","Bright","Firm","Soft","Powerful","Missing"]}')
+    assert(fullReads == 15 and #inventory < 20000, "inventory should use one snapshot per available lane")
+    print(inventory)
+    print(call("get_phrase_context", prefix ..
+        '"include":["automationDefinitions"],"automationParameters":["pitchDelta","Airy"]}'))
+    assert(fullReads == 15, "definition-only reads should not fetch points")
+    print(call("get_phrase_context", prefix ..
+        '"include":["automation"],"automationParameters":["tension","Airy","pending","denied","constant","vocalMode_Airy"]}'))
+    local names = {}
+    for i=1,32 do names[i] = '"unknown' .. i .. '"' end
+    local batch = prefix .. '"include":["automationDefinitions"],"automationParameters":[' .. table.concat(names,",")
+    local _, failed = call("get_phrase_context", batch .. ']}'):gsub('"status":"unsupported"', '')
+    assert(failed == 32)
+    callExpectError("get_phrase_context", batch .. ',"excess"]}', "INVALID_ARGUMENT")
+    callExpectError("get_phrase_context", batch .. '],"vocalModeCandidates":["Airy"]}', "INVALID_ARGUMENT")
+    local outside = call("get_phrase_context",
+        '{"trackIndex":1,"groupIndex":1,"include":["automation"],"automationParameters":["constant"]}')
+    assert(outside:find('"status":"noWindow"',1,true) and not outside:find('"fingerprint"',1,true))
+    callExpectError("get_phrase_context", prefix ..
+        '"include":["automation"],"automationParameters":["tension","tension"]}',"INVALID_ARGUMENT")
+    assert(project.undo == undo)
+    return
+end
+
 local function curveTarget(parameter,trackIndex,groupIndex)
     local target='{"trackIndex":'..(trackIndex or 1)..',"groupIndex":'..(groupIndex or 1)..',"parameter":"'..parameter..'",'
     local read=call("get_automation",target..'"responseMode":"compact"}')

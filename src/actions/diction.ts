@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { ActionDependencies } from "./index.js";
 import {
   analysisRequest,
@@ -61,7 +62,25 @@ export function registerDiction({
       const { analyzePhrase } = await import("../diction/analysis.js");
       const phrase = await readPhrase(client, input);
       const { response, state } = await analyzePhrase(phrase, input);
-      return { ...response, analysisId: analyses.add(state) };
+      const home = process.env.SYNTHV_AGENT_ALIGNMENT_HOME;
+      return {
+        ...response,
+        alignmentStatus: {
+          hfa: state.aligned
+            ? "verified"
+            : home && isAbsolute(home)
+              ? "configuredUnverified"
+              : "unconfigured",
+          requestedLanguage: input.forcedAlignment?.language ?? null,
+          supportedLanguages: "unknown",
+          fallback:
+            "PCM energy, friction and periodicity with score and phone priors",
+          fallbackProfiles: ["generic", "mandarin"],
+          uncertainty:
+            "See boundaries.rangeMs in full mode, relative to note onset.",
+        },
+        analysisId: analyses.add(state),
+      };
     },
   );
   actions.define(

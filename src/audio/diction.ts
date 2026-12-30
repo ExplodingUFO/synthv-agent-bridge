@@ -296,6 +296,7 @@ function locate(
 export type Located = ReturnType<typeof locate>;
 
 export interface BoundaryEvidence {
+  source: "pcmWithPhonePrior";
   rangeMs: RangeMs;
   confidence: "low" | "medium" | "high";
   reason: string;
@@ -335,6 +336,7 @@ function describe(
   ) {
     if (ms === null) return null;
     boundaries[key] = {
+      source: "pcmWithPhonePrior",
       rangeMs: [
         Math.floor(Math.max(0, ms - radius) - start),
         Math.ceil(Math.min(features.durationMs, ms + radius) - start),
@@ -403,6 +405,7 @@ function describe(
     : null;
   if (codaCandidateRangeMs) {
     boundaries.codaCandidate = {
+      source: "pcmWithPhonePrior",
       rangeMs: codaCandidateRangeMs,
       confidence: "low",
       reason: "sustainedHarmonicChange",
@@ -505,11 +508,26 @@ export function measureDiction(
   syllables: readonly DictionSyllable[],
   options: DictionOptions = {},
 ) {
-  const { hopMs = 4, languageProfile = "generic", maxFindings = 5 } = options;
+  const { hopMs = 4 } = options;
+  if (!Number.isInteger(hopMs) || hopMs < 2 || hopMs > 5)
+    throw new RangeError("Invalid diction hop");
+  return summarizeDiction(
+    dictionFeatures(pcm, sampleRate, hopMs),
+    syllables,
+    options,
+  );
+}
+
+/** Reuse the exact PCM and pitch evidence when aligning acoustic frames. */
+export function summarizeDiction(
+  features: DictionFeatures,
+  syllables: readonly DictionSyllable[],
+  {
+    languageProfile = "generic",
+    maxFindings = 5,
+  }: Omit<DictionOptions, "hopMs"> = {},
+) {
   if (
-    !Number.isInteger(hopMs) ||
-    hopMs < 2 ||
-    hopMs > 5 ||
     !Number.isInteger(maxFindings) ||
     maxFindings < 0 ||
     (languageProfile !== "generic" && languageProfile !== "mandarin")
@@ -530,7 +548,7 @@ export function measureDiction(
       throw new RangeError("Invalid diction syllable");
     }
   }
-  const features = dictionFeatures(pcm, sampleRate, hopMs);
+
   const order = syllables
     .map((s, index) => ({ s, index }))
     .sort((a, b) => a.s.startSeconds - b.s.startSeconds);

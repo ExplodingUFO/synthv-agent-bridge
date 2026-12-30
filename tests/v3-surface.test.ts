@@ -1378,3 +1378,28 @@ test("multi-range phrase automation preserves gaps in Group-local coordinates", 
   assert.equal(expand(30, 40).expectedFingerprint, "curve");
   assert.throws(() => expand(10, 30), { code: "CONTEXT_SCOPE_MISMATCH" });
 });
+
+test("a phrase cannot authorize pitch anchors outside its sampled lanes and windows", () => {
+  for (const read of [false, true]) {
+    const contexts = new V3ContextStore();
+    const root: Record<string, unknown> = {
+      trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+      scope: { beginPosition: 30, endPosition: 40 },
+      ranges: [{ startPosition: 50, endPosition: 60 }, { startPosition: 130, endPosition: 140 }],
+      automation: [{ parameter: "tension", fingerprint: "curve" }],
+      ...(read ? { pitchControls: [] } : {}),
+    };
+    addNestedContexts("get_phrase_context", root, contexts, new GuardTokenStore());
+    const id = root.contextId as string;
+    const add = (position: number) => expandContext("apply_group_tuning", {
+      pitchControls: { add: [{ kind: "point", position, pitch: 1 }] },
+    }, id, contexts);
+    const mismatch = { code: "CONTEXT_SCOPE_MISMATCH" };
+    assert.throws(() => expandContext("clear_automation", {
+      parameter: "tension", rangeBegin: 0, rangeEnd: 0,
+    }, id, contexts), mismatch);
+    assert.throws(() => add(0), mismatch);
+    if (read) assert.doesNotThrow(() => add(35));
+    else assert.throws(() => add(35), mismatch);
+  }
+});
