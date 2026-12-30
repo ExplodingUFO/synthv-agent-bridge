@@ -308,3 +308,9 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 - 给 `compare_vocal_performance` 传 `expression: true`，查看 `expression.metrics`、`coverage` 和局部复听证据。自动调音目标可直接使用 `exprPitchShapeMaeCents`、`exprDynamicsShapeMaeDb`、`exprSlideSpeedDeltaCentsPerSecond`、`exprVibratoRateDeltaHz` 等指标。声明 `transposeSemitones` 后，迭代用可信帧的移调残差，原始统计仍保留。
 - 当音高需要复核时，`expression.reviewWindows` 标出至多三个两侧都连续至少 200 毫秒的窗口。窗口按局部音高一致性筛选，相对走势只供复听定位，不能作为优化目标。
 - `timbreBaseline` 指向目标歌手自己的原始干声，需提供相同时间窗和 `expectedFileFingerprint`。静默调音计划可设置 `timbreGuard`，用 `maxDistanceDb`、`maxP90Db` 和 `minCoverage` 指定整体与局部频谱漂移上限及最低覆盖比例。循环以第一次渲染为基准，超限时停止探索，重新应用早先候选后再次渲染核验。音色距离反映频谱包络变化，声库身份和主观听感仍需复核。
+
+### 多参数试唱
+
+运行 `npm run tune -- --config <文件>` 先预览。要共同调整同一组内的多个 Voice 参数，设置 `target.kind` 为 `groupVoice`，保留轨道索引、轨道名和组索引，省略 `parameter` 和 `controls`。在顶层 `variables` 列出 2–16 个含 `name`、`min`、`max`、`step` 的对象。参数名与范围取自宿主，初始值从当前组读取。使用 `strategy: "response"` 时，规划器根据独立试探测得的有符号误差变化求解联合步长。省略时按单步网格探索。
+
+`--apply` 启用写入。每次试探通过一条 `set_group_voice` 提交整组参数。前两次基准测量计入 `maxTrials`，最终复测单独计数。可用 `holdouts` 指定保留段，每段提供候选的 `startSeconds`、`endSeconds` 和参考的 `referenceStartSeconds`。冻结选择后检查保留段的各项目标和音色上限。未通过时恢复原值，指定 `--restore` 时通过也恢复。

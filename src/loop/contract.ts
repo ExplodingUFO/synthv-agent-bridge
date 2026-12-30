@@ -1,3 +1,4 @@
+import { jointIterationSchema } from "../actions/joint-iteration.js";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -31,42 +32,100 @@ const target = z.discriminatedUnion("kind", [
   }),
 ]);
 const absolute = z.string().refine(path.isAbsolute);
-export const loopSchema = z
+const shared = z.strictObject({
+  ...audioWindow,
+  projectFile: absolute,
+  reference: clipSource,
+  referenceKind: z.enum(referenceKinds).default("unknown"),
+  matchScope: z.enum(matchScopes).default("unknown"),
+  transposeSemitones: z.number().int().min(-127).max(127).optional(),
+  timbreGuard: z
+    .strictObject({
+      maxDistanceDb: z.number().nonnegative(),
+      maxP90Db: z.number().nonnegative(),
+      minCoverage: z.number().min(0).max(1),
+    })
+    .optional()
+    .describe(
+      "Protect the first candidate render with caller-selected spectral drift limits.",
+    ),
+  outputDirectory: absolute,
+  suffix: z.string().min(1),
+  driver: z.enum(["auto", "native", "desktop"]).default("auto"),
+  timeoutMs: z.number().int().min(500).max(300000).default(30000),
+
+  goals: z
+    .array(goalSchema.extend({ target: z.number().default(0) }))
+    .min(1)
+    .max(16)
+    .refine((g) => new Set(g.map((x) => x.metric)).size === g.length),
+  maxTrials: budgetSchema,
+  minVoicedCoverage: z.number().min(0).max(1),
+  minPairs: z.number().int().min(3).default(3),
+  alignment: z.enum(["timeline", "lag", "elastic"]).default("timeline"),
+  maxShiftSeconds: z.number().nonnegative().max(3).default(0.5),
+  pitch,
+});
+const fields = jointIterationSchema.shape.variables.element.shape;
+const variable = z
   .strictObject({
-    ...audioWindow,
-    projectFile: absolute,
-    reference: clipSource,
-    referenceKind: z.enum(referenceKinds).default("unknown"),
-    matchScope: z.enum(matchScopes).default("unknown"),
-    transposeSemitones: z.number().int().min(-127).max(127).optional(),
-    timbreGuard: z
-      .strictObject({
-        maxDistanceDb: z.number().nonnegative(),
-        maxP90Db: z.number().nonnegative(),
-        minCoverage: z.number().min(0).max(1),
-      })
-      .optional()
-      .describe(
-        "Protect the first candidate render with caller-selected spectral drift limits.",
-      ),
-    outputDirectory: absolute,
-    suffix: z.string().min(1),
-    driver: z.enum(["auto", "native", "desktop"]).default("auto"),
-    timeoutMs: z.number().int().min(500).max(300000).default(30000),
-    target,
-    controls: controlsSchema,
-    goals: z
-      .array(goalSchema.extend({ target: z.number().default(0) }))
-      .min(1)
-      .max(16)
-      .refine((g) => new Set(g.map((x) => x.metric)).size === g.length),
-    maxTrials: budgetSchema,
-    minVoicedCoverage: z.number().min(0).max(1),
-    minPairs: z.number().int().min(3).default(3),
-    alignment: z.enum(["timeline", "lag", "elastic"]).default("timeline"),
-    maxShiftSeconds: z.number().nonnegative().max(3).default(0.5),
-    pitch,
+    name: fields.name,
+    min: fields.min,
+    max: fields.max,
+    step: fields.step,
   })
+  .refine(
+    (v) => v.max > v.min && v.step <= v.max - v.min,
+    "Use an ordered, reachable grid.",
+  );
+const holdout = z
+  .strictObject({
+    startSeconds: z.number().nonnegative(),
+    endSeconds: z.number().positive(),
+    referenceStartSeconds: z.number().nonnegative(),
+  })
+  .refine(
+    (h) => h.endSeconds > h.startSeconds && h.endSeconds - h.startSeconds <= 30,
+    "Invalid holdout range.",
+  );
+function disjoint(ranges: { startSeconds: number; endSeconds: number }[]) {
+  const sorted = [...ranges].sort((a, b) => a.startSeconds - b.startSeconds);
+  return sorted.every(
+    (r, i) => !i || r.startSeconds >= sorted[i - 1]!.endSeconds,
+  );
+}
+export const loopSchema = z
+  .union([
+    shared.extend({ target, controls: controlsSchema }),
+    shared
+      .extend({
+        target: z.strictObject({ ...group, kind: z.literal("groupVoice") }),
+        variables: z
+          .array(variable)
+          .min(2)
+          .max(16)
+          .refine(
+            (v) => new Set(v.map((x) => x.name)).size === v.length,
+            "Duplicate Voice parameter.",
+          ),
+        maxTrials: budgetSchema.min(3),
+        strategy: jointIterationSchema.shape.strategy,
+        holdouts: z.array(holdout).max(16).default([]),
+      })
+      .refine(
+        (c) =>
+          disjoint([c, ...c.holdouts]) &&
+          disjoint([
+            c.reference,
+            ...c.holdouts.map((h) => ({
+              startSeconds: h.referenceStartSeconds,
+              endSeconds:
+                h.referenceStartSeconds + (h.endSeconds - h.startSeconds),
+            })),
+          ]),
+        "Holdout and training windows must be disjoint on both clocks.",
+      ),
+  ])
   .refine(
     ({ startSeconds, endSeconds }) =>
       endSeconds > startSeconds && endSeconds <= startSeconds + 30,

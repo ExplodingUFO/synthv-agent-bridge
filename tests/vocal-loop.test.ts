@@ -584,3 +584,212 @@ test("review-only windows cannot rescue a trial that loses reference quality", a
   assert.equal(result.reason, "referenceReview");
   assert.equal(state.gain, 0);
 });
+
+function vectorFixture() {
+  const f = fixture();
+  if (!("controls" in f.config)) throw Error("Expected scalar fixture");
+  const { controls, ...common } = f.config;
+  const config = loopSchema.parse({
+    ...common,
+    target: {
+      kind: "groupVoice",
+      trackIndex: 1,
+      trackName: "Voice",
+      groupIndex: 1,
+    },
+    variables: ["x", "y"].map((name) => ({
+      name,
+      min: 0,
+      max: 0.3,
+      step: 0.1,
+    })),
+    holdouts: [{ startSeconds: 2, endSeconds: 2.1, referenceStartSeconds: 4 }],
+    maxTrials: 8,
+  });
+  const params = { x: 0, y: 0, untouched: 42 };
+  const history: unknown[] = [];
+  let reads = 0,
+    held = 0;
+  const call: Call = async (tool, input) => {
+    const args = input.args as Record<string, unknown>;
+    switch (input.action) {
+      case "get_track_notes":
+        return {
+          projectFile: config.projectFile,
+          track: { name: "Voice", bounced: true },
+          groups: [],
+        };
+      case "get_group_voice":
+        return { contextId: String(++reads), parameters: { ...params } };
+      case "set_group_voice": {
+        assert.equal(input.contextId, String(reads));
+        const update = args.parameters as Record<string, number>;
+        assert.deepEqual(Object.keys(update).sort(), ["x", "y"]);
+        if (input.preview) {
+          f.state.previewed = String(reads);
+          return { wrote: false, undoRecords: 0 };
+        }
+        assert.equal(f.state.previewed, input.contextId);
+        history.push(update);
+        params.x = Math.fround(update.x!);
+        params.y = Math.fround(update.y!);
+        return { verified: true, undoRecords: 1, outcome: "changed" };
+      }
+      case "compare_vocal_performance": {
+        const { startSeconds } = args.candidate as { startSeconds: number };
+        if (startSeconds === 2) {
+          held++;
+          assert.equal(
+            (args.reference as { startSeconds: number }).startSeconds,
+            4,
+          );
+        }
+        const result = (await f.call(tool, input)) as {
+          summary: { rmsDeltaDb: number };
+        };
+        result.summary.rmsDeltaDb =
+          Math.abs(0.1 - params.x) + Math.abs(0.1 - params.y);
+        return result;
+      }
+      case "plan_vocal_iteration": {
+        assert.equal(held, 0);
+        const { jointIterationSchema, planJointIteration } = await import(
+          "../src/actions/joint-iteration.js"
+        );
+        return planJointIteration(jointIterationSchema.parse(args));
+      }
+      default:
+        return f.call(tool, input);
+    }
+  };
+  return {
+    ...f,
+    config,
+    call,
+    params,
+    history,
+    get held() {
+      return held;
+    },
+  };
+}
+
+test("joint trials repeat the baseline, group parameters in one write and confirm on untouched phrases", async () => {
+  const f = vectorFixture();
+  const result = await runLoop(f.config, f.call, f.options);
+  assert.ok("reason" in result);
+  assert.equal(result.reason, "converged");
+  assert.equal(f.held, 1);
+  assert.equal(result.trials.length, 5);
+  assert.equal(f.state.renders, 6);
+  assert.equal(result.projectWrites, 3);
+  assert.deepEqual(result.bestValue, { x: 0.1, y: 0.1 });
+  assert.equal(f.params.untouched, 42);
+});
+test("failed holdout restores both parameters without feeding its metrics into the planner", async () => {
+  const f = vectorFixture();
+  const call: Call = async (tool, input) => {
+    const r = await f.call(tool, input);
+    if (input.action === "compare_vocal_performance" && f.held)
+      (r as { summary: { rmsDeltaDb: number } }).summary.rmsDeltaDb = 1;
+    return r;
+  };
+  const r = await runLoop(f.config, call, f.options);
+  assert.ok("reason" in r);
+  assert.equal(r.reason, "holdoutReview");
+  assert.equal(r.converged, false);
+  assert.deepEqual(r.retainedValue, { x: 0, y: 0 });
+  assert.equal(f.history.length, 4);
+});
+test("unexpected changes to unselected group values prohibit blind vector recovery", async () => {
+  const f = vectorFixture();
+  const call: Call = async (tool, input) => {
+    const r = await f.call(tool, input);
+    if (input.action === "render_audio" && f.history.length)
+      f.params.untouched++;
+    return r;
+  };
+  await assert.rejects(
+    runLoop(f.config, call, f.options),
+    /Cannot safely restore/,
+  );
+  assert.equal(f.history.length, 1);
+});
+test("joint baseline rejects ambiguous control names and holdout overlaps on either clock", () => {
+  const { config } = vectorFixture();
+  assert.ok("variables" in config);
+  for (const patch of [
+    { variables: [config.variables[0], config.variables[0]] },
+    {
+      holdouts: [
+        { startSeconds: 0.01, endSeconds: 1, referenceStartSeconds: 2 },
+      ],
+    },
+    {
+      holdouts: [
+        { startSeconds: 2, endSeconds: 3, referenceStartSeconds: 0.01 },
+      ],
+    },
+    {
+      variables: [
+        ...config.variables,
+        { name: "__proto__", min: 0, max: 1, step: 1 },
+      ],
+    },
+  ])
+    assert.equal(loopSchema.safeParse({ ...config, ...patch }).success, false);
+});
+
+test("abort during the vector preview prevents a commit but keeps recovery available", async () => {
+  const f = vectorFixture(),
+    controller = new AbortController();
+  const call: Call = async (tool, input) => {
+    const result = await f.call(tool, input);
+    if (
+      input.action === "set_group_voice" &&
+      input.preview &&
+      f.history.length === 1
+    )
+      controller.abort();
+    return result;
+  };
+  await assert.rejects(
+    runLoop(f.config, call, { ...f.options, signal: controller.signal }),
+    /cancelled/,
+  );
+  assert.deepEqual(f.history, [
+    { x: 0.1, y: 0 },
+    { x: 0, y: 0 },
+  ]);
+});
+test("a converged baseline still has to pass the held-out window", async () => {
+  const f = vectorFixture();
+  f.params.x = f.params.y = 0.1;
+  const call: Call = async (tool, input) => {
+    const result = await f.call(tool, input);
+    if (input.action === "compare_vocal_performance" && f.held)
+      (result as { summary: { rmsDeltaDb: number } }).summary.rmsDeltaDb = 1;
+    return result;
+  };
+  const r = await runLoop(f.config, call, f.options);
+  assert.ok("reason" in r);
+  assert.equal(r.reason, "holdoutReview");
+  assert.equal(r.converged, false);
+  assert.equal(f.history.length, 0);
+});
+test("confirming a current joint winner reserves only its render and recovery", async () => {
+  const f = vectorFixture();
+  const call: Call = async (tool, input) => {
+    const result = await f.call(tool, input);
+    if (tool === "sv_status")
+      return {
+        ...(result as object),
+        access: { remainingWrites: f.state.renders >= 5 ? 2 : 10 },
+      };
+    return result;
+  };
+  const r = await runLoop(f.config, call, f.options);
+  assert.ok("reason" in r);
+  assert.equal(r.reason, "converged");
+  assert.equal(f.held, 1);
+});

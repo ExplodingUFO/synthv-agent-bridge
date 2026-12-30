@@ -84,6 +84,13 @@ Agent skills, demos, and artistic workflow instructions live in the separate
 - `npm run doctor` checks core Runtime state by default. Project profile checks
   must be opt-in via `--host profiles` (or `--host all`).
 
+## Versioning
+
+For each feature change, run `npm run bump -- patch` before committing. Use
+`npm run bump -- minor` for a substantial capability change. Keep the major
+version unchanged. The command synchronizes the package, lockfile and Lua
+components without tagging or publishing. Keep download links on published builds.
+
 ## Checks
 
 Run:

@@ -39,6 +39,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci --ignore-scripts --no-audit
+      - run: npm run bump -- check
       - name: Install Lua 5.4 for the mock host and sidebar tests
         run: |
           sudo apt-get update -qq
@@ -110,7 +111,7 @@ jobs:
           dist/tests/audio-diction.test.js dist/tests/audio-quality.test.js dist/tests/audio-timeline.test.js
           dist/tests/audio-stereo-quality.test.js
           dist/tests/audio-forced-alignment.test.js dist/tests/audio-expression.test.js dist/tests/audio-timbre.test.js
-          dist/tests/diction-trial.test.js dist/tests/audio-joint-iteration.test.js
+          dist/tests/diction-trial.test.js dist/tests/audio-joint-iteration.test.js dist/tests/audio-joint-response.test.js
           dist/tests/audio-listening.test.js dist/tests/audio-listening-loudness.test.js dist/tests/audio-listening-layers.test.js
       - name: Test configuration and installer behavior
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
