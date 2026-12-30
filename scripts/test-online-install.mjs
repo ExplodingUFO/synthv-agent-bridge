@@ -109,7 +109,16 @@ function checkManager() {
     TEMP: scratch,
     TMP: scratch,
     TMPDIR: scratch,
-    ...(windows ? { SystemRoot: process.env.SystemRoot, PATH: system } : { PATH: "/usr/bin:/bin" }),
+    ...(windows
+      ? {
+          SystemRoot: process.env.SystemRoot,
+          WINDIR: process.env.WINDIR,
+          ComSpec: process.env.ComSpec,
+          PATHEXT: process.env.PATHEXT,
+          PROCESSOR_ARCHITECTURE: process.env.PROCESSOR_ARCHITECTURE,
+          PATH: system,
+        }
+      : { PATH: "/usr/bin:/bin" }),
   };
   const installed = path.join(current, "installer");
   const invoke = (mode) => {

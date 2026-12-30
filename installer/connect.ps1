@@ -32,7 +32,7 @@ param([ValidateSet('connect','upgrade','status','disconnect','uninstall')][strin
             $node = $temp
         }
         & $node $manager $mode
-        if ($LASTEXITCODE -ne 0) { throw 'Bridge management needs attention.' }
+        if ($LASTEXITCODE -ne 0) { throw "Bridge $mode failed (Node exit code: $LASTEXITCODE)." }
     } finally {
         if ($temp -and (Test-Path -LiteralPath $temp)) { Remove-Item -LiteralPath $temp -Force }
     }
