@@ -341,3 +341,5 @@ Run `analyze_sung_diction` first. For the same window, copy `sourceFingerprint`,
 ### Estimate the lead in a vocal stack
 
 Use `sv_command export_listening_test` with `mode: "separateLead"`, a layered `mixture`, a synchronized solo `guide`, the timeline window, `outputDirectory` and `rightsConfirmed: true`. Pin both absolute file paths with `expectedFileFingerprint`. Preview before writing the complementary `lead` and `residual` tracks. They share a peak-safe gain. Inspect `coverage` and `recombined`. Shared pitches, unvoiced sounds and off-center vocals can leak across tracks. The guide affects selection. Keep comparisons to that guide under review with `referenceKind: "layered"`.
+
+Use the returned `startSeconds`, `endSeconds` and `fileStartSeconds` for readback. The original interval is in `requestedWindow`.

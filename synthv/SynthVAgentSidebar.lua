@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local SCRIPT_NAME = "SynthV Agent"
-local SIDEBAR_VERSION = "0.6.2"
+local SIDEBAR_VERSION = "0.6.3"
 local SIDEBAR_BUILD_ID = "__SYNTHV_AGENT_SIDEBAR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
 local POLL_INTERVAL_MS = 500
@@ -333,7 +333,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 14,
+        versionNumber = 15,
         minEditorVersion = MIN_EDITOR_VERSION,
         type = "SidePanelSection"
     }

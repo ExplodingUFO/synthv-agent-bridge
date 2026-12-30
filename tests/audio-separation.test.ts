@@ -15,7 +15,7 @@ import { ActionRegistry } from "../src/action-registry.js";
 import type { ActionDependencies } from "../src/actions/index.js";
 import { registerListening } from "../src/actions/listening.js";
 import type { exportLeadSeparation } from "../src/audio/listening.js";
-import { readWaveWindow } from "../src/audio/wave.js";
+import { readMappedWave, readWaveWindow } from "../src/audio/wave.js";
 import { silence } from "./fixtures/pcm.js";
 
 const signal = new AbortController().signal;
@@ -252,4 +252,22 @@ test("hard-linked mixture and guide are rejected even under different paths", as
   // Equal bytes alone do not establish identity.
   await run({ guide: { ...guide, filePath: copy } }, true);
   assert.deepEqual(await readdir(root), before);
+});
+
+test("sub-frame requested edges round-trip through both exported WAV clocks", async (t) => {
+  const { root, run } = await fixture(t);
+  const request = { startSeconds: 2.00008, endSeconds: 2.99992 };
+  const result = await run(request);
+  assert.deepEqual(result.requestedWindow, request);
+  assert.ok(result.startSeconds > request.startSeconds);
+  assert.ok(result.endSeconds < request.endSeconds);
+  for (const f of result.files) {
+    const readback = await readMappedWave(
+      path.join(root, f.name),
+      () => result,
+      f.fileFingerprint,
+    );
+    assert.equal(readback.startFrame, 0);
+    assert.equal(readback.endFrame, f.frames);
+  }
 });

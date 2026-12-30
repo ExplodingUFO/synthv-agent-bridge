@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.3
+
+- Return exact output times for split tracks so agents can compare the complete WAV directly. Preserve requested boundaries in `requestedWindow`.
+
 ### 0.6.2
 
 - Export guided lead estimates and complementary residuals with signal coverage and recombination checks.

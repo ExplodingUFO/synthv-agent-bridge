@@ -322,3 +322,5 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 ### 提取主声部候选
 
 给 `sv_command export_listening_test` 设置 `mode: "separateLead"`，传入叠唱人声 `mixture`、同时间轴的单声部引导干声 `guide`、起止秒数、`outputDirectory` 和 `rightsConfirmed: true`。两个输入都需要绝对路径及 `expectedFileFingerprint`。先预览，再执行以导出 `lead` 和 `residual`。两者共用安全增益，合并可还原衰减后的混音。查看 `coverage` 和 `recombined`。同音叠唱、齿音和偏离中央的主唱可能串入另一轨。引导干声影响筛选结果，用它回测时保持 `referenceKind: "layered"`，只用于复核。
+
+复测导出文件时使用返回的 `startSeconds`、`endSeconds` 和 `fileStartSeconds`。原请求区间保留在 `requestedWindow`。

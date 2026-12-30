@@ -678,16 +678,20 @@ export async function exportLeadSeparation(
   )
     throw new BridgeError("Stem sum verification failed.", "AUDIO_EXPORT_FAILED");
 
+  // Use the decoded frame clock on readback. Rounding either requested edge
+  // can otherwise put a newly exported window outside its own WAV.
+  const fileStartSeconds =
+    mixture.info.fileStartSeconds + mixture.info.startFrame / sampleRate;
   const summary = {
     action: "export_listening_test",
     mode: input.mode,
     analysisVersion: 1,
     undoRecords: 0,
     projectChanged: false,
-    startSeconds,
-    endSeconds,
-    fileStartSeconds:
-      mixture.info.fileStartSeconds + mixture.info.startFrame / sampleRate,
+    requestedWindow: { startSeconds, endSeconds },
+    fileStartSeconds,
+    startSeconds: fileStartSeconds,
+    endSeconds: fileStartSeconds + frames / sampleRate,
     sources: { mixture: mixture.info, guide: guide.info },
     commonOriginVerified: false,
     format: "wavPcm24",
