@@ -115,6 +115,14 @@ function fixture() {
           "string",
         );
         return {
+          quality: {
+            canUseFor: {
+              pitch: "yes",
+              rhythm: "yes",
+              dynamics: "yes",
+              diction: "review",
+            },
+          },
           summary: {
             rmsDeltaDb: state.gain + 3,
             pitchPairCount: 5,
@@ -198,6 +206,14 @@ test("stopped transport, unchanged session, active gain and adequate voiced cove
         input.action === "compare_vocal_performance"
       )
         return {
+          quality: {
+            canUseFor: {
+              pitch: "yes",
+              rhythm: "yes",
+              dynamics: "yes",
+              diction: "review",
+            },
+          },
           summary: {
             rmsDeltaDb: 0,
             pitchPairCount: 5,
@@ -307,4 +323,48 @@ test("cancellation restores known edits and an ambiguous write requires inspecti
     );
     assert.deepEqual(state.writes, ambiguous ? [-1] : [-1, 0]);
   }
+});
+
+for (const afterProbe of [true, false])
+  test(
+    "quality blocks disputed pitch" +
+      (afterProbe ? " after the probe" : " at baseline"),
+    async () => {
+      const { call, state, config, options } = fixture();
+      config.goals = [
+        { metric: "pitchOffsetCents", tolerance: 1, weight: 1, target: 0 },
+      ];
+      const ambiguous: Call = async (tool, input) => {
+        const response = await call(tool, input);
+        if (input.action !== "compare_vocal_performance") return response;
+        assert.equal((input.args as Record<string, unknown>).quality, true);
+        const r = response as {
+          summary: Record<string, unknown>;
+          quality: { canUseFor: Record<string, string> };
+        };
+        const blocked = !afterProbe || state.renders > 1;
+        r.quality.canUseFor.pitch = blocked ? "review" : "yes";
+        r.summary.pitchOffsetCents = blocked ? 1200 : 20;
+        return r;
+      };
+      const result = await runLoop(config, ambiguous, options);
+      assert.ok("reason" in result);
+      assert.equal(result.reason, "referenceReview");
+      assert.equal(state.writes.length, afterProbe ? 2 : 0);
+      assert.equal(state.gain, 0);
+    },
+  );
+
+test("an ambiguous octave does not suppress an independently usable level target", async () => {
+  const { call, state, config, options } = fixture();
+  const honest: Call = async (tool, input) => {
+    const r = await call(tool, input);
+    if (input.action === "compare_vocal_performance")
+      (
+        r as { quality: { canUseFor: Record<string, string> } }
+      ).quality.canUseFor.pitch = "review";
+    return r;
+  };
+  await runLoop(config, honest, options);
+  assert.equal(state.gain, -3);
 });

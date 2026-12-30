@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
 import { BridgeError, sessionChangedError } from "./errors.js";
+import { AudioReceipts } from "./audio/receipts.js";
 import { lookupIpcReceipt } from "./ipc/receipts.js";
 import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
@@ -227,6 +228,7 @@ export function registerV3Facade(
     state: "absent",
   }),
 ): void {
+  const audioReceipts = new AudioReceipts();
   const runtime = createV3Runtime(
     definitions,
     guardTokens,
@@ -291,6 +293,8 @@ export function registerV3Facade(
               "Receipt lookup requires traceId.",
               "INVALID_ARGUMENT",
             );
+          const audio = audioReceipts.get(input.traceId);
+          if (audio) return { receipt: audio };
           const { ipcDirectory } = await runtime.status("bridge");
           const receipt = await lookupIpcReceipt(input.traceId, ipcDirectory);
           return {
@@ -307,6 +311,34 @@ export function registerV3Facade(
             "The bridge heartbeat must use protocol v3.",
             "PROTOCOL_MISMATCH",
           );
+        }
+        if (input.operation === "host") {
+          root.vocalEvidence = {
+            singerIdentity: {
+              via: "unavailable",
+              basis: "no host identity readback",
+            },
+            phonemeBoundaries: {
+              via: "bridge",
+              basis: "diction-1 WAV estimates with uncertainty",
+            },
+            activeRetake: {
+              via: "unknown",
+              basis: "take counts and tracked IDs only",
+            },
+            trackEffects: {
+              via: "unknown",
+              basis: "mixer FX when exposed and render panel bypass state",
+            },
+            nativeRange: {
+              via: "unavailable",
+              basis: "panel exports whole tracks",
+            },
+            isolatedTrials: {
+              via: "external",
+              basis: "caller-supplied saved copy required",
+            },
+          };
         }
         const heartbeat =
           input.operation === "bridge" ? root : await runtime.status("bridge");
@@ -426,12 +458,24 @@ export function registerV3Facade(
           }
           const { category, expectedEffectPolicy, postconditionStrategy } =
             commandPolicyFor(input.action);
-          if (postconditionStrategy === "fileReadback") {
-            return runtime.localCommand(input, input.preview, extra.signal);
-          }
-          await assertCoherentExecutor(runtime);
-          if (postconditionStrategy === "renderReadback") {
-            return runtime.localCommand(input, input.preview, extra.signal);
+          if (postconditionStrategy !== "fileReadback")
+            await assertCoherentExecutor(runtime);
+          if (
+            postconditionStrategy === "fileReadback" ||
+            postconditionStrategy === "trialReadback" ||
+            postconditionStrategy === "renderReadback"
+          ) {
+            const run = () =>
+              postconditionStrategy === "trialReadback"
+                ? runtime.trial(input, input.preview, extra.signal)
+                : runtime.localCommand(input, input.preview, extra.signal);
+            return input.preview
+              ? run()
+              : audioReceipts.run(
+                  traceIdForCurrentOperation(),
+                  input.action,
+                  run,
+                );
           }
           if (
             input.expectedEffect === "mustChange" &&

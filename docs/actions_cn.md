@@ -51,6 +51,10 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `convert_time` | 在秒、四分音符和 blick 之间换算，可按网格取整。 |
 | `convert_pitch` | MIDI 音高与频率互换，并判断是否为黑键。 |
 | `detect_vocal_pitch` | 读取单声部 WAV 的基频、发声比例、力度范围和周期性音高起伏。可调 `pitch` 内的检测范围、步长、门限与周期性阈值。用 `page: {}` 分页读取相对片段起点的帧。无可靠估计时返回 `null`。 |
+| `resolve_vocal_timeline` | 按当前选区、明确音符或离线 `score`，将工程速度表、组偏移、影片零点映射到 `source` 的采样帧。 |
+| `analyze_sung_diction` | 传 `lead` 和可选的 `reference`。用 2–5 ms 步长分析发声和摩擦音，默认带前后各一个字。用 `responseMode: "full"` 查看边界证据，按 `offset`、`limit` 翻页。 |
+| `plan_diction_trial` | 按 `analysisId`、`writeScope` 与指定音素生成基准、单变量和联合候选，列出原值、增量、最终值及相邻字。 |
+| `compare_vocal_layers` | 在同一窗口比较 `layers` 中的合成、干声、叠唱、空间、伴奏或混音。报告可测延迟、频带重叠和缺失分轨。 |
 | `compare_vocal_performance` | 用 `reference` 和 `candidate` 分别指定含绝对路径和起止时间的片段。选择 `timeline` 原时间轴、`lag` 固定延迟或 `elastic` 局部对齐。差值方向为候选减参考。先检查有效配对数，再看移调前后误差、音高与力度相关性。 |
 | `analyze_correlations` | 传 2–8 组等长、同间隔 `series`，每组含 `name` 和 `values`。支持 Pearson 和 Spearman。正的 `lag` 表示第二组较晚，单位为采样步。缺失值用 `null`。 |
 | `analyze_parameter_sensitivity` | 指定单一 `parameter` 和 `experiment`。比较 `baseline` 与 `variants`。每次传参数 `value`，并根据 `kind` 传 `measurements` 的 `metrics` 或 `renders` 的 `clip`。后者需在实验内设 `rightsConfirmed: true`。保持其他条件一致。 |
@@ -68,6 +72,8 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `humanize_notes` | 按种子添加有上限的时值随机变化。 |
 | `fit_lyrics` | 把音节和可选的音素分配给受守卫的音符。 |
 | `set_note_phoneme_properties` | 修改音素序列、语言、音素集、音节均分，以及单个音素的时值或强度。 |
+| `run_diction_trial` | 仅在明确的独立工程试唱一个候选。先预览，再导出基准、核对干声、修改、重新渲染、恢复和复测。 |
+| `export_listening_test` | 传 2–3 个含标签和指纹的 `sources`、同一时间窗和 `outputDirectory`。输出等响 WAV 与索引。用 `blind: true` 随机排序并单独保存揭晓表。 |
 | `render_audio` | 传当前工程 `projectFile`、已选的 `outputDirectory`、`rightsConfirmed: true`、`startSeconds`、`endSeconds` 和 1–8 个 `suffixes`，如 `["Lead","MixDown"]`。预览只检查面板。执行时设置新前缀并导出面板全部勾选项，只等待并验证指定的 WAV。时间范围只用于验证。用返回的文件路径和指纹继续切片。 |
 | `export_audio_window` | 传同一时间窗、授权确认和 1–8 条 `sources`，各含 `filePath`、`expectedFileFingerprint` 及可选的 `fileStartSeconds`。每条上限为 30 秒或 200 万帧，取较短者。先预览，再在首条 WAV 旁的新目录保存无损切片并逐个回读校验。无播放，无工程撤销记录。 |
 | `import_monophonic_score` | 从一条已预览、已确认版权的旋律导入最多 512 个音符；文件哈希必须保持一致。 |
@@ -284,3 +290,11 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
   预检时驱动不可用会进入 `desktop` 模式，输出 `renderPending`。由桌面智能体或操作者
   在超时前按指定的目录和前缀导出，程序验收文件后继续。`native` 模式强制使用原生驱动。
   若导出回执丢失，不会自动重复导出。工程身份或写入结果不明时先检查工程和撤销历史。
+
+### 逐字分析与复听
+
+1. 使用有权处理的本地 WAV，传 `rightsConfirmed: true`。文件零点用工程秒 `fileStartSeconds`，或给出裁剪前的 `sourceStartSeconds` 与 `trimFrames`。影片零点 `pvZeroProjectSeconds` 独立。离线 `score` 包含 `blicksPerQuarter`、`tempos[{position,bpm}]` 和 `notes[{noteIndex,onset,duration,phones,phonemeAttributes}]`，只用于分析和规划。翻页时固定每个文件的 `expectedFileFingerprint`。
+2. 为 `compare_vocal_performance` 设置 `quality: true`、`matchScope` 和已知的 `referenceKind`。查看原值、可信子集和各目标的 `quality.canUseFor`。仅 `yes` 允许自动使用。普通话分析选 `languageProfile: "mandarin"`。测量以字头为零点，负数表示提前。无法分辨的鼻尾保留空值，优先试听 `reviewRegions`。
+3. 规划时在 `variables` 点名 `noteIndex`、`phonemeIndex`、`symbol`，为 `leftOffset` 给出 `deltaMs` 或为 `strength` 给出 `delta`。完整原值是恢复的依据。多变量数值搜索用 `plan_vocal_iteration` 的 `variables`、`constraints`、`trialBudget` 和 `holdoutRanges`，按 `nextValues` 测量并回传，先重复基准估计波动。
+4. 在另存的试验工程分析完整干声，用 `get_phrase_context` 重新读取 `writeIntent`。给试唱命令传顶层 `contextId`、`preview`，参数传 `planId`、`candidateIndex`、`projectFile`、`originalProjectFile`、`isolatedProjectConfirmed: true`、`outputDirectory`、`suffix` 和授权。每次非基准试唱使用两次渲染和两条独立撤销记录。仅当 `restored` 为真才继续。手改或回执不明时先核对现场。按 `traceId` 在同一服务的 `sv_status` 查询最近 100 次本地输出回执。
+5. 短于 400 ms 的听测片段用外层 `phrase` 计算整句增益。索引含估算真峰和播放建议。试听决定后重新读取目标和原值，仅将选中的 `noteEdits` 交给 `apply_group_tuning` 预览和提交。歌手身份与听感由用户确认。

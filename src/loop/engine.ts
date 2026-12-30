@@ -17,6 +17,7 @@ interface Trial {
   filePath: string;
   fileFingerprint: string;
   paired: number;
+  needsReview: boolean;
 }
 const snapshot = z.object({
   connected: z.literal(true),
@@ -46,7 +47,16 @@ const analysis = z.object({
   fileFingerprint: z.string().length(64),
   voicedFrames: z.number(),
 });
+const reliability = z.enum(["yes", "review", "no"]);
 const comparison = z.object({
+  quality: z.object({
+    canUseFor: z.object({
+      pitch: reliability,
+      rhythm: reliability,
+      dynamics: reliability,
+      diction: reliability,
+    }),
+  }),
   summary: z.looseObject({
     pitchPairCount: z.number(),
     referenceVoicedCoverage: z.number().nullable(),
@@ -247,7 +257,7 @@ export async function runLoop(
       startSeconds: config.startSeconds,
       endSeconds: config.endSeconds,
     };
-    const { summary: measured } = comparison.parse(
+    const { summary: measured, quality } = comparison.parse(
       await call("sv_query", {
         action: "compare_vocal_performance",
         args: {
@@ -256,6 +266,9 @@ export async function runLoop(
           rightsConfirmed: true,
           pitch: config.pitch,
           alignment: config.alignment,
+          quality: true,
+          referenceKind: config.referenceKind,
+          matchScope: config.matchScope,
           maxShiftSeconds: config.maxShiftSeconds,
         },
       }),
@@ -265,6 +278,7 @@ export async function runLoop(
       (measured.referenceVoicedCoverage ?? 0) >= config.minVoicedCoverage &&
       (measured.candidateVoicedCoverage ?? 0) >= config.minVoicedCoverage;
     const metrics: Record<string, number | null> = Object.create(null);
+    let needsReview = false;
     for (const { metric, target } of goals) {
       const observed = measured[metric];
       requireState(
@@ -272,8 +286,26 @@ export async function runLoop(
           (typeof observed === "number" || observed === null),
         "Select a numeric comparison metric.",
       );
+      const dimension =
+        metric === "rmsDeltaDb" || metric === "dynamicsCorrelation"
+          ? "dynamics"
+          : metric.toLowerCase().includes("pitch")
+            ? "pitch"
+            : "rhythm";
+      const permitted =
+        quality.canUseFor[dimension] === "yes" &&
+        (config.target.kind !== "noteDetune" ||
+          quality.canUseFor.pitch === "yes");
       metrics[metric] =
-        supported && observed !== null ? observed - target : null;
+        permitted && supported && observed !== null ? observed - target : null;
+      if (!permitted) {
+        needsReview = true;
+        options.emit({
+          event: "referenceReview",
+          metric,
+          canUseFor: quality.canUseFor,
+        });
+      }
     }
     return {
       value: control.current,
@@ -281,6 +313,7 @@ export async function runLoop(
       filePath: output.filePath,
       fileFingerprint: output.fileFingerprint,
       paired: measured.pitchPairCount,
+      needsReview,
     };
   };
   let plan: ReturnType<typeof planIteration>;
@@ -299,6 +332,16 @@ export async function runLoop(
           },
         }),
       );
+      if (trial.needsReview) {
+        plan = {
+          ...plan,
+          reason: "referenceReview",
+          nextValue: null,
+          bestIndex: 1,
+          bestValue: control.baseline,
+          converged: false,
+        };
+      }
       options.emit({
         event: "trial",
         trial: trials.length,

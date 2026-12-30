@@ -38,3 +38,11 @@ export interface AlignmentOptions {
   maxShiftSeconds: number;
   hopMs: number;
 }
+
+export const matchScopes = ["sameLyrics", "differentLyrics", "unknown"] as const;
+export const referenceKinds = [
+  "solo",
+  "layered",
+  "reverberant",
+  "unknown",
+] as const;

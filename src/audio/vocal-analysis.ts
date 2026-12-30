@@ -57,7 +57,7 @@ function summarizeFrames(
 
 type Wave = Awaited<ReturnType<typeof readWaveWindow>>;
 
-// One reference per server. Keep only features, never the waveform or a path.
+// One entry per comparison side. Keep only features, never the waveform or a path.
 export interface VocalFeatureCache {
   entry?: { key: string; value: ReturnType<typeof extractFeatures> };
 }

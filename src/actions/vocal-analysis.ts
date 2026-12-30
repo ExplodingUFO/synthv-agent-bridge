@@ -1,5 +1,10 @@
 import type { VocalFeatureCache } from "../audio/vocal-analysis.js";
-import { pitchDefaults, pitchLimits } from "../audio/voice-types.js";
+import {
+  matchScopes,
+  pitchDefaults,
+  pitchLimits,
+  referenceKinds,
+} from "../audio/voice-types.js";
 import { z } from "zod";
 import { BridgeError } from "../errors.js";
 import type { ActionDependencies } from "./index.js";
@@ -123,8 +128,13 @@ const experiment = z.discriminatedUnion("kind", [
   }),
 ]);
 
-export function registerVocalAnalysis({ actions }: ActionDependencies) {
+export function registerVocalAnalysis({
+  actions,
+}: Pick<ActionDependencies, "actions">) {
   const cache: VocalFeatureCache = {};
+  // Paged comparisons reopen and hash both files. Reuse the second pitch
+  // track too when the verified contents, clock, window and settings match.
+  const candidateCache: VocalFeatureCache = {};
   actions.define(
     "detect_vocal_pitch",
     {
@@ -137,7 +147,11 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
     async ({ pitch: options, page: request, ...clip }) => {
       validatePitch(options);
       const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
-      const { frames, descriptor } = await analyzeVocalClip(clip, options, cache);
+      const { frames, descriptor } = await analyzeVocalClip(
+        clip,
+        options,
+        cache,
+      );
       return {
         ...descriptor,
         pitch: options,
@@ -151,7 +165,7 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
     {
       title: "Compare the phrasing of two vocal renders",
       description:
-        "Compare corresponding local vocal windows, even with different timbres, keys and gains. Differences are candidate minus reference. Inspect absolute and transposition-adjusted pitch, relative dynamics, voicing and timing. No overall artistic score. Times are relative to each clip start.",
+        "Compare corresponding local vocal windows, even with different timbres, keys and gains. Differences are candidate minus reference. Inspect absolute and median-centered pitch, relative dynamics, voicing and timing. Set quality to true to check reliability by goal and compare alignment paths. Times are relative to each clip start.",
       annotations,
       inputSchema: z.strictObject({
         reference: clipSource,
@@ -166,6 +180,33 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
             "Timeline compares matching offsets. Lag estimates one delay. Elastic permits bounded local timing changes.",
           ),
         maxShiftSeconds: z.number().nonnegative().max(3).default(0.5),
+        quality: z
+          .boolean()
+          .optional()
+          .describe(
+            "Include goal-specific reliability, match scope, alignment evidence and raw/filtered pitch statistics. Only yes supports automatic use.",
+          ),
+        matchScope: z
+          .enum(matchScopes)
+          .optional()
+          .describe(
+            "Caller-supplied lyric correspondence for quality analysis. Defaults to unknown.",
+          ),
+        referenceKind: z
+          .enum(referenceKinds)
+          .optional()
+          .describe(
+            "Known reference condition for quality analysis. Defaults to unknown.",
+          ),
+        transposeSemitones: z
+          .number()
+          .int()
+          .min(-127)
+          .max(127)
+          .optional()
+          .describe(
+            "Expected candidate minus reference in semitones. Only quality analysis subtracts it. Raw differences are never folded.",
+          ),
       }),
     },
     async ({
@@ -175,16 +216,26 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
       page: request,
       alignment,
       maxShiftSeconds,
+      quality,
+      matchScope,
+      referenceKind,
+      transposeSemitones,
     }) => {
       validatePitch(options);
       const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
-      const { comparePerformances } = await import("../audio/alignment.js");
       const a = await analyzeVocalClip(reference, options, cache);
-      const b = await analyzeVocalClip(candidate, options);
-      const { summary, matches } = comparePerformances(a.frames, b.frames, {
+      const b = await analyzeVocalClip(candidate, options, candidateCache);
+      const compare = quality
+        ? (await import("../audio/reference-quality.js"))
+            .comparePerformancesWithQuality
+        : (await import("../audio/alignment.js")).comparePerformances;
+      const { summary, matches, ...details } = compare(a.frames, b.frames, {
         alignment,
         maxShiftSeconds,
         hopMs: options.hopMs,
+        matchScope,
+        referenceKind,
+        transposeSemitones,
       });
       return {
         reference: a.descriptor,
@@ -199,7 +250,8 @@ export function registerVocalAnalysis({ actions }: ActionDependencies) {
               ? b.descriptor.rmsDbfs - a.descriptor.rmsDbfs
               : null,
         },
-        matches: detailPage(matches, request),
+        ...details,
+        matches: detailPage<(typeof matches)[number]>(matches, request),
       };
     },
   );

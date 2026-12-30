@@ -3,6 +3,7 @@ import type { ActionDependencies } from "./index.js";
 import { BridgeError, BridgeProtocolError } from "../errors.js";
 import { runRenderReadback } from "../ipc/request-context.js";
 import { audioWindow } from "./audio-contract.js";
+import { jointIterationSchema, planJointIteration } from "./joint-iteration.js";
 import { planIteration } from "../audio/iteration.js";
 
 const metric = z.string().min(1).max(64);
@@ -45,13 +46,14 @@ export function registerIteration({ actions, client }: ActionDependencies) {
   actions.define(
     "plan_vocal_iteration",
     {
-      title: "Plan one bounded vocal tuning step",
+      title: "Plan a bounded single or joint vocal tuning step",
       description:
-        "Pass the baseline then measured trial values and signed residuals (measurement minus goal). Compares tolerance-normalized weighted errors, selects the best supported trial and proposes one untried control value. No writes. A null nextValue stops the search.",
-      inputSchema: iterationSchema,
+        "Use variables with trialBudget, constraints and holdoutRanges for joint search, or controls with maxTrials for a single variable. Pass the baseline then measured trial values and signed residuals (measurement minus goal). Compares tolerance-normalized weighted errors, selects the best supported trial and proposes one untried control value. No writes. A null nextValue stops the search.",
+      inputSchema: z.union([iterationSchema, jointIterationSchema]),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async (input) => {
+      if ("variables" in input) return planJointIteration(input);
       const { controls, goals, trials, maxTrials } = input;
       if (
         new Set(goals.map((g) => g.metric)).size !== goals.length ||

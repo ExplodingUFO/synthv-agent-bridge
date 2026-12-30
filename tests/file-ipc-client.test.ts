@@ -209,7 +209,7 @@ test("FileIpcClient maps bridge errors to BridgeRemoteError", async (context) =>
 
 test("a timeout leaves a claimed request owned by the SynthV host", async (context) => {
   const fixture = await createFixture({
-    SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: "75",
+    SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: "350",
     SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS: "2000",
   });
   context.after(async () => fs.rm(fixture.directory, { recursive: true, force: true }));
@@ -218,8 +218,11 @@ test("a timeout leaves a claimed request owned by the SynthV host", async (conte
   const keepRequestClaimed = new Promise<void>((resolve) => {
     releaseClaimedRequest = resolve;
   });
+  // End the mock claim loop even if a loaded runner times out before
+  // publication. Otherwise the fixture can wait forever in finally.
+  let finished = false;
   const bridge = (async () => {
-    while (true) {
+    while (!finished) {
       try {
         await fs.rename(fixture.config.paths.requestFile, fixture.config.paths.processingFile);
         break;
@@ -245,6 +248,7 @@ test("a timeout leaves a claimed request owned by the SynthV host", async (conte
       (error: unknown) => error instanceof BridgeBusyError,
     );
   } finally {
+    finished = true;
     releaseClaimedRequest();
     await bridge;
   }

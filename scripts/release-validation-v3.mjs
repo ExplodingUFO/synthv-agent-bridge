@@ -158,12 +158,17 @@ function silentWave(frames = 800, rate = 8000) {
   return wav;
 }
 
-function queryArguments(action, target, scoreFile, waveFile) {
+function queryArguments(action, target, scoreFile, waveFile, analysisId) {
   const group = {
     groupIndex: target.groupIndex,
     trackIndex: target.trackIndex,
   };
   const clip = { filePath: waveFile, startSeconds: 0, endSeconds: 0.1 };
+  const score = {
+    blicksPerQuarter: 1000,
+    tempos: [{position: 0, bpm: 60}],
+    notes: [{noteIndex:1,onset:0,duration:100,phones:["a"],phonemeAttributes:[{strength:0}]}],
+  };
   switch (action) {
     case "convert_pitch":
       return { pitch: 60 };
@@ -183,6 +188,14 @@ function queryArguments(action, target, scoreFile, waveFile) {
           { name: "y", values: [0, 1, 2, 3] },
         ],
       };
+    case "resolve_vocal_timeline":
+      return { score, source: {filePath:waveFile}, rightsConfirmed:true };
+    case "analyze_sung_diction":
+      return { score, lead: {filePath:waveFile}, rightsConfirmed:true };
+    case "plan_diction_trial":
+      return {analysisId,goal:"probe",writeScope:[1],variables:[{noteIndex:1,phonemeIndex:1,symbol:"a",field:"strength",delta:0.01}]};
+    case "compare_vocal_layers":
+      return { layers:{dry:{filePath:waveFile}},startSeconds:0,endSeconds:0.1,rightsConfirmed:true };
     case "plan_vocal_iteration":
       return {
         controls: { min: -2, max: 2, resolution: 1, maxStep: 1, probeStep: 1 },
@@ -287,6 +300,7 @@ async function runLive(options) {
       trackIndex: options.trackIndex,
     };
     const startedAt = performance.now();
+    let analysisId;
     const summary = await runStage3ReadValidation({
       baseline,
       plan: createStage3ReadPlan(options.iterations),
@@ -296,12 +310,13 @@ async function runLive(options) {
         const result = await client.callTool({
           arguments: {
             action: entry.action,
-            args: queryArguments(entry.action, target, scoreFile, waveFile),
+            args: queryArguments(entry.action, target, scoreFile, waveFile, analysisId),
             dense: "never",
           },
           name: "sv_query",
         });
         const { text } = readToolPayload(result, `sv_query:${entry.action}`);
+        if(entry.action==="analyze_sung_diction")analysisId=JSON.parse(text).analysisId;
         const durationMs = performance.now() - queryStartedAt;
         durations.push(durationMs);
         return {

@@ -107,6 +107,9 @@ jobs:
         run: >-
           node --test dist/tests/render-windows.test.js dist/tests/render-command.test.js
           dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
+          dist/tests/audio-diction.test.js dist/tests/audio-quality.test.js dist/tests/audio-timeline.test.js
+          dist/tests/diction-trial.test.js dist/tests/audio-joint-iteration.test.js
+          dist/tests/audio-listening.test.js dist/tests/audio-listening-loudness.test.js dist/tests/audio-listening-layers.test.js
       - name: Test configuration and installer behavior
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
       - name: Check global registration and uninstall in isolated folders

@@ -141,7 +141,27 @@ export async function renderAudio(
         changedCount: files.length,
         verified: true,
         prefix: target.prefix,
-        files,
+        renderId: target.prefix,
+        renderStrategy: "fullThenCrop",
+        verifiedWindow: { startSeconds, endSeconds },
+        files: files.map((file, i) => ({
+          ...file,
+          sourceFingerprint: file.fileFingerprint,
+          renderId: target.prefix,
+          suffix: suffixes[i],
+          sourceKind: "panelOutput",
+          trackIdentity: "unverified",
+          effects: panel.bypassEffects === true ? "bypassed" : "unknown",
+          clock: {
+            fileZeroProjectSeconds: 0,
+            trimFrames: 0,
+            sampleRate: file.sampleRate,
+          },
+          verifiedFrames: [
+            Math.round(startSeconds * file.sampleRate),
+            Math.round(endSeconds * file.sampleRate),
+          ],
+        })),
       };
     } catch (error) {
       throw new UnverifiedRenderError(error, target.prefix);

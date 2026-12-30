@@ -9,7 +9,7 @@ const MAX_FRAMES = 2_000_000;
 const MAX_SECONDS = 30;
 const MAX_CHUNKS = 4096;
 
-interface WaveWindow {
+export interface WaveWindow {
   pcm: Float64Array[];
   wav: Buffer;
   fileFingerprint: string;
@@ -218,11 +218,14 @@ function decode(format: Format, samples: Buffer): Float64Array[] {
   });
 }
 
+type SelectWindow = (
+  sampleRate: number,
+  totalFrames: number,
+) => { startSeconds: number; endSeconds: number };
 async function scanWave(
   handle: FileHandle,
   fileSize: number,
-  startSeconds: number,
-  endSeconds: number,
+  select: SelectWindow,
   expectedFingerprint?: string,
 ): Promise<WaveWindow> {
   // All bytes, including skipped chunks and padding, pass through this reader exactly once.
@@ -292,6 +295,11 @@ async function scanWave(
       factFrames = (await read(Buffer.alloc(4))).readUInt32LE(0);
     } else if (id === "data") {
       if (!format || slice) invalidWave();
+      const { startSeconds, endSeconds } = select(
+        format.sampleRate,
+        size / format.blockAlign,
+      );
+      validateWindow(startSeconds, endSeconds);
       slice = makeSlice(format, size, startSeconds, endSeconds);
       await readPayload(size, slice);
     } else if (id === "LIST") {
@@ -334,7 +342,14 @@ export async function readWaveWindow(
   endSeconds: number,
   expectedFingerprint?: string,
 ): Promise<WaveWindow> {
-  const source = localPath(filePath);
+  return readMappedWave(
+    filePath,
+    () => ({ startSeconds, endSeconds }),
+    expectedFingerprint,
+  );
+}
+
+function validateWindow(startSeconds: number, endSeconds: number) {
   if (
     !Number.isFinite(startSeconds) ||
     !Number.isFinite(endSeconds) ||
@@ -344,6 +359,16 @@ export async function readWaveWindow(
   ) {
     invalidWindow();
   }
+}
+
+/** Resolve integer-frame clocks from the actual header in the same pass as
+ * fingerprint verification. No cached metadata or second open. */
+export async function readMappedWave(
+  filePath: string,
+  select: SelectWindow,
+  expectedFingerprint?: string,
+): Promise<WaveWindow> {
+  const source = localPath(filePath);
   if (
     expectedFingerprint !== undefined &&
     (typeof expectedFingerprint !== "string" ||
@@ -369,8 +394,7 @@ export async function readWaveWindow(
         return await scanWave(
           handle,
           Number(before.size),
-          startSeconds,
-          endSeconds,
+          select,
           expectedFingerprint,
         );
       } finally {
