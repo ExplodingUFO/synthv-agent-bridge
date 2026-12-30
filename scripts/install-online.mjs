@@ -15,7 +15,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverProjectProfiles } from "./project-profiles.mjs";
@@ -80,9 +80,11 @@ function activate(bundle, version, checksum) {
       renameSync(stage, current);
       setup();
       const contents = treeHash(current);
+      // Some stdio launchers omit TMPDIR. Record the same IPC path used by Setup.
+      const ipcDirectory = path.resolve(current, process.env.SYNTHV_AGENT_BRIDGE_DIR?.trim() || tmpdir());
       writeFileSync(
         path.join(current, marker),
-        JSON.stringify({ version, checksum, manager, contents }),
+        JSON.stringify({ version, checksum, manager, contents, ipcDirectory }),
         {
           flag: "wx",
           mode: 0o600,

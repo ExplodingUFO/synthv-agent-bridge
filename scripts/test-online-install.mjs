@@ -148,7 +148,11 @@ function checkManager() {
   assert.ok(profiles.length > 0);
   assert.match(invoke("status"), /available/);
   assert.match(invoke("connect"), /added/);
-  for (const { file } of profiles) assert.ok(read(file).includes(name));
+  for (const { file } of profiles) {
+    const text = read(file);
+    assert.ok(text.includes(name));
+    assert.ok(text.includes("SYNTHV_AGENT_BRIDGE_DIR") && text.includes(JSON.stringify(state)));
+  }
   assert.match(invoke("connect"), /connected/);
   assert.match(invoke("disconnect"), /removed/);
   for (const [file, text] of originals) assert.equal(read(file), text);

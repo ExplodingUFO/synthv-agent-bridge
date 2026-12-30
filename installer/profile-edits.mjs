@@ -103,7 +103,7 @@ function editToml(text, entry, removal) {
     table,
     "command = " + JSON.stringify(entry.command),
     "args = " + JSON.stringify(entry.args),
-    "startup_timeout_sec = 120",
+    "env = { SYNTHV_AGENT_BRIDGE_DIR = " + JSON.stringify(entry.env.SYNTHV_AGENT_BRIDGE_DIR) + " }",
   ];
   const block = lines.join(eol) + eol;
   if (/"""|'''/u.test(text)) return reserved;

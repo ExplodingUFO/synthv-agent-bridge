@@ -41,7 +41,10 @@ function manage() {
     throw new Error("Run the manager from a managed installation.");
   }
   const receipt = JSON.parse(readFileSync(marker, "utf8"));
-  if (!receipt.manager || !receipt.contents) throw new Error("Upgrade the installation first.");
+  if (!receipt.manager || !receipt.contents || !path.isAbsolute(receipt.ipcDirectory || "")) {
+    throw new Error("Upgrade the installation first.");
+  }
+  entry.env = { SYNTHV_AGENT_BRIDGE_DIR: receipt.ipcDirectory };
   const lock = path.join(root, ".install-lock");
   mkdirSync(lock);
   try {

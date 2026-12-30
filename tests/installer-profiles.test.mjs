@@ -18,7 +18,11 @@ import { updateClients } from "../installer/client-files.mjs";
 import { editProfile, server } from "../installer/profile-edits.mjs";
 
 const read = (file) => readFileSync(file, "utf8");
-const entry = { command: String.raw`C:\Folder with spaces\bin\node.exe`, args: ["a # b/cli.js"] };
+const entry = {
+  command: String.raw`C:\Folder with spaces\bin\node.exe`,
+  args: ["a # b/cli.js"],
+  env: { SYNTHV_AGENT_BRIDGE_DIR: "/tmp/bridge state" },
+};
 
 function fixture(t, format = "json", text) {
   const root = mkdtempSync(path.join(tmpdir(), "user profiles "));
