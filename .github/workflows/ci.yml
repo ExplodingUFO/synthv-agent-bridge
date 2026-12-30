@@ -109,6 +109,10 @@ jobs:
           dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
       - name: Test configuration and installer behavior
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
+      - name: Check global registration and uninstall in isolated folders
+        shell: bash
+        run: |
+          if [[ -d installer ]]; then node --test tests/installer-*.test.mjs; fi
       - name: Build offline packages and exercise the native installer
         shell: bash
         env:

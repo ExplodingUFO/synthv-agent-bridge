@@ -8,26 +8,53 @@
 
 > “对比选中的乐句和参考人声，找出音高开始偏离的位置。试着微调这些音符，重新渲染后告诉我误差改善了多少。”
 
-## 一行安装或升级
+## 一行安装并连接
 
-先打开一次 Synthesizer V Studio 2 Pro 2.1.2 或更高版本。安装器会识别系统和处理器，下载最新正式版，校验 SHA-256，安装脚本并生成项目级 MCP 配置。升级时断开 MCP 连接，再运行同一条命令。
+先打开一次 Synthesizer V Studio 2 Pro 2.1.2 或更高版本。下方命令自动选择安装包，校验 SHA-256 并完成安装，随后为检测到的 **Codex、Claude Code 和 Cursor** 注册用户级 MCP 服务。所有项目都能使用。
 
 **macOS 和 Linux**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh
 ```
 
 **Windows PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1 | iex
 ```
 
 1. 在 SynthV 中选择 **脚本 → 重新扫描**，再选择 **SynthV Agent Bridge → Start SynthV Agent Bridge**。
-2. 在支持项目配置的 MCP 客户端中打开主目录下的 `SynthV Agent Bridge` 文件夹。让助手运行 `sv_status`，确认 `connected` 和 `fresh` 均为 `true`。
+2. 重启客户端，按提示启用服务。让助手运行 `sv_status`，确认 `connected` 和 `fresh` 均为 `true`。
 
-安装到已有项目时，先将环境变量 `SYNTHV_AGENT_PROJECT` 设为项目目录。安装器会保留已有的同名服务。自定义 SynthV 脚本目录可用 `SYNTHV_SCRIPTS_DIR` 指定。
+每次修改客户端配置前都会在本机备份原文件，并显示备份路径。已有的同名服务会保留。装了新客户端后，重新运行上面的命令即可接入。
+
+<details>
+<summary>升级、断开、卸载与项目级安装</summary>
+
+先断开正在使用的 MCP 连接。以下命令卸载由连接工具管理的服务、程序和脚本，保留备份及用户后续修改的配置。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh -s -- uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1))) uninstall
+```
+
+将末尾的 `uninstall` 换成 `status` 查看配置，`disconnect` 只移除自动添加的服务，`upgrade` 升级并重新连接。备份位于用户数据目录的 `synthv-agent-bridge/backups`。
+
+仅在一个项目中使用时，设置 `SYNTHV_AGENT_PROJECT` 后运行下面的项目安装命令。默认项目是用户主目录下的 `SynthV Agent Bridge`。自定义脚本目录可用 `SYNTHV_SCRIPTS_DIR` 指定。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+```
+
+</details>
 
 ## 离线安装包 v0.5.0
 
