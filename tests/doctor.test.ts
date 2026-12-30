@@ -1,4 +1,4 @@
-import { SERVER_VERSION } from "../src/config.js";
+import { heartbeatAge, statusTimeout, SERVER_VERSION } from "../src/config.js";
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -25,6 +25,7 @@ function runDoctor(
   target?: string,
   host: "core" | "profiles" | "all" = "core",
   extraArguments: readonly string[] = [],
+  env: NodeJS.ProcessEnv = {},
 ): {
   readonly status: number | null;
   readonly checks: DoctorCheck[];
@@ -44,6 +45,7 @@ function runDoctor(
       encoding: "utf8",
       env: {
         ...process.env,
+        ...env,
         SYNTHV_AGENT_BRIDGE_DIR: ipcDirectory,
       },
     },
@@ -62,6 +64,26 @@ function check(
   assert.ok(result, `missing doctor check ${name}`);
   return result;
 }
+
+test("Doctor and the IPC client share the configured heartbeat boundary", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sv-heartbeat-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS: "2000" };
+  const limit = statusTimeout(env);
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  for (const age of [1999, 2000, 2001]) {
+    assert.equal(heartbeatAge(now - age, limit).fresh, age <= 2000);
+  }
+  clock.mock.restore();
+  await writeFile(path.join(dir, "synthv-agent-bridge.status.json"), JSON.stringify({
+    state: "running", updatedAtEpochMs: now - 3000, bridgeVersion: "fixture",
+  }));
+  const result = runDoctor(dir, undefined, "core", [], env);
+  assert.equal(check(result.checks, "bridge-heartbeat").status, "warning");
+  const invalid = runDoctor(dir, undefined, "core", [], { SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS: "-1" });
+  assert.equal(check(invalid.checks, "bridge-config").status, "error");
+});
 
 test("doctor accepts a fresh MCP capability fingerprint", async () => {
   const ipcDirectory = await mkdtemp(

@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 
 import type { BridgeConfig } from "../config.js";
-import { PROTOCOL_VERSION } from "../config.js";
+import { heartbeatAge, PROTOCOL_VERSION } from "../config.js";
 import { EXECUTOR_BUILD_ID } from "../build-info.js";
 import {
   BridgeBusyError,
@@ -30,7 +30,8 @@ import {
   traceStage,
 } from "../v3-command-kernel.js";
 import { optionalCommandPolicy } from "../v3-command-policy.js";
-import { recordInterruption, recordPublication, recordResponse } from "./receipts.js";
+import { acquireChannelLock } from "./channel-lock.js";
+import { IpcReceipts } from "./receipts.js";
 import { IpcBudget } from "./request-context.js";
 import { SerialExecutor } from "./serial-executor.js";
 
@@ -84,8 +85,10 @@ export class FileIpcClient {
       const raw = await fs.readFile(this.config.paths.statusFile, "utf8");
       const parsedJson: unknown = JSON.parse(raw);
       const status = parseBridgeStatus(parsedJson);
-      const ageMs = Math.max(0, Date.now() - status.updatedAtEpochMs);
-      const fresh = ageMs <= this.config.statusStaleMs;
+      const { ageMs, fresh } = heartbeatAge(
+        status.updatedAtEpochMs,
+        this.config.statusStaleMs,
+      );
       const connected = fresh && status.state === "running";
 
       const base = {
@@ -184,6 +187,11 @@ export class FileIpcClient {
     const category = optionalCommandPolicy(action)?.category;
     const write = payload._preview !== true &&
       (category === "edit" || category === "delete" || category === "transaction");
+    // Standalone probes can run without a heartbeat. A project write must
+    // always be pinned to a session and have a receipt before publication.
+    if (write && !token?.trim()) {
+      throw new BridgeError("SynthV has no active session.", "BRIDGE_NOT_CONNECTED");
+    }
     const envelope = {
       v: PROTOCOL_VERSION,
       id: randomBytes(12).toString("base64url"),
@@ -194,21 +202,29 @@ export class FileIpcClient {
     };
     const request = parseBridgeRequest(envelope);
     const { requestId } = request;
-    const { directory, requestFile, responseFile, processingFile } = this.paths;
+    const { directory, requestFile, processingFile } = this.paths;
     await fs.mkdir(directory, { recursive: true });
     const lockStart = Date.now();
-    await this.acquireLock(requestId, budget);
-    traceStage("ipcLocked", { action, durationMs: Date.now() - lockStart });
+    const release = await acquireChannelLock(this.config, requestId, budget);
 
     try {
+      traceStage("ipcLocked", { action, durationMs: Date.now() - lockStart });
       await this.checkSession(budget, token);
-      await this.prepareChannel(token);
+      const receipts = token ? new IpcReceipts(directory, token) : undefined;
+      await this.prepareChannel(token, receipts);
+      const writer = write ? receipts : undefined;
       const raw = JSON.stringify(envelope) + "\n";
-      await this.publish(requestFile, raw, budget, token);
-      if (write) recordPublication(request, responseFile);
+      // Persist correlation before Lua can claim the request, even if we exit.
+      await writer?.reserve(request);
+      try {
+        await this.publish(requestFile, raw, budget, token);
+      } catch (error) {
+        await writer?.interrupt(request, "withdrawn").catch(() => undefined);
+        throw error;
+      }
       traceStage("ipcPublished", { action, requestBytes: Buffer.byteLength(raw) });
       try {
-        return await this.waitForResponse<T>(request, budget);
+        return await this.waitForResponse<T>(request, budget, receipts, write);
       } catch (error) {
         if (error instanceof BridgeRemoteError) throw error;
         // Only a successful unlink proves we won the race with Lua's rename.
@@ -216,7 +232,8 @@ export class FileIpcClient {
         const state = withdrawn ? "withdrawn"
           : await this.ownsEnvelope(processingFile, request).catch(() => false)
             ? "claimed" : "published";
-        if (write) recordInterruption(request, state);
+        // A storage failure must not mask the original uncertain delivery.
+        await writer?.interrupt(request, state).catch(() => undefined);
         const details = {
           action, traceId: request.traceId, delivery: state, outcomeUnknown: write && !withdrawn,
           failurePhase: state === "claimed" ? "ipcClaimed" : "ipcPublished",
@@ -226,81 +243,11 @@ export class FileIpcClient {
         throw new BridgeUnavailableError("Unable to read the SynthV response.", details);
       }
     } finally {
-      await this.removeOwnLock(requestId).catch(() => undefined);
+      await release().catch(() => undefined);
     }
   }
 
-  private async acquireLock(requestId: string, budget: IpcBudget): Promise<void> {
-    const lockData = JSON.stringify({
-      requestId,
-      pid: process.pid,
-      createdAtEpochMs: Date.now(),
-    });
-
-    // The bridge stays a single writer, but a competing client is usually only
-    // milliseconds ahead. Wait briefly instead of failing the caller outright.
-    const waitDeadlineMs = Date.now() + this.config.lockWaitMs;
-    let staleRecoveryAttempted = false;
-
-    for (;;) {
-      budget.check();
-      try {
-        const handle = await fs.open(this.config.paths.lockFile, "wx");
-        try {
-          await handle.writeFile(lockData, "utf8");
-        } finally {
-          await handle.close();
-        }
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-          throw new BridgeUnavailableError("Unable to acquire the bridge IPC lock.", {
-            failurePhase: "ipcQueued",
-          });
-        }
-
-        const ageMs = (await fileAgeMs(this.config.paths.lockFile)) ?? 0;
-        if (ageMs > this.config.staleRequestMs && !staleRecoveryAttempted) {
-          staleRecoveryAttempted = true;
-          if (await this.recoverAbandonedLock()) continue;
-        }
-
-        const remainingMs = waitDeadlineMs - Date.now();
-        if (remainingMs <= 0) {
-          throw new BridgeBusyError(
-            "Another SynthV Agent Bridge request is already in progress.",
-            {
-              ageMs,
-              waitedMs: this.config.lockWaitMs,
-            },
-          );
-        }
-
-        await budget.wait(
-          Math.min(Math.max(this.config.pollIntervalMs, 20), remainingMs),
-        );
-      }
-    }
-  }
-
-  private async recoverAbandonedLock(): Promise<boolean> {
-    try {
-      const owner = JSON.parse(await fs.readFile(this.paths.lockFile, "utf8"));
-      if (!Number.isSafeInteger(owner.pid) || owner.pid < 1 || !owner.requestId) return false;
-      try {
-        process.kill(owner.pid, 0);
-        return false;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
-      }
-      await this.removeOwnLock(owner.requestId);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async prepareChannel(token: string | undefined): Promise<void> {
+  private async prepareChannel(token: string | undefined, receipts?: IpcReceipts): Promise<void> {
     const { requestFile, processingFile, responseFile } = this.paths;
     for (const file of [requestFile, processingFile]) {
       const ageMs = await fileAgeMs(file);
@@ -314,9 +261,11 @@ export class FileIpcClient {
       }
       throw new BridgeBusyError("The SynthV channel is still in use.", { ageMs });
     }
+    await receipts?.recordFailure();
     try {
       const raw = await fs.readFile(responseFile, "utf8");
-      recordResponse(parseBridgeResponse(JSON.parse(raw)), responseFile);
+      if (!receipts) throw new BridgeUnavailableError("Cannot archive a reply without a session.");
+      await receipts.recordResponse(parseBridgeResponse(JSON.parse(raw)));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       if (!(error instanceof SyntaxError || error instanceof ProtocolValidationError)) throw error;
@@ -349,7 +298,12 @@ export class FileIpcClient {
     }
   }
 
-  private async waitForResponse<T>(request: BridgeRequest, budget: IpcBudget): Promise<T> {
+  private async waitForResponse<T>(
+    request: BridgeRequest,
+    budget: IpcBudget,
+    receipts: IpcReceipts | undefined,
+    write: boolean,
+  ): Promise<T> {
     const { processingFile, responseFile } = this.paths;
     for (;;) {
       budget.check();
@@ -371,7 +325,7 @@ export class FileIpcClient {
       if (response.requestId !== request.requestId) {
         // Do not unlink an unrelated response: Lua could replace it between
         // the read and unlink. A fresh response supersedes it atomically.
-        recordResponse(response, responseFile);
+        await receipts?.recordResponse(response);
         await budget.wait(this.config.pollIntervalMs);
         continue;
       }
@@ -381,7 +335,7 @@ export class FileIpcClient {
       if (response.executorBuildId !== EXECUTOR_BUILD_ID) {
         throw new BridgeProtocolError("SynthV executor build does not match the MCP server build.");
       }
-      recordResponse(response, responseFile);
+      if (write) await receipts?.recordResponse(response);
       for (const stage of response.telemetry?.stages ?? []) {
         traceStage(`lua${stage.stage[0]?.toUpperCase() ?? ""}${stage.stage.slice(1)}`, {
           action: request.action,
@@ -425,19 +379,5 @@ export class FileIpcClient {
 
   private async removeOwnEnvelope(filePath: string, request: BridgeRequest): Promise<boolean> {
     return await this.ownsEnvelope(filePath, request) && removeIfExists(filePath);
-  }
-
-  private async removeOwnLock(requestId: string): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.config.paths.lockFile, "utf8");
-      const parsed = JSON.parse(raw) as { requestId?: unknown };
-      if (parsed.requestId === requestId) {
-        await removeIfExists(this.config.paths.lockFile);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw error;
-      }
-    }
   }
 }

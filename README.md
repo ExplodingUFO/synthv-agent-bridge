@@ -112,6 +112,8 @@ On Windows use `.\runtime\node.exe`. Add `--restore` to the second command to re
 
 </details>
 
+**Try one phrase from source**　[Define two candidates](docs/actions.md#single-phrase-trials) and preview them with `npm run try-phrase -- --config phrase.json`. Add `--trial` to render each candidate, restore the baseline and export a loudness-matched blind test. Keep the original or explicitly commit one candidate.
+
 ## Compare the actual performance
 
 Select a phrase and provide a lead WAV and an optional reference. Try “Check the transition into the next syllable. Keep the voice settings and give me two loudness-matched clips.”

@@ -28,6 +28,7 @@ jobs:
         node-version: [20, 22]
     env:
       SYNTHV_AGENT_LUA54: lua5.4
+      SYNTHV_TEST_CONCURRENCY: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: source
@@ -107,9 +108,13 @@ jobs:
       - name: Test silent rendering and tuning without a live host
         run: >-
           node --test dist/tests/render-windows.test.js dist/tests/render-command.test.js
+          dist/tests/ipc-receipts.test.js dist/tests/ipc-lifecycle.test.js
+          dist/tests/phrase-trial.test.js dist/tests/phrase-trial-cli.test.js
+          dist/tests/audio-wave-scan.test.js
           dist/tests/audio-render-files.test.js dist/tests/vocal-loop.test.js dist/tests/audio-iteration.test.js
           dist/tests/audio-diction.test.js dist/tests/audio-quality.test.js dist/tests/audio-timeline.test.js
           dist/tests/audio-stereo-quality.test.js
+          dist/tests/v3-strict-input.test.js dist/tests/v3-error-contract.test.js
           dist/tests/audio-forced-alignment.test.js dist/tests/audio-calibration.test.js dist/tests/audio-expression.test.js dist/tests/audio-timbre.test.js
           dist/tests/diction-trial.test.js dist/tests/audio-joint-iteration.test.js dist/tests/audio-joint-response.test.js
           dist/tests/audio-separation.test.js dist/tests/audio-listening.test.js dist/tests/audio-listening-loudness.test.js dist/tests/audio-listening-layers.test.js

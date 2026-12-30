@@ -50,6 +50,19 @@ function positiveInteger(
   return parsed;
 }
 
+export function statusTimeout(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInteger(
+    env.SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS,
+    5_000,
+    "SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS",
+  );
+}
+
+export function heartbeatAge(updatedAtEpochMs: number, maximumAgeMs: number) {
+  const ageMs = Math.max(0, Date.now() - updatedAtEpochMs);
+  return { ageMs, fresh: ageMs <= maximumAgeMs };
+}
+
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   systemTempDirectory: string = os.tmpdir(),
@@ -81,11 +94,7 @@ export function loadConfig(
     60_000,
     "SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS",
   );
-  const statusStaleMs = positiveInteger(
-    env.SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS,
-    5_000,
-    "SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS",
-  );
+  const statusStaleMs = statusTimeout(env);
 
   if (staleRequestMs <= timeoutMs) {
     throw new Error(

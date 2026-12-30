@@ -6,7 +6,6 @@ import {
   BridgeProtocolError,
   UnverifiedRenderError,
   toPublicError,
-  type PublicError,
 } from "./errors.js";
 import {
   V3_PERFORMANCE_BUDGETS,
@@ -17,7 +16,13 @@ type JsonRecord = Record<string, unknown>;
 
 export type V3Outcome = "changed" | "alreadySatisfied" | "failed";
 
+interface TracedFailure {
+  readonly code: string;
+  readonly phase: string;
+}
+
 export interface TraceContext {
+  failure?: TracedFailure;
   readonly traceId: string;
   readonly startedAtMs: number;
   readonly stages: {
@@ -29,6 +34,7 @@ export interface TraceContext {
 
 const traceStorage = new AsyncLocalStorage<TraceContext>();
 interface StoredTrace {
+  readonly failure?: TracedFailure;
   readonly traceId: string;
   readonly startedAtEpochMs: number;
   readonly durationMs: number;
@@ -98,6 +104,7 @@ export async function runWithTrace<T>(operation: () => Promise<T>): Promise<T> {
           recentTraces.push({
             traceId: context.traceId,
             startedAtEpochMs: context.startedAtMs,
+            ...(context.failure && { failure: context.failure }),
             durationMs: Date.now() - context.startedAtMs,
             stages: context.stages.map((entry) => {
               const durationMs = Math.max(
@@ -198,6 +205,7 @@ export function traceDiagnostics(options: TraceDiagnosticsOptions): JsonRecord {
   let traces = matching.slice(-limit).map((trace) => ({
     traceId: trace.traceId,
     startedAtEpochMs: trace.startedAtEpochMs,
+    ...(trace.failure && { failure: trace.failure }),
     durationMs: trace.durationMs,
     stages: trace.stages.map((entry) =>
       options.level === "support"
@@ -379,25 +387,20 @@ function redactValue(value: unknown, depth = 0): unknown {
   return result;
 }
 
-function redactedPublicError(error: unknown): PublicError {
-  const source = toPublicError(error);
-  const message =
-    source.message.length > 1_024
-      ? `${source.message.slice(0, 1_024)}…`
-      : source.message;
-  return source.details === undefined
-    ? { ...source, message }
-    : { ...source, message, details: redactValue(source.details) };
-}
-
 export function failedOutcome(error: unknown, phase: string): JsonRecord {
-  const publicError = redactedPublicError(error);
+  const publicError = toPublicError(error);
   const details =
     typeof publicError.details === "object" &&
     publicError.details !== null &&
     !Array.isArray(publicError.details)
       ? (publicError.details as JsonRecord)
       : undefined;
+  // A success-stage fallback is not evidence of execution.
+  if (phase === "verified" && publicError.code !== "HOST_POSTCONDITION_FAILED") {
+    phase = details?.undoRequired || details?.partialWritePossible
+      ? "mutated"
+      : "resolved";
+  }
   const renderPending = error instanceof UnverifiedRenderError;
   const unknown = details?.outcomeUnknown === true;
   const interrupted =
@@ -407,6 +410,8 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
   if (renderPending) phase = "renderReadback";
   else if (interrupted && !details?.delivery) phase = "ipcQueued";
   const traceId = traceIdForCurrentOperation();
+  const trace = traceStorage.getStore();
+  if (trace) trace.failure = { code: publicError.code, phase };
   const queryAgain =
     interrupted ||
     publicError.code === "SYNTHV_SESSION_CHANGED" ||

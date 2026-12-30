@@ -179,7 +179,7 @@ test("local score actions inspect in Node and import through one guarded add_not
   assert.equal(rightsRejectedResult.isError, true);
   assert.equal(rightsError.code, "INVALID_ARGUMENT");
   assert.equal(rightsDetails.action, "import_monophonic_score");
-  assert.deepEqual(rightsIssues[0]?.path, ["rightsConfirmed"]);
+  assert.deepEqual(rightsIssues[0]?.path, ["args", "rightsConfirmed"]);
   await assert.rejects(fs.access(config.paths.requestFile), { code: "ENOENT" });
   await assert.rejects(fs.access(config.paths.processingFile), {
     code: "ENOENT",

@@ -16,7 +16,20 @@ import { failedOutcome } from "../src/v3-command-kernel.js";
 import { loadConfig } from "../src/config.js";
 import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
 import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import {
+  IpcBudget,
+  pinIpcSession,
+  runRenderReadback,
+  runWithIpcRecovery,
+  runWithIpcRequest,
+} from "../src/ipc/request-context.js";
 import type { JsonRecord } from "../src/records.js";
+
+function checkDetails(error: BridgeError, expected: JsonRecord) {
+  const actual = error.details as JsonRecord;
+  for (const [key, value] of Object.entries(expected))
+    assert.deepEqual(actual[key], value, key);
+}
 
 async function fixture(t: TestContext, budget = 8, neighbors = 1) {
   const root = await mkdtemp(
@@ -40,6 +53,7 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
     ],
   }));
   const expected = structuredClone(notes);
+  const caller = new AbortController();
   const fileName = path.join(root, "sandbox.svp");
   const live = {
     writes: 0,
@@ -57,6 +71,17 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
     competingWrite: false,
     mixChanged: false,
     takeChanged: false,
+    cancelAt: "",
+    beforeProbeReceipt: () => {},
+    afterProbeReceipt: () => {},
+    probeGuards: (guards: JsonRecord[]): unknown => guards,
+    restoreGuards: (guards: JsonRecord[]): unknown => guards,
+    receiptGroup: "gid",
+    onRender: () => {},
+    onSend: (_action: string, _payload: JsonRecord) => {},
+    project: fileName,
+    loseRestore: false,
+    badAudio: false,
   };
   const filePath = path.join(root, "original.wav");
   const wav = silence(1, 8000);
@@ -69,15 +94,17 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
   Object.assign(bridge, {
     getStatus: async () => ({
       connected: true,
-      status: { sessionToken: live.sessionToken, projectFile: fileName },
+      status: { sessionToken: live.sessionToken, projectFile: live.project },
     }),
     send: async (action: string, payload: JsonRecord = {}) => {
+      live.onSend(action, payload);
+      bridge.requestBudget().check();
       switch (action) {
         case "get_project_info":
           if (live.failedFinalRead && live.writes === 2)
             throw new BridgeError("Lost final read", "BRIDGE_TIMEOUT");
           return {
-            fileName,
+            fileName: live.project,
             quarterBlicks: 1000,
             playback: { status: "stopped" },
           };
@@ -150,7 +177,7 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
             notes[e.noteIndex - 1]!.phonemeAttributes = structuredClone(
               e.phonemeChanges.phonemeAttributes,
             );
-          if (live.staleWrite)
+          if (live.staleWrite || (live.loseRestore && live.writes === 2))
             throw new BridgeError("Lost response", "BRIDGE_TIMEOUT", {
               outcomeUnknown: true,
             });
@@ -158,7 +185,22 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
             throw new BridgeError("Interrupted edit", "BRIDGE_ERROR", {
               partialWritePossible: true,
             });
+          if (live.writes === 1) live.beforeProbeReceipt();
+          const guards = edits.map(({ noteIndex }) => ({
+            noteIndex,
+            fingerprint: fingerprint(notes[noteIndex - 1]),
+          }));
+          if (live.writes === 1) {
+            live.afterProbeReceipt();
+            if (live.cancelAt === "probe") caller.abort();
+          }
           return {
+            trackIndex: 1,
+            groupIndex: 2,
+            groupUuid: live.receiptGroup,
+            postNoteGuards: live.writes === 1
+              ? live.probeGuards(guards)
+              : live.restoreGuards(guards),
             verified: true,
             undoRecordCount: 1,
             changedCount: edits.length,
@@ -185,6 +227,11 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
       if (options!.preview) return panel;
       live.renders++;
       if (live.renders === 2) {
+        live.onRender();
+        if (live.cancelAt === "render") {
+          caller.abort();
+          throw new BridgeError("Cancelled", "BRIDGE_CANCELLED");
+        }
         if (live.competingWrite)
           await assert.rejects(
             access.write("render_audio", {}, undefined, async () => ({
@@ -207,7 +254,9 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
         files: [
           {
             filePath: destination,
-            fileFingerprint: createHash("sha256").update(out).digest("hex"),
+            fileFingerprint: live.badAudio && live.renders === 2
+              ? "0".repeat(64)
+              : createHash("sha256").update(out).digest("hex"),
             channels: 1,
             sampleRate: 8000,
           },
@@ -277,16 +326,21 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
     overrides: JsonRecord = {},
     context = contextId,
   ) =>
-    runtime.trial(
-      {
-        action: "run_diction_trial",
-        contextId: context,
-        args: { ...args, ...overrides },
-      },
-      preview,
-      new AbortController().signal,
+    runWithIpcRequest(AbortSignal.any([caller.signal, access.signal]), () =>
+      runtime.trial(
+        {
+          action: "run_diction_trial",
+          contextId: context,
+          args: { ...args, ...overrides },
+        },
+        preview,
+        caller.signal,
+      ),
     );
   return {
+    caller,
+    runtime,
+    filePath,
     run,
     read,
     args,
@@ -300,6 +354,334 @@ async function fixture(t: TestContext, budget = 8, neighbors = 1) {
   };
 }
 
+for (const cancel of [true, false])
+  for (const field of ["strength", "leftOffset"] as const)
+    test(`manual ${field} change before first read stops recovery (cancel=${cancel})`, async (t) => {
+      const { live, run, notes } = await fixture(t, 4);
+      if (cancel) live.cancelAt = "probe";
+      const manual = field === "strength" ? 0.1000005 : -0.0019995;
+      live.afterProbeReceipt = () => {
+        notes[1]!.phonemeAttributes[0]![field] = manual;
+      };
+      await assert.rejects(run(), (error: unknown) => {
+        assert.ok(error instanceof BridgeError);
+        assert.equal(error.code, "RESTORE_UNVERIFIED");
+        checkDetails(error, {
+          restored: false,
+          outcomeUnknown: true,
+          ...(cancel
+            ? { cause: "BRIDGE_CANCELLED", recoveryCause: "LOCKED_FIELD_CHANGED" }
+            : { cause: "LOCKED_FIELD_CHANGED" }),
+        });
+        assert.equal(failedOutcome(error, "readback").undoRequired, null);
+        return true;
+      });
+      assert.equal(live.writes, 1);
+      assert.equal(live.renders, 1);
+      assert.equal(notes[1]!.phonemeAttributes[0]![field], manual);
+    });
+
+for (const phone of [0, 1])
+  test(`a matching receipt cannot authorize an unlisted field on phone ${phone + 1}`, async (t) => {
+    const { live, run, notes } = await fixture(t);
+    live.cancelAt = "probe";
+    live.beforeProbeReceipt = () => {
+      notes[1]!.phonemeAttributes[phone]!.strength += 0.0000005;
+    };
+    await assert.rejects(run(), { code: "RESTORE_UNVERIFIED" });
+    assert.equal(live.writes, 1);
+    assert.equal(live.renders, 1);
+  });
+
+test("host rounding on the listed field requires the exact probe receipt", async (t) => {
+  const { live, run, notes, expected } = await fixture(t);
+  live.cancelAt = "probe";
+  live.beforeProbeReceipt = () => {
+    notes[1]!.phonemeAttributes[0]!.leftOffset = Math.fround(-0.002);
+  };
+  await assert.rejects(run(), { code: "BRIDGE_CANCELLED" });
+  assert.equal(live.writes, 2);
+  assert.deepEqual(notes, expected);
+});
+
+for (const kind of ["missing", "duplicate", "wrongIndex", "wrongGroup", "stale"] as const)
+  test(`a ${kind} probe guard cannot authorize restoration`, async (t) => {
+    const { live, run, expected } = await fixture(t);
+    live.cancelAt = "probe";
+    if (kind === "wrongGroup") live.receiptGroup = "other";
+    live.probeGuards = ([guard]) => {
+      if (kind === "wrongGroup") return [guard];
+      if (kind === "missing") return undefined;
+      if (kind === "duplicate") return [guard, guard];
+      if (kind === "wrongIndex") return [{ ...guard, noteIndex: 1 }];
+      return [{ ...guard, fingerprint: fingerprint(expected[1]) }];
+    };
+    await assert.rejects(run(), (error: unknown) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "RESTORE_UNVERIFIED");
+      assert.equal(failedOutcome(error, "readback").undoRequired, null);
+      return true;
+    });
+    assert.equal(live.writes, 1);
+    assert.equal(live.renders, 1);
+  });
+
+for (const manual of [false, true])
+  test(`combined probe checks every note in request order (manual=${manual})`, async (t) => {
+    const { live, run, notes, expected, query, filePath } = await fixture(t, 4);
+    const target = { trackIndex: 1, groupIndex: 2, noteIndices: [1, 2] };
+    const { analysisId } = await query("analyze_sung_diction", {
+      ...target, lead: { filePath }, rightsConfirmed: true,
+    });
+    const { planId } = await query("plan_diction_trial", {
+      analysisId, goal: "combined", writeScope: [1, 2],
+      variables: [2, 1].map((noteIndex) => ({
+        noteIndex, phonemeIndex: 1, field: "leftOffset", symbol: "l", deltaMs: 8,
+      })),
+    });
+    const { contextId } = await query("get_phrase_context", target, "writeIntent");
+    live.cancelAt = "probe";
+    if (manual) live.afterProbeReceipt = () => {
+      notes[0]!.phonemeAttributes[1]!.leftOffset = 0.0000005;
+    };
+    await assert.rejects(run(false, { planId, candidateIndex: 4 }, contextId as string), {
+      code: manual ? "RESTORE_UNVERIFIED" : "BRIDGE_CANCELLED",
+    });
+    assert.equal(live.writes, manual ? 1 : 2);
+    if (manual) assert.equal(notes[0]!.phonemeAttributes[1]!.leftOffset, 0.0000005);
+    else assert.deepEqual(notes, expected);
+  });
+
+test("an inconsistent restore receipt cannot be repaired by a later baseline read", async (t) => {
+  const { live, run, notes, expected } = await fixture(t);
+  live.cancelAt = "probe";
+  live.restoreGuards = ([guard]) => [{ ...guard, fingerprint: "private-stale-guard" }];
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    assert.equal(error.code, "RESTORE_UNVERIFIED");
+    checkDetails(error, {
+      restored: false, stage: "restoreConfirmed", residual: "unknown",
+      recoveryCause: "LOCKED_FIELD_CHANGED",
+    });
+    const failure = failedOutcome(error, "readback");
+    assert.equal(failure.undoRequired, null);
+    assert.doesNotMatch(JSON.stringify(failure), /private-stale-guard|postNoteGuards/);
+    return true;
+  });
+  assert.equal(live.writes, 2);
+  assert.deepEqual(notes, expected);
+});
+
+test("ordinary tuning never exposes private post-write guards", async (t) => {
+  const { runtime, read, args, notes } = await fixture(t);
+  const result = await runtime.command({
+    action: "apply_group_tuning",
+    contextId: await read("writeIntent"),
+    args: {
+      trackIndex: 1, groupIndex: 2, expectedProjectFile: args.projectFile,
+      summary: "test",
+      noteEdits: [{
+        noteIndex: 2,
+        phonemeChanges: { phonemeAttributes: [{ strength: 0.3 }] },
+      }],
+    },
+  }, "edit", false);
+  assert.equal(result.outcome, "changed");
+  assert.doesNotMatch(JSON.stringify(result), /postNoteGuards|fingerprint|gid/);
+  assert.ok(!JSON.stringify(result).includes(fingerprint(notes[1])));
+});
+
+for (const stage of ["probe", "render", "restore"])
+  test("caller cancellation after " + stage + " restores the verified probe", async (t) => {
+    const { run, notes, expected, live, caller } = await fixture(t, 4);
+    live.cancelAt = stage;
+    live.onSend = (action) => {
+      if (stage === "restore" && live.writes === 2 && action === "get_project_info")
+        caller.abort();
+    };
+    await assert.rejects(run(), (error: unknown) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "BRIDGE_CANCELLED");
+      checkDetails(error, {
+        restored: true, undoRequired: false, residual: "none",
+      });
+      return true;
+    });
+    assert.equal(live.writes, 2);
+    assert.equal(live.renders, stage === "probe" ? 1 : 2);
+    assert.deepEqual(notes, expected);
+  });
+
+for (const cause of ["stop", "session", "project", "manual", "lateGuard"] as const)
+  test("cancelled recovery respects " + cause, async (t) => {
+    const { run, live, access, notes } = await fixture(t, 4);
+    live.cancelAt = "render";
+    live.onRender = () => {
+      if (cause === "stop") access.stopWrites();
+      if (cause === "session") live.sessionToken = "replacement";
+      if (cause === "project") live.project += ".other";
+      if (cause === "manual") notes[1]!.phonemeAttributes[0]!.strength = 1;
+    };
+    live.onSend = (action, args) => {
+      if (cause === "lateGuard" && live.renders === 2 &&
+          action === "get_phrase_context" && (args.include as string[]).length === 1)
+        notes[1]!.phonemeAttributes[0]!.strength = 1;
+    };
+    await assert.rejects(run(), (error: unknown) => {
+      assert.ok(error instanceof BridgeError);
+      assert.equal(error.code, "RESTORE_UNVERIFIED");
+      checkDetails(error, {
+        cause: "BRIDGE_CANCELLED",
+        recoveryCause: {
+          stop: "ACCESS_DENIED",
+          session: "SYNTHV_SESSION_CHANGED",
+          project: "SYNTHV_SESSION_CHANGED",
+          manual: "LOCKED_FIELD_CHANGED",
+          lateGuard: "CONTEXT_SCOPE_MISMATCH",
+        }[cause],
+        restored: false,
+        outcomeUnknown: true,
+      });
+      assert.equal(failedOutcome(error, "readback").undoRequired, null);
+      return true;
+    });
+    assert.equal(live.writes, 1);
+    if (cause === "manual" || cause === "lateGuard")
+      assert.equal(notes[1]!.phonemeAttributes[0]!.strength, 1);
+  });
+
+for (const read of ["get_project_info", "get_note_retakes"])
+  test("interrupted candidate check at " + read + " recovers once", async (t) => {
+    const { live, run, notes, expected, caller } = await fixture(t);
+    live.onSend = (action) => {
+      if (live.writes === 1 && action === read) caller.abort();
+    };
+    await assert.rejects(run(), { code: "BRIDGE_CANCELLED" });
+    assert.equal(live.renders, 1);
+    assert.equal(live.writes, 2);
+    assert.deepEqual(notes, expected);
+  });
+
+test("recovery details exclude private error content and unknown nested codes", async (t) => {
+  const { live, run } = await fixture(t);
+  live.onRender = () => {
+    throw new BridgeError("private message", "PRIVATE_CODE", {
+      prefix: "private path", postNoteGuards: ["private guard"],
+    });
+  };
+  live.onSend = (action) => {
+    if (live.renders === 2 && action === "get_project_info")
+      throw new BridgeError("private recovery failure", "PRIVATE_RECOVERY_CODE");
+  };
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    assert.equal(error.code, "RESTORE_UNVERIFIED");
+    checkDetails(error, {
+      cause: "TRIAL_FAILED", recoveryCause: "TRIAL_FAILED", restored: false,
+    });
+    assert.doesNotMatch(JSON.stringify(error.details), /private|postNoteGuards|causeDetails/iu);
+    return true;
+  });
+  assert.equal(live.writes, 1);
+});
+
+test("a manually reverted candidate needs no further write", async (t) => {
+  const { run, live, notes, expected } = await fixture(t);
+  live.onRender = () => {
+    notes[1] = structuredClone(expected[1]!);
+  };
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    checkDetails(error, {
+      stage: "baselineFound", restored: true, residual: "none",
+    });
+    return true;
+  });
+  assert.equal(live.writes, 1);
+  assert.deepEqual(notes, expected);
+});
+
+test("stopWrites during recovery prevents publication", async (t) => {
+  const { live, run, access } = await fixture(t);
+  live.cancelAt = "render";
+  live.onSend = (action) => {
+    if (live.renders === 2 && action === "get_note_retakes") access.stopWrites();
+  };
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    checkDetails(error, {
+      recoveryCause: "ACCESS_DENIED", residual: "probeNotRestored",
+    });
+    return true;
+  });
+  assert.equal(live.writes, 1);
+});
+
+test("lost restore receipt never repeats the edit or recommends Undo", async (t) => {
+  const { live, run } = await fixture(t);
+  live.loseRestore = true;
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    assert.equal(error.code, "RESTORE_UNVERIFIED");
+    checkDetails(error, {
+      stage: "restoreAttempted", residual: "unknown",
+    });
+    assert.equal(failedOutcome(error, "readback").undoRequired, null);
+    return true;
+  });
+  assert.equal(live.writes, 2);
+});
+
+test("audio failure after recovery preserves baseline verification", async (t) => {
+  const { live, run, notes, expected } = await fixture(t);
+  live.badAudio = true;
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof BridgeError);
+    checkDetails(error, {
+      restored: true, completedFiles: 2, residual: "none", undoRequired: false,
+    });
+    return true;
+  });
+  assert.deepEqual(notes, expected);
+});
+
+test("a recovery deadline bounds stalled reads and late IPC continuations", async (t) => {
+  // Keep the wall clock behind the real timer to exercise early timer delivery.
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const authorization = new AbortController();
+  const caller = new AbortController();
+  caller.abort();
+  await runWithIpcRequest(caller.signal, async () => {
+    const invalidation = new AbortController();
+    pinIpcSession({ token: "pinned", invalidated: invalidation.signal });
+    const recover = (operation: () => Promise<void>) =>
+      runWithIpcRecovery("pinned", authorization.signal, 20, operation);
+    let resume!: () => void;
+    const pause = new Promise<void>((resolve) => { resume = resolve; });
+    let late!: Promise<void>;
+    let outstanding!: IpcBudget;
+    const timer = setTimeout(resume, 1000);
+    try {
+      await assert.rejects(recover(() => {
+        outstanding = new IpcBudget(1000);
+        outstanding.check();
+        late = pause.then(() => runRenderReadback(() => new IpcBudget(1000).check()));
+        return late;
+      }), { code: "BRIDGE_TIMEOUT" });
+      assert.ok(outstanding.signal.aborted);
+      resume();
+      await assert.rejects(late, { code: "BRIDGE_TIMEOUT" });
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.throws(() => new IpcBudget(1000).check(), { code: "BRIDGE_CANCELLED" });
+    await assert.rejects(recover(async () => invalidation.abort()), {
+      code: "SYNTHV_SESSION_CHANGED",
+    });
+  });
+});
+
 test("isolated trial previews silently, measures a probe and restores with fresh guards", async (t) => {
   const { run, notes, expected, live, plan } = await fixture(t);
   assert.doesNotMatch(JSON.stringify(plan), /fingerprint|gid/i);
@@ -309,6 +691,7 @@ test("isolated trial previews silently, measures a probe and restores with fresh
   assert.equal(live.writes, 0);
   const result = await run();
   assert.equal(result.restored, true);
+  assert.doesNotMatch(JSON.stringify(result), /postNoteGuards|noteFingerprint|gid/);
   assert.equal(result.undoRecords, 2);
   assert.equal((result.deltas as unknown[]).length, 3);
   assert.equal(result.acousticResult, "reviewListeningTest");

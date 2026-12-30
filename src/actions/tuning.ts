@@ -103,6 +103,7 @@ const groupTuningAutomationSchema = z
   .object({
     parameter: z.string().min(1).max(200),
     expectedFingerprint: fingerprintSchema,
+    interpolationMethod: z.never().optional().describe("Use set_automation_points to change interpolation."),
     clearMode: z.enum(["none", "all", "range"]).default("none"),
     rangeBegin: blickSchema.optional(),
     rangeEnd: blickSchema.optional(),

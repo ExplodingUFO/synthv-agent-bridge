@@ -71,6 +71,9 @@ export class AudioReceipts {
         "undoRequired",
         "restored",
         "completedFiles",
+        "stage",
+        "residual",
+        "recoveryCause",
       ])
         if (details?.[key] !== undefined) receipt[key] = details[key];
       throw error;

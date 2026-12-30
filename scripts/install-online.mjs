@@ -37,8 +37,9 @@ const args = [path.join(current, "dist", "src", "cli.js")];
 const info = (file) => lstatSync(file, { throwIfNoEntry: false });
 
 function setup() {
+  const flags = process.env.SYNTHV_AGENT_NO_RELOAD === "1" ? ["--no-reload"] : [];
   withHostScripts({ root, current, command }, () =>
-    execFileSync(command, [path.join(current, "scripts", "setup.mjs")], { stdio: "inherit" }),
+    execFileSync(command, [path.join(current, "scripts", "setup.mjs"), ...flags], { stdio: "inherit" }),
   );
 }
 

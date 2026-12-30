@@ -1,13 +1,18 @@
 import { type JsonRecord, asRecord } from "./records.js";
 import { V3_INCLUDE_VALUES } from "./phrase-projection.js";
+import { assertActionCategory } from "./action-catalog.js";
 import type { ActionToolDefinitions } from "./action-registry.js";
 import type { SessionAccess } from "./access-policy.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type {
+  CallToolResult,
+  ToolAnnotations,
+} from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
 import { BridgeError, sessionChangedError } from "./errors.js";
+import { isFailurePhase } from "./public-error-details.js";
 import { AudioReceipts } from "./audio/receipts.js";
 import { lookupIpcReceipt } from "./ipc/receipts.js";
 import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
@@ -24,6 +29,8 @@ import {
   type V3CommandDispatchResult,
 } from "./v3-command-dispatcher.js";
 import { createV3Runtime } from "./v3-surface.js";
+import { invalidInput, validateActionInput } from "./v3-input.js";
+import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
 import { commandPolicyFor } from "./v3-command-policy.js";
 
 function runRequest(
@@ -174,7 +181,7 @@ function failurePhaseForCode(
     !Array.isArray(details)
   ) {
     const declared = (details as JsonRecord).failurePhase;
-    if (typeof declared === "string" && declared.length > 0) {
+    if (isFailurePhase(declared)) {
       return declared;
     }
     if (
@@ -219,7 +226,7 @@ function failurePhaseForCode(
 }
 
 export function registerV3Facade(
-  registerTool: RegisterTool,
+  registerSdkTool: RegisterTool,
   definitions: ActionToolDefinitions,
   guardTokens: GuardTokenStore,
   access: SessionAccess,
@@ -228,6 +235,35 @@ export function registerV3Facade(
     state: "absent",
   }),
 ): void {
+  function registerTool<S extends z.ZodRawShape>(
+    name: string,
+    config: {
+      title: string;
+      description: string;
+      annotations: ToolAnnotations;
+      inputSchema: S;
+    },
+    handle: (
+      input: z.output<z.ZodObject<S>>,
+      extra: { signal: AbortSignal },
+    ) => Promise<CallToolResult>,
+  ) {
+    const contract = z.strictObject(config.inputSchema);
+    // SDK validation otherwise strips unknown fields or replies with plain text
+    // before the traced handler runs. Publish the exact contract for tools/list.
+    const inputSchema = z.looseObject({}).meta(
+      z.toJSONSchema(contract, { io: "input", target: "draft-7" }),
+    );
+    registerSdkTool(name, { ...config, inputSchema }, (raw, extra) => {
+      const result = contract.safeParse(raw);
+      if (!result.success)
+        return runRequest(extra.signal, "preflighted", async () => {
+          throw invalidInput(name, result.error, contract);
+        });
+      return handle(result.data, extra);
+    });
+  }
+
   const audioReceipts = new AudioReceipts();
   const runtime = createV3Runtime(
     definitions,
@@ -242,6 +278,12 @@ export function registerV3Facade(
     .max(100)
     .describe('Action name returned by sv_describe, for example "edit_notes".');
   const contextIdSchema = z.string().min(20).max(128).optional();
+
+  async function projectReceipt(traceId: string) {
+    const heartbeat = await runtime.status("bridge");
+    if (executorBuildIdFromStatus(heartbeat) !== EXECUTOR_BUILD_ID) return;
+    return lookupIpcReceipt(traceId, heartbeat.ipcDirectory, activeSession(heartbeat));
+  }
 
   registerTool(
     "sv_status",
@@ -278,8 +320,14 @@ export function registerV3Facade(
           return { access: access.describe() };
         }
         if (input.operation === "diagnostics") {
+          // The support projection may include only the bounded IPC receipt.
+          // Audio receipts can include local file names and are never shared.
+          const receipt = input.level === "support" && input.traceId
+            ? await projectReceipt(input.traceId)
+            : undefined;
           return {
             build: BUILD_IDENTITY,
+            ...(receipt && { receipt }),
             observability: traceDiagnostics({
               level: input.level,
               ...(input.traceId ? { traceId: input.traceId } : {}),
@@ -295,8 +343,7 @@ export function registerV3Facade(
             );
           const audio = audioReceipts.get(input.traceId);
           if (audio) return { receipt: audio };
-          const { ipcDirectory } = await runtime.status("bridge");
-          const receipt = await lookupIpcReceipt(input.traceId, ipcDirectory);
+          const receipt = await projectReceipt(input.traceId);
           return {
             receipt: receipt ?? {
               traceId: input.traceId,
@@ -452,18 +499,25 @@ export function registerV3Facade(
           : AbortSignal.any([extra.signal, access.signal]),
         input.preview ? "preflighted" : "verified",
         async () => {
-          if (
-            "contextId" in input.args ||
-            "preview" in input.args ||
-            "_preview" in input.args
-          ) {
-            throw new BridgeError(
-              "Pass contextId and preview at the top level of sv_command.",
-              "INVALID_ARGUMENT",
-            );
-          }
+          assertActionCategory(definitions, input.action, "command");
+          access.check(input.action);
           const { category, expectedEffectPolicy, postconditionStrategy } =
             commandPolicyFor(input.action);
+          assertV3CapabilityEnabled(input.action, input.args);
+          if (
+            input.expectedEffect === "mustChange" &&
+            expectedEffectPolicy === "observableStateOnly"
+          ) {
+            throw new BridgeError(
+              "The host cannot verify a change to the active take.",
+              "UNSUPPORTED_HOST_CAPABILITY",
+            );
+          }
+          validateActionInput(
+            definitions.get(input.action),
+            input.action,
+            input.args,
+          );
           if (postconditionStrategy !== "fileReadback")
             await assertCoherentExecutor(runtime);
           if (
@@ -482,15 +536,6 @@ export function registerV3Facade(
                   input.action,
                   run,
                 );
-          }
-          if (
-            input.expectedEffect === "mustChange" &&
-            expectedEffectPolicy === "observableStateOnly"
-          ) {
-            throw new BridgeError(
-              "The host cannot verify a change to the active take.",
-              "UNSUPPORTED_HOST_CAPABILITY",
-            );
           }
           if (
             category !== "edit" &&

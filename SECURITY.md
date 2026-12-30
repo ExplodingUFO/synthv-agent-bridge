@@ -31,6 +31,10 @@ application directory is saved next to the backups.
 - Note and Smart Pitch edits and deletes require fresh fingerprints. Contexts
   and guards are scoped to their target and invalidated on session changes.
   Shared Group edits require explicit consent and a fresh reference count.
+- The local IPC directory retains up to 100 write receipts for the current
+  session and build. Receipts contain correlation IDs, action names and
+  outcomes. They confer no edit permissions. Check a delayed write by trace ID
+  and read the target again before retrying.
 - Script data is restricted to the `synthv-agent-bridge.` namespace.
 - Local WAV analysis and slicing require explicit absolute paths and rights
   confirmation. Export checks full-file fingerprints, writes only to a fresh

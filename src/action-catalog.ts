@@ -33,20 +33,34 @@ function categoryFor(name: string, tool: ActionDefinition): Category {
     resolved === "review" ||
     isV3InfrastructureAction(name)
   ) {
-    throw new BridgeError(`No public action named ${name}`, "UNKNOWN_ACTION");
+    throw unknownAction();
   }
   return resolved;
+}
+
+function unknownAction(): BridgeError {
+  return new BridgeError(
+    "Unknown SynthV action. Use sv_describe to list public actions.",
+    "UNKNOWN_ACTION",
+  );
+}
+
+export function publicActionDefinition(
+  definitions: ActionToolDefinitions,
+  action: string,
+): ActionDefinition {
+  const tool = definitions.get(action);
+  if (!tool || isV3InfrastructureAction(action)) throw unknownAction();
+  return tool;
 }
 
 export function assertActionCategory(
   definitions: ActionToolDefinitions,
   action: string,
-  category: Category,
+  category: Category | "command",
 ): void {
-  const tool = definitions.get(action);
-  if (!tool)
-    throw new BridgeError(`Unknown SynthV action: ${action}`, "UNKNOWN_ACTION");
-  const actual = categoryFor(action, tool);
+  const actual = categoryFor(action, publicActionDefinition(definitions, action));
+  if (category === "command" && publicToolFor(actual) === "sv_command") return;
   if (actual !== category) {
     throw new BridgeError(
       `Use ${publicToolFor(actual)} for ${action}`,

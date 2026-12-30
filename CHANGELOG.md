@@ -4,6 +4,41 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.8.4
+
+- Acquire the IPC lock with exclusive directory creation on all platforms. Preserve an active file lock during Windows upgrades and verify ownership before publishing requests.
+
+### 0.8.3
+
+- Close the recovery scope as soon as it returns or times out. Delayed work cannot reopen a write window when the timer fires ahead of the wall clock.
+
+### 0.8.2
+
+- Preserve fractional host values through Lua JSON encoding. Trial readback now recognizes float32 loudness anchors without relaxing checks on neighboring points.
+
+### 0.8.1
+
+- Set `SYNTHV_AGENT_NO_RELOAD=1` during a managed install to update files while leaving the active editor session running. Restart the Bridge and reconnect the MCP client when ready.
+
+### 0.8.0
+
+- Try two explicit edits on one phrase in an isolated project. Combine phoneme timing and strength, detune and local loudness, restore after each trial and compare the target with its neighbors in a loudness-matched blind test.
+- Confirm a final edit with the baseline and candidate IDs. Reject changed files, stale selections and unverified recovery plans.
+
+### 0.7.0
+
+- Keep up to 100 session-scoped IPC write receipts across client restarts. Preserve late replies and report failed response publication without replaying a command.
+- Include a correlated receipt, failure stage and error code in support diagnostics by trace ID. Recover obsolete locks by owner generation.
+
+### 0.6.6
+
+- Apply note and phoneme edits from default phrase contexts without changing Voice. Protect manual changes during cancellation with verified post-write guards and a separate recovery deadline.
+- Interrupt WAV scans between blocks, skip PCM allocation for validation and share the configured heartbeat threshold with Doctor.
+
+### 0.6.5
+
+- Validate tool inputs and nested edits before contacting the editor. Report the offending field, action route and trace ID, and flag omitted note columns. Keep raw host exceptions out of public errors.
+
 ### 0.6.4
 
 - Verify version increments for the package and Lua components. Set `SYNTHV_TEST_CONCURRENCY` to limit parallel test files on busy hosts.

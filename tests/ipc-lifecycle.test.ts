@@ -32,7 +32,7 @@ async function publish(file: string, value: unknown) {
   return Buffer.byteLength(raw);
 }
 
-async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
+async function fixture(t: TestContext, timeout = 10_000, policy?: Json) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "sv-ipc-"));
   const config = loadConfig({
     ...(policy ? { SYNTHV_AGENT_BRIDGE_POLICY: JSON.stringify(policy) } : {}),
@@ -71,7 +71,7 @@ async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
   }
 
   async function claim() {
-    const end = Date.now() + timeout;
+    const end = performance.now() + 10_000;
     for (;;) {
       try {
         await fs.rename(paths.requestFile, paths.processingFile);
@@ -83,7 +83,7 @@ async function fixture(t: TestContext, timeout = 1500, policy?: Json) {
       } catch (error) {
         if (
           (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-          Date.now() >= end
+          performance.now() >= end
         )
           throw error;
         await delay(3);
@@ -183,6 +183,17 @@ test("losing and regaining the same token cannot revive a pending write", async 
   await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
 });
 
+test("missing heartbeat blocks public reads and writes without consuming late evidence", async (t) => {
+  const f = await fixture(t);
+  await fs.unlink(f.paths.statusFile);
+  await fs.writeFile(f.paths.responseFile, "late");
+  assert.equal(code(await f.query()), "BRIDGE_NOT_CONNECTED");
+  assert.equal(code(await f.add()), "BRIDGE_NOT_CONNECTED");
+  assert.equal((await f.receipt("tr_0123456789abcdef")).state, "notFound");
+  assert.equal(await fs.readFile(f.paths.responseFile, "utf8"), "late");
+  await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
+});
+
 test("stopped, stale, unidentified, and old-protocol executors cannot accept commands", async (t) => {
   const f = await fixture(t);
   for (const [token, extra] of [
@@ -243,27 +254,42 @@ test("cancellation while queued leaves the active MCP read and later requests in
 });
 
 test("the queue and pre-dispatch work consume the same deadline as the response", async (t) => {
-  const f = await fixture(t, 350);
+  const f = await fixture(t);
   const ipc = new FileIpcClient(f.config);
-  const pending = runWithIpcRequest(undefined, async () => {
-    await delay(225);
-    return ipc.send("add_track");
-  });
-  await delay(120);
   const active = ipc.send("ping");
   const request = await f.claim();
   assert.equal(request.action, "ping");
+  // Model pre-dispatch work consuming all but 50 ms of the queued request.
+  const now = Date.now;
+  const clock = t.mock.method(Date, "now", () => now() - f.config.timeoutMs + 50);
+  const pending = runWithIpcRequest(undefined, async () => {
+    clock.mock.restore();
+    return ipc.send("add_track");
+  });
   await assert.rejects(pending, { code: "BRIDGE_TIMEOUT" });
   await f.reply(request, {});
   await active;
   await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
 });
 
-test("MCP claimed timeout is uncertain and a correlated late success survives channel reuse", async (t) => {
-  const f = await fixture(t, 250);
-  const write = f.add();
+// Advance the request clock only after the simulated executor owns the file.
+// Real timers remain live for polling and as a watchdog for a stalled test.
+async function claimedTimeout(t: TestContext) {
+  const timeout = 10_000;
+  const f = await fixture(t, timeout);
+  const pending = f.add();
   const request = await f.claim();
-  const failure = await write;
+  const now = Date.now;
+  const clock = t.mock.method(Date, "now", () => now() + timeout);
+  try {
+    return { f, request, failure: await pending };
+  } finally {
+    clock.mock.restore();
+  }
+}
+
+test("MCP claimed timeout is uncertain and a correlated late success survives channel reuse", async (t) => {
+  const { f, request, failure } = await claimedTimeout(t);
   assert.equal(code(failure), "BRIDGE_TIMEOUT");
   assert.equal(failure.traceId, request.traceId);
   assert.equal(failure.phase, "ipcClaimed");
@@ -301,6 +327,24 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
   });
 });
 
+test("support diagnostics correlate late receipts without sharing the request or reply", async (t) => {
+  const { f, request } = await claimedTimeout(t);
+  await f.reply(request, { ...changed, lyrics: "secret", path: f.paths.directory, stack: "traceback" });
+  const report = await f.call("sv_status", {
+    operation: "diagnostics", level: "support", traceId: request.traceId,
+  });
+  const [trace] = (report.observability as Json).traces as Json[];
+  assert.deepEqual(trace?.failure, { code: "BRIDGE_TIMEOUT", phase: "ipcClaimed" });
+  assert.equal((report.receipt as Json).outcome, "changed");
+  assert.equal((report.receipt as Json).traceId, request.traceId);
+  assert.doesNotMatch(JSON.stringify(report), /合成|secret|sv-ipc-|private-project|traceback|sessionToken/u);
+  await f.status("B");
+  const moved = await f.call("sv_status", {
+    operation: "diagnostics", level: "support", traceId: request.traceId,
+  });
+  assert.equal(moved.receipt, undefined);
+});
+
 test("late receipts preserve the scope of Retake verification and evidence of incomplete writes", async (t) => {
   const f = await fixture(t);
   const ipc = new FileIpcClient(f.config);
@@ -330,10 +374,8 @@ test("late receipts preserve the scope of Retake verification and evidence of in
 });
 
 test("receipt lookup can recover a late no-op without consuming the response file", async (t) => {
-  const f = await fixture(t, 220);
-  const pending = f.add();
-  const request = await f.claim();
-  await pending;
+  const { f, request, failure } = await claimedTimeout(t);
+  assert.equal(code(failure), "BRIDGE_TIMEOUT");
   await f.reply(request, {
     verified: true,
     changedCount: 0,

@@ -4,7 +4,7 @@ import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BridgeError, BridgeTimeoutError } from "../errors.js";
-import { readWaveWindow } from "./wave.js";
+import { verifyWaveWindow } from "./wave.js";
 
 export interface RenderTarget {
   folder: string;
@@ -155,16 +155,17 @@ async function verify(
   filePath: string,
   start: number,
   end: number,
+  check: () => void,
 ): Promise<RenderFile | BridgeError> {
   try {
-    const { fileFingerprint, sampleRate, totalFrames, pcm, bitsPerSample } =
-      await readWaveWindow(filePath, start, end);
+    const { fileFingerprint, sampleRate, totalFrames, channels, bitsPerSample } =
+      await verifyWaveWindow(filePath, start, end, check);
     return {
       filePath,
       fileFingerprint,
       sampleRate,
       totalFrames,
-      channels: pcm.length,
+      channels,
       bitsPerSample,
     };
   } catch (error) {
@@ -260,7 +261,12 @@ export async function waitForRender(
           ) {
             await observe(stem, true);
             check();
-            stem.result = await verify(stem.filePath, startSeconds, endSeconds);
+            stem.result = await verify(
+              stem.filePath,
+              startSeconds,
+              endSeconds,
+              check,
+            );
           }
           if (stem.result instanceof BridgeError) break;
           files.push(stem.result);
