@@ -1,0 +1,9 @@
+{
+  "label": "Cursor",
+  "config": ".cursor/mcp.json",
+  "format": "json",
+  "command": "cursor",
+  "macApp": "Cursor.app",
+  "windowsApp": "cursor/Cursor.exe",
+  "userSettings": "Cursor/User/settings.json"
+}

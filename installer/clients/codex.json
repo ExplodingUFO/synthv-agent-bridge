@@ -1,0 +1,9 @@
+{
+  "label": "Codex",
+  "config": ".codex/config.toml",
+  "format": "toml",
+  "configDirEnv": "CODEX_HOME",
+  "state": ".codex/auth.json",
+  "command": "codex",
+  "macApp": "Codex.app"
+}

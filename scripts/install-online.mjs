@@ -19,6 +19,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverProjectProfiles } from "./project-profiles.mjs";
+import { withHostScripts } from "../installer/host-scripts.mjs";
+import { treeHash } from "../installer/tree.mjs";
 
 const name = "synthv-agent-bridge";
 const source = fileURLToPath(new URL("../", import.meta.url));
@@ -35,9 +37,9 @@ const args = [path.join(current, "dist", "src", "cli.js")];
 const info = (file) => lstatSync(file, { throwIfNoEntry: false });
 
 function setup() {
-  execFileSync(command, [path.join(current, "scripts", "setup.mjs")], {
-    stdio: "inherit",
-  });
+  withHostScripts({ root, current, command }, () =>
+    execFileSync(command, [path.join(current, "scripts", "setup.mjs")], { stdio: "inherit" }),
+  );
 }
 
 function activate(bundle, version, checksum) {
@@ -52,6 +54,8 @@ function activate(bundle, version, checksum) {
     throw new Error("The package does not match the selected release.");
   }
   const marker = ".online-install.json";
+  const tools = path.join(source, "installer");
+  const manager = treeHash(tools);
   const existing = info(current);
   if (existing) {
     const receipt = path.join(current, marker);
@@ -61,7 +65,7 @@ function activate(bundle, version, checksum) {
       );
     }
     const installed = JSON.parse(readFileSync(receipt, "utf8"));
-    if (installed.checksum === checksum) return setup();
+    if (installed.checksum === checksum && installed.manager === manager) return setup();
   }
 
   // Keep the previous version runnable until Setup has checked the new build.
@@ -70,11 +74,20 @@ function activate(bundle, version, checksum) {
   const backup = existing ? path.join(root, "previous-" + randomUUID()) : null;
   try {
     cpSync(bundle, stage, { recursive: true, force: false, errorOnExist: true });
-    writeFileSync(path.join(stage, marker), JSON.stringify({ version, checksum }), { flag: "wx" });
+    cpSync(tools, path.join(stage, "installer"), { recursive: true });
     if (backup) renameSync(current, backup);
     try {
       renameSync(stage, current);
       setup();
+      const contents = treeHash(current);
+      writeFileSync(
+        path.join(current, marker),
+        JSON.stringify({ version, checksum, manager, contents }),
+        {
+          flag: "wx",
+          mode: 0o600,
+        },
+      );
     } catch (error) {
       if (info(current)) renameSync(current, stage);
       if (backup) renameSync(backup, current);
@@ -156,13 +169,15 @@ function configure(project, id) {
 }
 
 async function main() {
-  const profiles = await discoverProjectProfiles(source, name);
-  const project = projectDirectory();
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!info(root).isDirectory()) throw new Error("Expected a local installation directory.");
   const lock = path.join(root, ".install-lock");
   mkdirSync(lock);
   try {
     activate(...process.argv.slice(2));
+    if (process.env.SYNTHV_AGENT_SKIP_PROJECT === "1") return;
+    const profiles = await discoverProjectProfiles(source, name);
+    const project = projectDirectory();
     for (const { id, launches } of profiles) {
       if (!launches) continue;
       try {

@@ -7,8 +7,21 @@ This project controls a local Synthesizer V Studio session and can modify the op
 The one-line installers fetch the installer code and project profiles from this
 repository's main branch. They verify the platform archive against the SHA-256
 list from the latest GitHub Release before extracting it. You can also use a
-specific release's offline package. Setup runs with your user account and writes
-project settings locally. Existing same-name MCP entries stay in place.
+specific release's offline package. Setup runs with your user account. Build,
+Setup and Doctor leave global client settings alone.
+
+The separate `connect` command registers the local stdio server for the current
+user after Setup exits. Client locations are declared in [installer/clients](installer/clients).
+Existing same-name entries stay in place. The connector saves the original file
+before editing and checks for concurrent changes before replacing it. Backups
+may contain account details and credentials. Keep the printed backup directory
+private. Backups stay on the machine after disconnection and uninstall.
+
+`disconnect` removes only entries recorded by the connector. If other settings
+have changed, it edits the live file instead of restoring the entire backup.
+Modified registrations are preserved for review. `uninstall` also restores or
+removes managed SynthV scripts and retires the installation. A changed
+application directory is saved next to the backups.
 
 ## Defaults
 

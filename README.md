@@ -8,26 +8,53 @@ Connect your AI assistant to **Synthesizer V Studio 2 Pro** through MCP. Work wi
 
 > “Compare this phrase with my reference vocal. Find where the pitch drifts, try a correction on the selected notes, then render again and show me the difference.”
 
-## Install or upgrade in one command
+## Install and connect in one command
 
-Open Synthesizer V Studio 2 Pro 2.1.2 or later once. The installer detects your OS and CPU, downloads the latest stable release, checks SHA-256, installs the scripts and configures a local MCP project. To upgrade, disconnect the MCP client and run the same command again.
+Open Synthesizer V Studio 2 Pro 2.1.2 or later once. The command picks the native package, verifies SHA-256 and runs Setup. It then registers the MCP server across projects for each detected **Codex, Claude Code and Cursor** installation.
 
 **macOS and Linux**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh
 ```
 
 **Windows PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1 | iex
 ```
 
 1. In SynthV choose **Scripts → Rescan**, then **SynthV Agent Bridge → Start SynthV Agent Bridge**.
-2. Open the `SynthV Agent Bridge` folder in your home directory with an MCP client that supports project profiles. Ask the assistant to run `sv_status` and check that both `connected` and `fresh` are `true`.
+2. Restart your clients and enable the server if prompted. Ask the assistant to run `sv_status` and check that both `connected` and `fresh` are `true`.
 
-To use an existing project, set `SYNTHV_AGENT_PROJECT` to its directory first. The installer keeps any existing server with the same name. Set `SYNTHV_SCRIPTS_DIR` for a custom SynthV scripts folder.
+The connector saves a local backup before each profile change and prints its path. Existing servers with the same name stay in place. Run the command again after installing another client.
+
+<details>
+<summary>Upgrades, disconnection, uninstall and project-only setup</summary>
+
+Close active MCP connections first. These commands uninstall managed registrations, application files and scripts. Backups and user edits are preserved.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.sh | sh -s -- uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/installer/connect.ps1))) uninstall
+```
+
+Replace the final `uninstall` with `status` to inspect registrations, `disconnect` to remove only managed entries, or `upgrade` to update and reconnect. Find backups under `synthv-agent-bridge/backups` in your user data directory.
+
+For project-only setup, set `SYNTHV_AGENT_PROJECT` to your project directory and use the command below. The default project is `SynthV Agent Bridge` in your home directory. Set `SYNTHV_SCRIPTS_DIR` for a custom SynthV scripts folder.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+```
+
+</details>
 
 ## Offline packages for v0.5.0
 
