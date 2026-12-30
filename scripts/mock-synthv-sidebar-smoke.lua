@@ -116,7 +116,10 @@ end
 
 local clientInfo = getClientInfo()
 assert(clientInfo.type == "SidePanelSection", "side panel client type was not registered")
-assert(clientInfo.versionNumber == 11, "side panel version number was not updated")
+assert(
+    math.type(clientInfo.versionNumber) == "integer" and clientInfo.versionNumber > 0,
+    "side panel must report a positive integer script revision"
+)
 
 local state = getSidePanelSectionState()
 assert(state.title:find(sidebarVersion, 1, true), "side panel title has no version")

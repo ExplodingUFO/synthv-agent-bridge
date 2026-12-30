@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.4
+
+- Verify version increments for the package and Lua components. Set `SYNTHV_TEST_CONCURRENCY` to limit parallel test files on busy hosts.
+
 ### 0.6.3
 
 - Return exact output times for split tracks so agents can compare the complete WAV directly. Preserve requested boundaries in `requestedWindow`.

@@ -17,7 +17,9 @@ if (compiled.length === 0) {
   process.exitCode = 1;
 } else {
   const testFiles = [...compiled, ...await testsIn(path.resolve("tests"), ".test.mjs")];
-  const result = spawnSync(process.execPath, ["--test", ...testFiles], {
+  const workers = process.env.SYNTHV_TEST_CONCURRENCY;
+  const concurrency = workers ? ["--test-concurrency=" + workers] : [];
+  const result = spawnSync(process.execPath, ["--test", ...concurrency, ...testFiles], {
     stdio: "inherit",
   });
   if (result.error) {
