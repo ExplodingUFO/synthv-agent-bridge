@@ -120,6 +120,8 @@ The Bridge maps notes to WAV frames, estimates voicing, frication and releases, 
 
 Compare two singers’ phrasing independently of overall pitch and gain. Set spectral drift limits against the original dry take, then let the tuning loop render and verify candidates. An optional local singing model adds phone-level timing estimates. [Local alignment and timbre protection](docs/actions.md#local-alignment-and-timbre-protection)
 
+Source builds include [joint Voice trials](docs/actions.md#joint-voice-trials), [phone onset calibration](docs/actions.md#calibrate-phone-onsets) and [guided lead separation](docs/actions.md#estimate-the-lead-in-a-vocal-stack).
+
 ## MCP interface
 
 Six tools expose 80 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.

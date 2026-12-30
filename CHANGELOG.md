@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.2
+
+- Export guided lead estimates and complementary residuals with signal coverage and recombination checks.
+
 ### 0.6.1
 
 - Calibrate HFA onsets with verified anchors, leave-one-out evaluation and local acoustic checks.

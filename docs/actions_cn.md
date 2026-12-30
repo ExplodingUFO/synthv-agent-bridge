@@ -318,3 +318,7 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 ### 校准音素起点
 
 先调用 `analyze_sung_diction`。为同一片段的 `forcedAlignment.calibration` 提供首次结果中的 `sourceFingerprint`、`timelineFingerprint`、`startFrame`、`endFrameExclusive`、`channel`、`modelFingerprint` 和 `vocabularyFingerprint`。人工标注使用 `provenance: "human"`。按时间提交 3–32 个 `anchors`，每个包含 `noteIndex`、`phonemeIndex`、`symbol`、`modelPhone`、原预测帧 `expectedOnsetFileFrame` 和人工起点帧 `onsetFileFrame`。文件帧从零开始。原预测保留，另见 `calibratedOnset` 与留一验证 `leaveOneOut`。受控实验使用 `controlledTest`，不计作人工标注。
+
+### 提取主声部候选
+
+给 `sv_command export_listening_test` 设置 `mode: "separateLead"`，传入叠唱人声 `mixture`、同时间轴的单声部引导干声 `guide`、起止秒数、`outputDirectory` 和 `rightsConfirmed: true`。两个输入都需要绝对路径及 `expectedFileFingerprint`。先预览，再执行以导出 `lead` 和 `residual`。两者共用安全增益，合并可还原衰减后的混音。查看 `coverage` 和 `recombined`。同音叠唱、齿音和偏离中央的主唱可能串入另一轨。引导干声影响筛选结果，用它回测时保持 `referenceKind: "layered"`，只用于复核。

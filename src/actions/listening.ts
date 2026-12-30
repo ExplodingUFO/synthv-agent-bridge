@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ActionDependencies } from "./index.js";
 import { BridgeProtocolError } from "../errors.js";
-import { exportListeningTest } from "../audio/listening.js";
+import { exportLeadSeparation, exportListeningTest } from "../audio/listening.js";
 import { compareVocalLayers } from "../audio/layers.js";
 import {
   audioWindow,
@@ -28,63 +28,78 @@ const listeningSource = waveSource.extend({
     ),
 });
 
+const exportWindow = {
+  ...audioWindow,
+  outputDirectory: z
+    .string()
+    .min(1)
+    .describe(
+      "Existing absolute local directory without symlinks. Each run uses a new random prefix.",
+    ),
+  peakCeilingDbtp: z
+    .number()
+    .min(-24)
+    .max(-1)
+    .default(-1)
+    .describe("Maximum estimated true peak of each output in dBTP."),
+};
+
+const listeningTest = z.strictObject({
+  ...exportWindow,
+  sources: z
+    .array(listeningSource)
+    .min(2)
+    .max(3)
+    .describe(
+      "Baseline first, then one or two variants. Pin each full file fingerprint.",
+    ),
+  phrase: z
+    .strictObject(timelineWindow)
+    .optional()
+    .describe(
+      "Enclosing gain reference on the same timeline. Required for clips under 400 ms. Only the selected clip is exported.",
+    ),
+  blind: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Randomize the listening order. Open the separate reveal JSON only after listening.",
+    ),
+  fadeMs: z
+    .number()
+    .min(0.5)
+    .max(20)
+    .default(5)
+    .describe(
+      "Raised-cosine fade at both edges, shortened for very short clips.",
+    ),
+  targetLufs: z
+    .number()
+    .min(-60)
+    .max(0)
+    .optional()
+    .describe(
+      "Defaults to the quietest version. All versions share any reduction for peak protection.",
+    ),
+});
+
+const separation = z.strictObject({
+  ...exportWindow,
+  mode: z.literal("separateLead"),
+  mixture: waveSource.describe("Layered mono or stereo WAV to split."),
+  guide: waveSource.describe(
+    "Synchronous dry solo WAV for pitch evidence only. Both files must span the selection.",
+  ),
+});
+
 export function registerListening({ actions }: ActionDependencies) {
   actions.define(
     "export_listening_test",
     {
-      title: "Export a loudness-matched listening test",
+      title: "Export a listening test or guided lead estimate",
       description:
-        "Save 2–3 pinned local WAV versions on one timeline as faded 24-bit copies. Returns measured loudness, estimated true peaks and relative file names. Use preview first. No overwrite, playback, rendering or project edits.",
-      inputSchema: z.strictObject({
-        ...audioWindow,
-        sources: z
-          .array(listeningSource)
-          .min(2)
-          .max(3)
-          .describe(
-            "Baseline first, then one or two variants. Pin each full file fingerprint.",
-          ),
-        outputDirectory: z
-          .string()
-          .min(1)
-          .describe(
-            "Existing absolute local directory without symlinks. Each run uses a new random prefix.",
-          ),
-        phrase: z
-          .strictObject(timelineWindow)
-          .optional()
-          .describe(
-            "Enclosing gain reference on the same timeline. Required for clips under 400 ms. Only the selected clip is exported.",
-          ),
-        blind: z
-          .boolean()
-          .default(false)
-          .describe(
-            "Randomize the listening order. Open the separate reveal JSON only after listening.",
-          ),
-        fadeMs: z
-          .number()
-          .min(0.5)
-          .max(20)
-          .default(5)
-          .describe(
-            "Raised-cosine fade at both edges, shortened for very short clips.",
-          ),
-        targetLufs: z
-          .number()
-          .min(-60)
-          .max(0)
-          .optional()
-          .describe(
-            "Defaults to the quietest version. All versions share any reduction for peak protection.",
-          ),
-        peakCeilingDbtp: z
-          .number()
-          .min(-24)
-          .max(-1)
-          .default(-1)
-          .describe("Maximum estimated true peak of each output in dBTP."),
-      }),
+        "Preview first. Match 2–3 pinned WAV versions as faded 24-bit copies, or use mode separateLead with mixture and guide for complementary lead and residual estimates. Review coverage and leakage. No overwrite, playback, rendering or project edits.",
+      inputSchema: z.union([listeningTest, separation]),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -97,6 +112,7 @@ export function registerListening({ actions }: ActionDependencies) {
         throw new BridgeProtocolError(
           "File command requires an explicit execution mode.",
         );
+      if ("mode" in input) return exportLeadSeparation(input, options);
       return exportListeningTest(input, options);
     },
   );

@@ -337,3 +337,7 @@ Preview with `npm run tune -- --config <file>`. To change multiple Voice paramet
 ### Calibrate phone onsets
 
 Run `analyze_sung_diction` first. For the same window, copy `sourceFingerprint`, `timelineFingerprint`, `startFrame`, `endFrameExclusive`, `channel`, `modelFingerprint` and `vocabularyFingerprint` into `forcedAlignment.calibration`. For independent labels use `provenance: "human"` and 3–32 chronological `anchors`. Each anchor supplies `noteIndex`, `phonemeIndex`, `symbol`, `modelPhone`, the predicted `expectedOnsetFileFrame` and the labelled `onsetFileFrame`. File frames are zero-based. Compare the original with `calibratedOnset` and inspect `leaveOneOut`. Use `controlledTest` for simulated labels.
+
+### Estimate the lead in a vocal stack
+
+Use `sv_command export_listening_test` with `mode: "separateLead"`, a layered `mixture`, a synchronized solo `guide`, the timeline window, `outputDirectory` and `rightsConfirmed: true`. Pin both absolute file paths with `expectedFileFingerprint`. Preview before writing the complementary `lead` and `residual` tracks. They share a peak-safe gain. Inspect `coverage` and `recombined`. Shared pitches, unvoiced sounds and off-center vocals can leak across tracks. The guide affects selection. Keep comparisons to that guide under review with `referenceKind: "layered"`.
