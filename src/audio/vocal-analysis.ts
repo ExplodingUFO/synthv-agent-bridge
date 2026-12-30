@@ -1,5 +1,6 @@
 import { BridgeError } from "../errors.js";
-import { readWaveWindow } from "./wave.js";
+import { readMappedWave, type readWaveWindow } from "./wave.js";
+import type { profileTimbre } from "./timbre.js";
 import { trackVocalPitch } from "./pitch.js";
 import { measureModulation } from "./modulation.js";
 import {
@@ -59,7 +60,11 @@ type Wave = Awaited<ReturnType<typeof readWaveWindow>>;
 
 // One entry per comparison side. Keep only features, never the waveform or a path.
 export interface VocalFeatureCache {
-  entry?: { key: string; value: ReturnType<typeof extractFeatures> };
+  entry?: {
+    key: string;
+    value: ReturnType<typeof extractFeatures>;
+    timbre?: ReturnType<typeof profileTimbre>;
+  };
 }
 
 async function readAndTrack(
@@ -67,10 +72,9 @@ async function readAndTrack(
   options: AnalysisOptions,
   cache?: VocalFeatureCache,
 ) {
-  const wave = await readWaveWindow(
+  const wave = await readMappedWave(
     clip.filePath,
-    clip.startSeconds - clip.fileStartSeconds,
-    clip.endSeconds - clip.fileStartSeconds,
+    () => clip,
     clip.expectedFileFingerprint,
   );
   if (
@@ -130,6 +134,30 @@ export async function analyzeVocalClip(
 ) {
   const { frames, descriptor } = await readAndTrack(clip, options, cache);
   return { frames, descriptor };
+}
+
+/** Populate the optional spectral profile on the same verified window. */
+export async function analyzeTimbreClip(
+  clip: VocalClip,
+  options: AnalysisOptions,
+  cache: VocalFeatureCache,
+) {
+  const { wave, frames, descriptor } = await readAndTrack(clip, options, cache);
+  const entry = cache.entry;
+  const reusable = entry?.value.frames === frames ? entry : undefined;
+  let timbre = reusable?.timbre;
+  if (!timbre) {
+    const { maxTimbreHopMs, profileTimbre } = await import("./timbre.js");
+    // Keep the requested clock for pitch, modulation and alignment.
+    const hopMs = Math.min(options.hopMs, maxTimbreHopMs);
+    const timbreFrames =
+      hopMs === options.hopMs
+        ? frames
+        : trackVocalPitch(wave.pcm, wave.sampleRate, { ...options, hopMs });
+    timbre = profileTimbre(wave.pcm, wave.sampleRate, timbreFrames, hopMs);
+    if (reusable) reusable.timbre = timbre;
+  }
+  return { frames, descriptor, timbre };
 }
 
 export async function measureRender(clip: VocalClip, options: AnalysisOptions) {

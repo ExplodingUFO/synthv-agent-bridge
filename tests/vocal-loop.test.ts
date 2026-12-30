@@ -345,7 +345,19 @@ for (const afterProbe of [true, false])
         const blocked = !afterProbe || state.renders > 1;
         r.quality.canUseFor.pitch = blocked ? "review" : "yes";
         r.summary.pitchOffsetCents = blocked ? 1200 : 20;
-        return r;
+        return {
+          ...r,
+          rawAndFiltered: {
+            transposeSemitones: null,
+            filtered: {
+              pitchPairs: 5,
+              coverage: 1,
+              pitchOffsetCents: r.summary.pitchOffsetCents,
+              pitchMaeCents: 20,
+              pitchRmseCents: 20,
+            },
+          },
+        };
       };
       const result = await runLoop(config, ambiguous, options);
       assert.ok("reason" in result);
@@ -368,3 +380,184 @@ test("an ambiguous octave does not suppress an independently usable level target
   await runLoop(config, honest, options);
   assert.equal(state.gain, -3);
 });
+
+function protectedFixture() {
+  const f = fixture();
+  f.config.goals[0]!.metric = "exprDynamicsSpanDeltaDb";
+  f.config.timbreGuard = { maxDistanceDb: 1, maxP90Db: 2, minCoverage: 0.7 };
+  const trail: number[] = [];
+  const service =
+    (evidence: (iteration: number) => Record<string, unknown>): Call =>
+    async (tool, input) => {
+      const r = await f.call(tool, input);
+      if (input.action === "render_audio" && !input.preview)
+        return {
+          ...(r as object),
+          files: [
+            {
+              filePath: path.resolve("take" + f.state.renders + ".wav"),
+              fileFingerprint: String(f.state.renders).repeat(64),
+            },
+          ],
+        };
+      if (input.action !== "compare_vocal_performance") return r;
+      const args = input.args as Record<string, unknown>;
+      assert.equal(args.expression, true);
+      const original = args.timbreBaseline as Record<string, unknown>;
+      assert.equal(original.expectedFileFingerprint, "1".repeat(64));
+      assert.equal(original.filePath, path.resolve("take1.wav"));
+      trail.push(f.state.gain);
+      return {
+        ...(r as object),
+        expression: {
+          metrics: { exprDynamicsSpanDeltaDb: f.state.gain + 3 },
+          coverage: {
+            pitchPairs: 5,
+            pitchFraction: 1,
+            dynamicsPairs: 5,
+            dynamicsFraction: 1,
+            voicedPairs: 5,
+            voicedFraction: 1,
+          },
+        },
+        timbre: {
+          baselineFingerprint: "1".repeat(64),
+          distanceDb: 0.4,
+          p90Db: 0.7,
+          reliable: true,
+          reasons: [],
+          coverage: 0.9,
+          ...evidence(f.state.renders),
+        },
+      };
+    };
+  return { ...f, service, trail };
+}
+test("expression optimization uses the original candidate's fingerprint for every trial", async () => {
+  const { config, options, service, state, trail } = protectedFixture();
+  const result = await runLoop(
+    config,
+    service(() => ({})),
+    options,
+  );
+  assert.ok("trials" in result);
+  assert.equal(result.reason, "converged");
+  assert.equal(state.gain, -3);
+  assert.deepEqual(trail, [0, -1, -3]);
+});
+for (const [reason, evidence] of Object.entries({
+  "high mean": { distanceDb: 1.1 },
+  "local drift": { p90Db: 3 },
+  "low coverage": { coverage: 0.6 },
+  indeterminate: { distanceDb: null, reliable: false },
+})) {
+  test("reject an otherwise improved probe for " + reason, async () => {
+    const { config, options, service, state } = protectedFixture();
+    const result = await runLoop(
+      config,
+      service((i) => (i === 2 ? evidence : {})),
+      options,
+    );
+    assert.ok("trials" in result);
+    assert.equal(result.reason, "timbreReview");
+    assert.deepEqual(state.writes, [-1, 0]);
+    assert.equal(result.trials[1]!.metrics.exprDynamicsSpanDeltaDb, null);
+  });
+}
+test("a protected winner must pass its new rendering after drifting past the best trial", async () => {
+  const { config, options, service, state } = protectedFixture();
+  await assert.rejects(
+    runLoop(
+      config,
+      service((i) => (i >= 3 ? { p90Db: 10 } : {})),
+      options,
+    ),
+    /did not reproduce/,
+  );
+  assert.deepEqual(state.writes, [-1, -3, -1, 0]);
+});
+test("a different baseline on a probe fails closed and restores the known control", async () => {
+  const { config, options, service, state } = protectedFixture();
+  await assert.rejects(
+    runLoop(
+      config,
+      service((i) => (i > 1 ? { baselineFingerprint: "9".repeat(64) } : {})),
+      options,
+    ),
+    /original singer evidence/,
+  );
+  assert.deepEqual(state.writes, [-1, 0]);
+});
+
+test("intentional octaves use the filtered transposed residual instead of the raw 1200 cents", async () => {
+  const { config, options, call, state } = fixture();
+  config.transposeSemitones = 12;
+  config.goals = [
+    { metric: "pitchOffsetCents", target: 0, tolerance: 1, weight: 1 },
+  ];
+  const result = await runLoop(
+    config,
+    async (tool, input) => {
+      const r = await call(tool, input);
+      if (input.action !== "compare_vocal_performance") return r;
+      assert.equal(
+        (input.args as Record<string, unknown>).transposeSemitones,
+        12,
+      );
+      const base = r as { summary: Record<string, unknown> };
+      return {
+        ...base,
+        summary: { ...base.summary, pitchOffsetCents: 1200.01 },
+        rawAndFiltered: {
+          transposeSemitones: 12,
+          filtered: {
+            pitchPairs: 5,
+            coverage: 1,
+            pitchOffsetCents: 0.01,
+            pitchMaeCents: 0.01,
+            pitchRmseCents: 0.01,
+          },
+        },
+      };
+    },
+    options,
+  );
+  assert.ok("trials" in result);
+  assert.equal(result.reason, "converged");
+  assert.deepEqual(state.writes, []);
+});
+for (const at of [1, 2, 4]) {
+  test(
+    "a full raw pitch grid cannot replace missing expression evidence at render " +
+      at,
+    async () => {
+      const { config, options, service, state } = protectedFixture();
+      const call = service((i) => (i === 3 ? { distanceDb: 5 } : {}));
+      const invoke: Call = async (tool, input) => {
+        const result = await call(tool, input);
+        if (
+          input.action === "compare_vocal_performance" &&
+          state.renders === at
+        ) {
+          const { coverage } = (
+            result as { expression: { coverage: Record<string, number> } }
+          ).expression;
+          coverage.dynamicsPairs = 2;
+          coverage.dynamicsFraction = 0.4;
+        }
+        return result;
+      };
+      const run = runLoop(config, invoke, options);
+      if (at === 4) await assert.rejects(run, /did not reproduce/);
+      else {
+        const r = await run;
+        assert.ok("reason" in r);
+        assert.equal(
+          r.reason,
+          at === 1 ? "noSupportedData" : "referenceReview",
+        );
+      }
+      assert.equal(state.gain, 0);
+    },
+  );
+}
