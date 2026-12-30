@@ -2,6 +2,14 @@
 
 This project controls a local Synthesizer V Studio session and can modify the open project. Treat every connected MCP host as trusted.
 
+## Installation
+
+The one-line installers fetch the installer code and project profiles from this
+repository's main branch. They verify the platform archive against the SHA-256
+list from the latest GitHub Release before extracting it. You can also use a
+specific release's offline package. Setup runs with your user account and writes
+project settings locally. Existing same-name MCP entries stay in place.
+
 ## Defaults
 
 - The MCP transport is local stdio.

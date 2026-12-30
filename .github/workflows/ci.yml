@@ -130,6 +130,9 @@ jobs:
           for file in output/release/*-"$arch".{tar.gz,zip}; do
             if [[ -f "$file" ]]; then
               node scripts/test-release.mjs "$file"
+              if [[ -z "$REBUILD_TAG" || -f scripts/test-online-install.mjs ]]; then
+                node scripts/test-online-install.mjs "$file"
+              fi
               exit 0
             fi
           done

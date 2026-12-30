@@ -8,7 +8,28 @@ Connect your AI assistant to **Synthesizer V Studio 2 Pro** through MCP. Work wi
 
 > “Compare this phrase with my reference vocal. Find where the pitch drifts, try a correction on the selected notes, then render again and show me the difference.”
 
-## Download v0.5.0
+## Install or upgrade in one command
+
+Open Synthesizer V Studio 2 Pro 2.1.2 or later once. The installer detects your OS and CPU, downloads the latest stable release, checks SHA-256, installs the scripts and configures a local MCP project. To upgrade, disconnect the MCP client and run the same command again.
+
+**macOS and Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+```
+
+1. In SynthV choose **Scripts → Rescan**, then **SynthV Agent Bridge → Start SynthV Agent Bridge**.
+2. Open the `SynthV Agent Bridge` folder in your home directory with an MCP client that supports project profiles. Ask the assistant to run `sv_status` and check that both `connected` and `fresh` are `true`.
+
+To use an existing project, set `SYNTHV_AGENT_PROJECT` to its directory first. The installer keeps any existing server with the same name. Set `SYNTHV_SCRIPTS_DIR` for a custom SynthV scripts folder.
+
+## Offline packages for v0.5.0
 
 Pick the package for your computer. Each includes Node.js, the MCP server, the SynthV scripts and the installer. Setup runs offline.
 
@@ -20,9 +41,8 @@ Pick the package for your computer. Each includes Node.js, the MCP server, the S
 
 [Release notes](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0) · [SHA-256 checksums](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/SHA256SUMS.txt) · [Video demo](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
-## Connect your editor
-
-Use Synthesizer V Studio 2 Pro 2.1.2 or later and an MCP client that supports local stdio servers.
+<details>
+<summary>Offline setup and manual MCP configuration</summary>
 
 1. **Install.** Open SynthV once. Extract the whole archive to a permanent, writable folder and run Setup. Keep the folder there. Your MCP client runs the server from it.
 2. **Start the Bridge.** In SynthV choose **Scripts → Rescan**, then **SynthV Agent Bridge → Start SynthV Agent Bridge**. Reopen SynthV to load the optional connection sidebar.
@@ -31,6 +51,8 @@ Use Synthesizer V Studio 2 Pro 2.1.2 or later and an MCP client that supports lo
 For a custom script location, choose **Scripts → Open Scripts Folder** and pass that directory to Setup with `--target`.
 
 **Upgrading** · Close the MCP connection. Extract the new package into a fresh folder, run Setup and reconnect using the new configuration. Setup backs up changed Lua scripts. Rescan and restart the Bridge when prompted.
+
+</details>
 
 ## Work with a performance
 

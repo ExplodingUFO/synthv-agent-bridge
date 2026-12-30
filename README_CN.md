@@ -8,7 +8,28 @@
 
 > “对比选中的乐句和参考人声，找出音高开始偏离的位置。试着微调这些音符，重新渲染后告诉我误差改善了多少。”
 
-## 下载 v0.5.0
+## 一行安装或升级
+
+先打开一次 Synthesizer V Studio 2 Pro 2.1.2 或更高版本。安装器会识别系统和处理器，下载最新正式版，校验 SHA-256，安装脚本并生成项目级 MCP 配置。升级时断开 MCP 连接，再运行同一条命令。
+
+**macOS 和 Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.sh | sh
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/ExplodingUFO/synthv-agent-bridge/main/install.ps1 | iex
+```
+
+1. 在 SynthV 中选择 **脚本 → 重新扫描**，再选择 **SynthV Agent Bridge → Start SynthV Agent Bridge**。
+2. 在支持项目配置的 MCP 客户端中打开主目录下的 `SynthV Agent Bridge` 文件夹。让助手运行 `sv_status`，确认 `connected` 和 `fresh` 均为 `true`。
+
+安装到已有项目时，先将环境变量 `SYNTHV_AGENT_PROJECT` 设为项目目录。安装器会保留已有的同名服务。自定义 SynthV 脚本目录可用 `SYNTHV_SCRIPTS_DIR` 指定。
+
+## 离线安装包 v0.5.0
 
 选择与你的电脑匹配的安装包。每份都包含 Node.js、MCP 服务、SynthV 脚本和离线安装器。
 
@@ -20,9 +41,8 @@
 
 [版本说明](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0) · [SHA-256 校验文件](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/download/v0.5.0/SHA256SUMS.txt) · [视频演示](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
-## 连接编辑器
-
-准备好 Synthesizer V Studio 2 Pro 2.1.2 或更高版本，以及支持本地 stdio 服务的 MCP 客户端。
+<details>
+<summary>离线安装与手动配置 MCP</summary>
 
 1. **安装**　先打开一次 SynthV。将安装包完整解压到一个可写的固定目录，运行安装器。MCP 服务会从这个目录启动，请保留整个文件夹。
 2. **启动 Bridge**　在 SynthV 中选择 **脚本 → 重新扫描**，再选择 **SynthV Agent Bridge → Start SynthV Agent Bridge**。重启编辑器后可使用连接状态侧栏。
@@ -31,6 +51,8 @@
 自定义安装路径时，在 SynthV 中选择 **脚本 → 打开脚本文件夹**，用 `--target` 将该文件夹传给安装器。
 
 **升级**　先断开 MCP 连接，将新版解压到新目录并运行安装器。安装器会备份有变化的 Lua 脚本。按提示重新扫描并启动 Bridge，再用新目录中的配置连接客户端。
+
+</details>
 
 ## 让助手参与调音
 
