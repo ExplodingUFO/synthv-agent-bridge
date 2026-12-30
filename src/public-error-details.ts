@@ -1,3 +1,4 @@
+import { trialCauseCodes, trialStages } from "./diction/trial-progress.js";
 import { isPublicNoteField } from "./public-note-fields.js";
 
 type Details = Record<string, unknown>;
@@ -66,6 +67,15 @@ export function publicErrorDetails(source: unknown): Details | undefined {
   }
   for (const key of COUNTS) {
     if (Number.isSafeInteger(source[key])) result[key] = source[key];
+  }
+  if (trialStages.some(stage => stage === source.stage)) {
+    result.stage = source.stage;
+    if (typeof source.residual === "string" &&
+        ["none", "unknown", "probeNotRestored"].includes(source.residual)) result.residual = source.residual;
+    for (const field of ["cause", "recoveryCause"]) {
+      const code = source[field];
+      if (typeof code === "string" && trialCauseCodes.has(code)) result[field] = code;
+    }
   }
   if (isFailurePhase(source.failurePhase)) result.failurePhase = source.failurePhase;
   for (const key of ["action", "failedAction"]) {

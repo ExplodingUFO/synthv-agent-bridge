@@ -83,6 +83,40 @@ while scheduled and io.read("*l") do scheduled() end
   };
 }
 
+test("default phrase Context supplies exactly the guards for each tuning batch", options, async (t) => {
+  const call = await mockEditor(t, `
+local note = makeNote()
+note:setAttributes({phonemes={{strength=0.6}}})
+group:addNote(note)
+`);
+  const read = (args = {}) => call("sv_query", {
+    action: "get_phrase_context", contextMode: "writeIntent", dense: "never", args,
+  });
+  const tune = (contextId: string, args: Record<string, unknown>, failure = false) =>
+    call("sv_command", {
+      action: "apply_group_tuning", contextId, args: { summary: "test", ...args },
+    }, failure);
+  const voice = { parameters: { tension: 0.25 } };
+  const restricted = await read({ include: ["notes"] });
+  await tune(restricted.contextId, { voice }, true);
+  const single = { noteIndex: 1, changes: { detune: 3 } };
+  const mixed = {
+    noteIndex: 1, changes: { detune: 4 },
+    phonemeChanges: { phonemeAttributes: [{ strength: 0.8 }] },
+  };
+  for (const args of [{ noteEdits: [single] }, { noteEdits: [mixed] }, { voice }]) {
+    const receipt = await tune((await read()).contextId, args);
+    assert.equal(receipt.undoRecords, 1);
+    assert.equal(receipt.verified, true);
+  }
+  assert.equal((await read()).notes[0].detune, 4);
+  const full = await read({ include: ["automation"], automationParameters: ["loudness"] });
+  const invalid = await tune(full.contextId, {
+    automations: [{ parameter: "loudness", clearMode: "all", interpolationMethod: "linear" }],
+  }, true);
+  assert.match(JSON.stringify(invalid), /interpolationMethod/u);
+});
+
 test(
   "phrase Context guards existing controls, notes and automation in a single tuning write",
   options,

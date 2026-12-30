@@ -203,20 +203,34 @@ record(
 );
 
 const bridgeStatus = await readJson(`${prefix}.status.json`);
-const bridgeAgeMs =
-  typeof bridgeStatus?.updatedAtEpochMs === "number"
-    ? Math.max(0, Date.now() - bridgeStatus.updatedAtEpochMs)
+const runtimeConfig = await import(
+  pathToFileURL(path.join(repositoryRoot, "dist", "src", "config.js")).href
+).catch(() => null);
+let statusStaleMs = null;
+try {
+  statusStaleMs = runtimeConfig?.statusTimeout?.() ?? null;
+} catch {
+  record("bridge-config", "error", "SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS must be a positive integer.");
+}
+const heartbeat =
+  statusStaleMs !== null && typeof bridgeStatus?.updatedAtEpochMs === "number"
+    ? runtimeConfig.heartbeatAge(bridgeStatus.updatedAtEpochMs, statusStaleMs)
     : null;
 record(
   "bridge-heartbeat",
-  bridgeStatus?.state === "running" &&
-    fresh(bridgeStatus.updatedAtEpochMs)
+  bridgeStatus?.state === "running" && heartbeat?.fresh
     ? "ok"
     : "warning",
-  bridgeStatus?.state === "running" && bridgeAgeMs !== null
-    ? `Bridge ${bridgeStatus.bridgeVersion ?? "?"} heartbeat age ${bridgeAgeMs} ms.`
+  bridgeStatus?.state === "running" && heartbeat !== null
+    ? `Bridge ${bridgeStatus.bridgeVersion ?? "?"} heartbeat age ${heartbeat.ageMs} ms (limit ${statusStaleMs} ms).`
     : "Bridge is offline. Run Scripts > SynthV Agent Bridge > Start SynthV Agent Bridge.",
-  { ipcDirectory },
+  {
+    ipcDirectory,
+    statusStaleMs,
+    runningVersion: bridgeStatus?.bridgeVersion ?? null,
+    compiledVersion: buildInfo?.BUILD_IDENTITY?.version ?? null,
+    packageVersion: expectedVersion,
+  },
 );
 
 const bridgeProtocolVersions = bridgeStatus?.protocolVersions;

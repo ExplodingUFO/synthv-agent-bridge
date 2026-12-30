@@ -3,7 +3,13 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { BridgeError } from "../errors.js";
+import { IpcBudget } from "../ipc/request-context.js";
 
+// IpcBudget requires a timer even when only inheriting cancellation. Avoid
+// imposing the ordinary IPC timeout on local reads following a long render.
+const MAX_TIMER_MS = 2_147_483_647;
+const BLOCK_BYTES = 256 * 1024;
+const ZERO_BLOCK = Buffer.alloc(BLOCK_BYTES);
 const MAX_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_FRAMES = 2_000_000;
 const MAX_SECONDS = 30;
@@ -29,13 +35,17 @@ interface Format {
   floating: boolean;
 }
 
-interface Slice {
+interface FrameRange {
   format: Format;
-  wav: Buffer;
-  samples: Buffer;
   startFrame: number;
   endFrame: number;
   totalFrames: number;
+}
+
+export interface WaveReadOptions {
+  signal?: AbortSignal;
+  /** Includes time already spent in the current request. */
+  timeoutMs?: number;
 }
 
 interface WindowSelection {
@@ -166,12 +176,11 @@ function parseFormat(bytes: Buffer): Format {
   return { bytes, channels, sampleRate, blockAlign, bitsPerSample, floating };
 }
 
-// Keep the exact format and sample bytes. Source metadata and cue offsets don't describe the slice.
-function makeSlice(
+function resolveRange(
   format: Format,
   dataSize: number,
   window: WindowSelection,
-): Slice {
+): FrameRange {
   const { startSeconds, endSeconds, fileStartSeconds = 0 } = window;
   validateWindow(startSeconds, endSeconds, fileStartSeconds);
   if (!dataSize || dataSize % format.blockAlign) invalidWave();
@@ -196,6 +205,12 @@ function makeSlice(
   )
     invalidWindow();
 
+  return { format, startFrame, endFrame, totalFrames };
+}
+
+// Keep the exact format and sample bytes. Source metadata and cue offsets don't describe the slice.
+function makeSlice({ format, startFrame, endFrame }: FrameRange) {
+  const frames = endFrame - startFrame;
   const size = frames * format.blockAlign;
   const dataHeader = 20 + format.bytes.length + (format.floating ? 12 : 0);
   const wav = Buffer.alloc(dataHeader + 8 + size + (size & 1));
@@ -212,7 +227,7 @@ function makeSlice(
   wav.write("data", dataHeader);
   wav.writeUInt32LE(size, dataHeader + 4);
   const samples = wav.subarray(dataHeader + 8, dataHeader + 8 + size);
-  return { format, wav, samples, startFrame, endFrame, totalFrames };
+  return { wav, samples };
 }
 
 function decode(format: Format, samples: Buffer): Float64Array[] {
@@ -241,8 +256,10 @@ async function scanWave(
   handle: FileHandle,
   fileSize: number,
   select: SelectWindow,
+  check: () => void,
+  mode: "capture" | "verify",
   expectedFingerprint?: string,
-): Promise<WaveWindow> {
+) {
   // All bytes, including skipped chunks and padding, pass through this reader exactly once.
   const hash = createHash("sha256");
   let position = 0;
@@ -250,12 +267,14 @@ async function scanWave(
     if (position + buffer.length > fileSize) invalidWave();
     let filled = 0;
     while (filled < buffer.length) {
+      check();
       const { bytesRead } = await handle.read(
         buffer,
         filled,
         buffer.length - filled,
         position,
       );
+      check();
       if (bytesRead === 0) changed();
       filled += bytesRead;
       position += bytesRead;
@@ -272,30 +291,42 @@ async function scanWave(
   )
     invalidWave();
 
-  const scratch = Buffer.allocUnsafe(256 * 1024);
-  async function readPayload(size: number, audio?: Slice): Promise<void> {
+  const scratch = Buffer.allocUnsafe(BLOCK_BYTES);
+  let slice: ReturnType<typeof makeSlice> | undefined;
+  let hasSignal = false;
+  async function readPayload(size: number, audio?: FrameRange): Promise<void> {
     for (let offset = 0; offset < size; offset += scratch.length) {
       const block = await read(
         scratch.subarray(0, Math.min(size - offset, scratch.length)),
       );
       if (!audio) continue;
-      // The scratch size is a multiple of four, so float samples never straddle blocks.
-      if (audio.format.floating) {
+      const { format, startFrame, endFrame } = audio;
+      const first = startFrame * format.blockAlign;
+      const from = Math.max(first - offset, 0);
+      const to = Math.min(endFrame * format.blockAlign - offset, block.length);
+      // Float samples cannot straddle blocks. Check even outside the selected window.
+      if (format.floating) {
         for (let i = 0; i < block.length; i += 4) {
-          if (!Number.isFinite(block.readFloatLE(i))) invalidWave();
+          // IEEE 754: ignore the sign (including -0) and reject all-ones exponents.
+          const magnitude = block.readUInt32LE(i) & 0x7fff_ffff;
+          if (magnitude >= 0x7f80_0000) invalidWave();
+          if (!slice && magnitude !== 0 && i >= from && i < to)
+            hasSignal = true;
         }
       }
-      const first = audio.startFrame * audio.format.blockAlign;
-      const from = Math.max(first, offset);
-      const to = Math.min(first + audio.samples.length, offset + block.length);
-      if (from < to)
-        block.copy(audio.samples, from - first, from - offset, to - offset);
+      if (from >= to) continue;
+      if (slice) {
+        block.copy(slice.samples, offset + from - first, from, to);
+      } else if (!format.floating && !hasSignal) {
+        // Integer PCM silence is all zero bytes, even across split 24-bit samples.
+        hasSignal = block.compare(ZERO_BLOCK, 0, to - from, from, to) !== 0;
+      }
     }
   }
 
   let format: Format | undefined;
   let factFrames: number | undefined;
-  let slice: Slice | undefined;
+  let range: FrameRange | undefined;
   for (let chunks = 0; position < fileSize; chunks++) {
     if (chunks >= MAX_CHUNKS) invalidWave();
     const chunk = await read(Buffer.alloc(8));
@@ -309,10 +340,11 @@ async function scanWave(
       if (factFrames !== undefined || size !== 4) invalidWave();
       factFrames = (await read(Buffer.alloc(4))).readUInt32LE(0);
     } else if (id === "data") {
-      if (!format || slice) invalidWave();
+      if (!format || range) invalidWave();
       const window = select(format.sampleRate, size / format.blockAlign);
-      slice = makeSlice(format, size, window);
-      await readPayload(size, slice);
+      range = resolveRange(format, size, window);
+      if (mode === "capture") slice = makeSlice(range);
+      await readPayload(size, range);
     } else if (id === "LIST") {
       // A wave list is an alternative segmented audio stream, not metadata.
       if (
@@ -326,7 +358,7 @@ async function scanWave(
     }
     if (size & 1 && (await read(Buffer.alloc(1)))[0] !== 0) invalidWave();
   }
-  if (!slice || (factFrames !== undefined && factFrames !== slice.totalFrames))
+  if (!range || (factFrames !== undefined && factFrames !== range.totalFrames))
     invalidWave();
   const fileFingerprint = hash.digest("hex");
   if (
@@ -334,16 +366,7 @@ async function scanWave(
     fileFingerprint !== expectedFingerprint
   )
     changed();
-  return {
-    pcm: decode(slice.format, slice.samples),
-    wav: slice.wav,
-    fileFingerprint,
-    sampleRate: slice.format.sampleRate,
-    startFrame: slice.startFrame,
-    endFrame: slice.endFrame,
-    totalFrames: slice.totalFrames,
-    bitsPerSample: slice.format.bitsPerSample,
-  };
+  return { range, slice, fileFingerprint, hasSignal };
 }
 
 /** Round both endpoints to nearest frames. The guard is the full source's lowercase SHA-256 hex. */
@@ -352,11 +375,13 @@ export async function readWaveWindow(
   startSeconds: number,
   endSeconds: number,
   expectedFingerprint?: string,
+  options?: WaveReadOptions,
 ): Promise<WaveWindow> {
   return readMappedWave(
     filePath,
     () => ({ startSeconds, endSeconds }),
     expectedFingerprint,
+    options,
   );
 }
 
@@ -383,7 +408,73 @@ export async function readMappedWave(
   filePath: string,
   select: SelectWindow,
   expectedFingerprint?: string,
+  { signal, timeoutMs = MAX_TIMER_MS }: WaveReadOptions = {},
 ): Promise<WaveWindow> {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMER_MS)
+    throw new BridgeError("Invalid WAV timeout.", "INVALID_ARGUMENT");
+  const budget = new IpcBudget(timeoutMs);
+  function check() {
+    budget.check();
+    if (signal?.aborted)
+      throw new BridgeError("WAV read cancelled.", "BRIDGE_CANCELLED");
+  }
+  const { range, slice, fileFingerprint } = await readWaveFile(
+    filePath,
+    select,
+    check,
+    "capture",
+    expectedFingerprint,
+  );
+  check();
+  if (!slice) invalidWave();
+  const { format, startFrame, endFrame, totalFrames } = range;
+  const pcm = decode(format, slice.samples);
+  check();
+  return {
+    pcm,
+    wav: slice.wav,
+    fileFingerprint,
+    sampleRate: format.sampleRate,
+    startFrame,
+    endFrame,
+    totalFrames,
+    bitsPerSample: format.bitsPerSample,
+  };
+}
+
+/** Verify a render using its own cancellation and settle deadline, without a PCM copy. */
+export async function verifyWaveWindow(
+  filePath: string,
+  startSeconds: number,
+  endSeconds: number,
+  check: () => void,
+) {
+  const { range, fileFingerprint, hasSignal } = await readWaveFile(
+    filePath,
+    () => ({ startSeconds, endSeconds }),
+    check,
+    "verify",
+  );
+  check();
+  const { channels, sampleRate, bitsPerSample } = range.format;
+  return {
+    fileFingerprint,
+    sampleRate,
+    totalFrames: range.totalFrames,
+    channels,
+    bitsPerSample,
+    hasSignal,
+  };
+}
+
+async function readWaveFile(
+  filePath: string,
+  select: SelectWindow,
+  check: () => void,
+  mode: "capture" | "verify",
+  expectedFingerprint?: string,
+) {
+  check();
   const source = localPath(filePath);
   if (
     expectedFingerprint !== undefined &&
@@ -411,9 +502,12 @@ export async function readMappedWave(
           handle,
           Number(before.size),
           select,
+          check,
+          mode,
           expectedFingerprint,
         );
       } finally {
+        check();
         // A concurrent rewrite can also surface as a parsing error.
         verifyFile(before, await handle.stat({ bigint: true }));
         verifyFile(before, await regularFile(source).catch(changed));
@@ -422,6 +516,7 @@ export async function readMappedWave(
       await handle.close();
     }
   } catch (error) {
+    check();
     if (error instanceof BridgeError) throw error;
     throw new BridgeError(
       "The local WAV file could not be read.",

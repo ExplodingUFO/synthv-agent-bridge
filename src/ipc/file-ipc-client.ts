@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 
 import type { BridgeConfig } from "../config.js";
-import { PROTOCOL_VERSION } from "../config.js";
+import { heartbeatAge, PROTOCOL_VERSION } from "../config.js";
 import { EXECUTOR_BUILD_ID } from "../build-info.js";
 import {
   BridgeBusyError,
@@ -84,8 +84,10 @@ export class FileIpcClient {
       const raw = await fs.readFile(this.config.paths.statusFile, "utf8");
       const parsedJson: unknown = JSON.parse(raw);
       const status = parseBridgeStatus(parsedJson);
-      const ageMs = Math.max(0, Date.now() - status.updatedAtEpochMs);
-      const fresh = ageMs <= this.config.statusStaleMs;
+      const { ageMs, fresh } = heartbeatAge(
+        status.updatedAtEpochMs,
+        this.config.statusStaleMs,
+      );
       const connected = fresh && status.state === "running";
 
       const base = {

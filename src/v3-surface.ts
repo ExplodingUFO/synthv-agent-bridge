@@ -486,13 +486,27 @@ export function createV3Runtime(
       async () => {
         const result = await invoke();
         const session = verifiedSession(await getSessionToken?.());
-        return minimalWriteResult(
+        // Capture private evidence only for the reserved trial, before
+        // context projection removes the Group UUID. Never project it on
+        // an ordinary command, an unbound target or a preview.
+        const postNoteGuards =
+          reservation !== undefined &&
+          action === "apply_group_tuning" &&
+          result.trackIndex === args.trackIndex &&
+          result.groupIndex === args.groupIndex &&
+          result.groupUuid === args.groupUuid
+            ? result.postNoteGuards
+            : undefined;
+        const receipt = minimalWriteResult(
           action,
           result,
           contexts,
           guardTokens,
           session,
         );
+        if (postNoteGuards !== undefined)
+          receipt.postNoteGuards = postNoteGuards;
+        return receipt;
       },
       reservation,
     );
@@ -553,6 +567,8 @@ export function createV3Runtime(
     const context = contexts.resolve(input.contextId, "writeIntent");
     let reservation: ReturnType<typeof access.reserveWrites> | undefined;
     const trial: import("./diction/trial.js").TrialDriver = {
+      authorization: access.signal,
+      requestSignal: signal,
       verify({ session, host }, scope, writes) {
         if (
           context.sessionToken !== session ||

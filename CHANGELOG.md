@@ -4,6 +4,11 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.6
+
+- Apply note and phoneme edits from default phrase contexts without changing Voice. Protect manual changes during cancellation with verified post-write guards and a separate recovery deadline.
+- Interrupt WAV scans between blocks, skip PCM allocation for validation and share the configured heartbeat threshold with Doctor.
+
 ### 0.6.5
 
 - Validate tool inputs and nested edits before contacting the editor. Report the offending field, action route and trace ID, and flag omitted note columns. Keep raw host exceptions out of public errors.

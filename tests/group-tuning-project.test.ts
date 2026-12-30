@@ -54,6 +54,7 @@ end
 local probe = edit(0.8)
 local preview = call(action, probe..guard..',"_preview":true}')
 assert(preview:find('"wouldChange":true', 1, true) and project.undo == 0)
+assert(not preview:find('"postNoteGuards"', 1, true))
 -- Only the active file changes. The session, Group UUID and note fingerprint still match.
 active = original
 reject(probe, "SYNTHV_SESSION_CHANGED")
@@ -70,7 +71,16 @@ end
 playback:play()
 reject(probe, "TRANSPORT_NOT_STOPPED")
 playback:stop()
-callWrite(action, probe..guard..'}')
+local function guardedWrite(body)
+    local receipt = callWrite(action, body..guard..'}')
+    assert(receipt:find('"postNoteGuards":[{', 1, true))
+    assert(receipt:find('"noteIndex":1', 1, true))
+    local read = call("get_track_notes", '{"trackIndex":1,"groupIndex":1}')
+    local post = extractJsonString(receipt, "fingerprint")
+    assert(post == extractJsonString(read, "fingerprint"))
+    assert(post ~= extractJsonString(body, "fingerprint"))
+end
+guardedWrite(probe)
 assert(note.attrs.phonemes[1].strength == 0.8)
 
 local restore = edit(0.6)
@@ -84,13 +94,13 @@ function playback:getStatus() error(expected) end
 reject(restore, "TRANSPORT_NOT_STOPPED")
 playback.getStatus = getStatus
 playback:stop()
-callWrite(action, restore..guard..'}')
+guardedWrite(restore)
 assert(project.undo == 2 and note.attrs.phonemes[1].strength == 0.6)
 
 -- Omitting the optional guard preserves ordinary tuning behavior.
 playback:play()
 active = ""
-callWrite(action, probe..'}')
+assert(not callWrite(action, probe..'}'):find('"postNoteGuards"', 1, true))
 `,
   });
   assert.equal(result.status, 0, result.stderr + result.stdout);

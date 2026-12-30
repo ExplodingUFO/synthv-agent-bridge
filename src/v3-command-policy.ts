@@ -441,7 +441,7 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
       ...GROUP_CONTENT,
       contextExpansion: {
         groupLocator: true,
-        referenceGuard: true,
+        // expandTuning binds the reference only for Voice edits.
         noteArrayField: "noteEdits",
         sharedGroupContent: true,
       },

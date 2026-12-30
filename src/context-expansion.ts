@@ -228,7 +228,14 @@ function expandTuning(
   args: JsonRecord,
   context: V3ContextEntry | undefined,
 ): void {
-  if (args.voice !== undefined || args.referenceFingerprint !== undefined) {
+  if (args.voice === undefined && args.referenceFingerprint !== undefined) {
+    throw new BridgeError(
+      "referenceFingerprint requires a Voice edit",
+      "INVALID_ARGUMENT",
+      { field: "referenceFingerprint" },
+    );
+  }
+  if (args.voice !== undefined) {
     bindGuard(
       args,
       "referenceFingerprint",

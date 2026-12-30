@@ -1,3 +1,4 @@
+import { trialCauseCodes, type trialStages } from "./trial-progress.js";
 import path from "node:path";
 import { lockState } from "./locks.js";
 import { analyzeSpectrum } from "../audio/spectrum.js";
@@ -5,7 +6,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { withLease } from "../audio/render.js";
 import { BridgeError } from "../errors.js";
-import { runRenderReadback } from "../ipc/request-context.js";
+import { runRenderReadback, runWithIpcRecovery } from "../ipc/request-context.js";
 import type { FileIpcClient } from "../ipc/file-ipc-client.js";
 import type { JsonRecord } from "../records.js";
 import { alignSection, measureSection, readSection } from "./analysis.js";
@@ -21,6 +22,8 @@ import type { DictionPlan } from "./plan.js";
 import type { TrialRequest } from "./contract.js";
 
 export interface TrialDriver {
+  readonly authorization: AbortSignal;
+  readonly requestSignal: AbortSignal;
   verify(live: LivePhrase, scope: number[], writes: number): void;
   edit(
     live: LivePhrase,
@@ -50,10 +53,19 @@ const windowHash = (wave: { pcm: Float64Array[] }) => {
   return hash.digest("hex");
 };
 
+const postNoteGuards = z
+  .array(z.object({
+    noteIndex: z.number().int().positive(),
+    fingerprint: z.string().min(1),
+  }))
+  .min(1)
+  .max(8);
+
 function verifyCandidate(
   original: LivePhrase,
   current: LivePhrase,
-  edits: DictionPlan["baseline"],
+  candidate: DictionPlan["candidates"][number],
+  guards: ReadonlyMap<number, string>,
 ) {
   const { notes: before, ...locked } = original.host;
   const { notes: after, ...now } = current.host;
@@ -62,22 +74,42 @@ function verifyCandidate(
     digest(locked) === digest(now) &&
     before.every((a, i) => {
       const b = after[i]!;
-      const edit = edits.find((e) => e.noteIndex === a.noteIndex);
+      const edit = candidate.noteEdits.find((e) => e.noteIndex === a.noteIndex);
       if (!edit) return digest(a) === digest(b);
-      const { fingerprint: _a, phonemeAttributes: _before, ...other } = a;
-      const { fingerprint: _b, phonemeAttributes: actual, ...currentOther } = b;
+      const {
+        fingerprint: beforeGuard,
+        phonemeAttributes: baseline,
+        ...other
+      } = a;
+      const { fingerprint, phonemeAttributes: actual, ...currentOther } = b;
       const expected = edit.phonemeChanges.phonemeAttributes;
       return (
+        beforeGuard !== fingerprint &&
+        guards.get(a.noteIndex) === fingerprint &&
         digest(other) === digest(currentOther) &&
+        baseline?.length === expected.length &&
         actual?.length === expected.length &&
         expected.every(
           (values, j) =>
+            Object.keys(values).length === Object.keys(baseline[j]!).length &&
             Object.keys(values).length === Object.keys(actual[j]!).length &&
             Object.entries(values).every(([k, v]) => {
               const x = actual[j]![k];
+              if (x === undefined || v === undefined) return false;
+              // The host writes a whole array. Only the explicitly listed
+              // scalar may round, and only under its exact post-write guard.
+              const change = candidate.changes.find(
+                (c) =>
+                  c.noteIndex === a.noteIndex &&
+                  c.phonemeIndex === j + 1 &&
+                  c.field === k,
+              );
+              const initial = baseline[j]![k];
+              if (!change) return x === initial && v === initial;
               return (
-                x !== undefined &&
-                v !== undefined &&
+                change.before === initial &&
+                change.after === v &&
+                x !== initial &&
                 Math.abs(x - v) <= 1e-6 * Math.max(1, Math.abs(v))
               );
             }),
@@ -180,6 +212,66 @@ function differences(
   });
 }
 
+interface TrialProgress {
+  stage: (typeof trialStages)[number];
+  completedFiles: number;
+  interrupted?: { error: unknown };
+}
+
+function errorCode(error: unknown) {
+  return error instanceof BridgeError ? error.code : "TRIAL_FAILED";
+}
+
+function trialCause(error: unknown) {
+  const code = errorCode(error);
+  return trialCauseCodes.has(code) ? code : "TRIAL_FAILED";
+}
+
+function trialFailure(progress: TrialProgress, error: unknown) {
+  const { stage, completedFiles, interrupted } = progress;
+  const restored = stage === "restored" || stage === "baselineFound";
+  const details = error instanceof BridgeError
+    ? error.details as JsonRecord | undefined
+    : undefined;
+  const unknownProbe =
+    !(error instanceof BridgeError) ||
+    error.code === "RESTORE_UNVERIFIED" ||
+    details?.outcomeUnknown ||
+    details?.partialWritePossible ||
+    details?.undoRequired;
+  const uncertain = !restored && (stage !== "probe" || unknownProbe);
+  const cause = interrupted ? interrupted.error : error;
+  const causeDetails = cause instanceof BridgeError
+    ? cause.details as JsonRecord | undefined
+    : undefined;
+  return new BridgeError(
+    uncertain
+      ? "Recovery unverified. Check the receipt and re-read the isolated phrase before editing. Do not undo blindly."
+      : "Audition interrupted.",
+    uncertain ? "RESTORE_UNVERIFIED" : errorCode(cause),
+    {
+      cause: trialCause(cause),
+      ...(interrupted && !restored ? { recoveryCause: trialCause(error) } : {}),
+      stage,
+      restored,
+      completedFiles,
+      partialWritePossible: true,
+      // A later edit may own Undo. Distinguish a verified probe left without
+      // compensation from an ambiguous write or missing final readback.
+      residual: !uncertain
+        ? "none"
+        : stage === "probeConfirmed" || stage === "candidateVerified"
+          ? "probeNotRestored"
+          : "unknown",
+      ...(uncertain ? { outcomeUnknown: true } : { undoRequired: false }),
+      ...(typeof causeDetails?.prefix === "string" &&
+      /^sv[a-f0-9]{1,64}$/u.test(causeDetails.prefix)
+        ? { prefix: causeDetails.prefix }
+        : {}),
+    },
+  );
+}
+
 /** One isolated audition. A probe and its restoration are separate, individually
  * guarded host commands. Never restore over an unconfirmed or superseded edit. */
 export async function runTrial(
@@ -247,6 +339,7 @@ export async function runTrial(
     rightsConfirmed: true,
     timeoutMs: request.timeoutMs,
   };
+  let progress: TrialProgress | undefined;
   const perform = async () => {
     driver.verify(original, plan.summary.writeScope, scope.length ? 4 : 1);
     await assertOriginal();
@@ -342,74 +435,110 @@ export async function runTrial(
       stage: "probe" | "restore",
     ) => {
       const receipt = await driver.edit(live, edits, stage, false);
+      const guards = postNoteGuards.safeParse(receipt.postNoteGuards);
       ensure(
         receipt.verified === true &&
           receipt.undoRecords === 1 &&
-          receipt.outcome === "changed",
+          receipt.outcome === "changed" &&
+          receipt.changedCount === edits.length &&
+          guards.success &&
+          guards.data.length === edits.length &&
+          guards.data.every((g, i) => g.noteIndex === edits[i]!.noteIndex),
         "Missing verified edit receipt.",
         "RESTORE_UNVERIFIED",
       );
+      return new Map(guards.data.map((g) => [g.noteIndex, g.fingerprint]));
     };
-    let restored = false;
-    let applied = false;
-    try {
-      await runRenderReadback(() =>
-        change(original, candidate.noteEdits, "probe"),
+    const checkCaller = () =>
+      ensure(
+        !driver.requestSignal.aborted,
+        "Audition cancelled.",
+        "BRIDGE_CANCELLED",
       );
-      applied = true;
+    checkCaller();
+    const status: TrialProgress = { stage: "probe", completedFiles: 1 };
+    progress = status;
+    const probeGuards = await runRenderReadback(() =>
+      change(original, candidate.noteEdits, "probe"),
+    );
+    status.stage = "probeConfirmed";
+    let candidateId: string | undefined;
+    const checkCandidate = (current: Phrase & { live: LivePhrase }) => {
+      ensure(
+        current.score.blicksPerQuarter === phrase.score.blicksPerQuarter &&
+          digest(current.score.tempos) === digest(phrase.score.tempos),
+        "The trial time axis changed.",
+        "LOCKED_FIELD_CHANGED",
+      );
+      verifyCandidate(original, current.live, candidate, probeGuards);
+    };
+    try {
+      checkCaller();
       const current = await runRenderReadback(read);
-      verifyCandidate(original, current.live, candidate.noteEdits);
+      checkCandidate(current);
+      candidateId = current.stateId;
       await runRenderReadback(() => verifyLock(current.live));
-      try {
-        files.push(await runRenderReadback(exportLead));
-      } finally {
-        const latest = await runRenderReadback(read);
+      status.stage = "candidateVerified";
+      checkCaller();
+      files.push(await runRenderReadback(exportLead));
+      status.completedFiles = files.length;
+    } catch (error) {
+      // A transient interruption before the first snapshot can be recovered
+      // from the host's exact probe guards. Never retry a failed state guard.
+      const code = errorCode(error);
+      const transient = [
+        "BRIDGE_CANCELLED", "BRIDGE_TIMEOUT", "BRIDGE_BUSY", "BRIDGE_UNAVAILABLE",
+      ].includes(code);
+      const conflict = [
+        "SYNTHV_SESSION_CHANGED", "RENDER_TARGET_MISMATCH", "TRANSPORT_NOT_STOPPED",
+        "LOCKED_FIELD_CHANGED", "SOURCE_MISMATCH", "ACCESS_DENIED",
+      ].includes(code);
+      if (conflict || (status.stage === "probeConfirmed" && !transient))
+        throw error;
+      status.interrupted = { error };
+    }
+    const baselineFound = await runWithIpcRecovery(
+      original.session,
+      driver.authorization,
+      10_000,
+      async (budget) => {
+        const latest = await read();
+        budget.check();
+        // Someone else may already have undone the probe. Check the locks
+        // but never manufacture a second write or claim two Undo records.
+        if (latest.stateId === phrase.stateId) {
+          await verifyLock(latest.live);
+          return true;
+        }
+        if (candidateId === undefined) checkCandidate(latest);
+        else
+          ensure(
+            latest.stateId === candidateId,
+            "The candidate was edited. Automatic recovery stopped.",
+            "LOCKED_FIELD_CHANGED",
+          );
+        await verifyLock(latest.live);
+        budget.check();
+        status.stage = "restoreAttempted";
+        const restoredGuards = await change(latest.live, restore, "restore");
+        status.stage = "restoreConfirmed";
         ensure(
-          latest.stateId === current.stateId,
-          "The candidate was edited. Automatic recovery stopped.",
+          restore.every(({ noteIndex }) =>
+            restoredGuards.get(noteIndex) ===
+              original.host.notes.find((n) => n.noteIndex === noteIndex)?.fingerprint,
+          ),
+          "The restored notes did not match the baseline.",
           "LOCKED_FIELD_CHANGED",
         );
-        await runRenderReadback(() => verifyLock(latest.live));
-        await runRenderReadback(() => change(current.live, restore, "restore"));
-        await runRenderReadback(assertOriginal);
-        await runRenderReadback(() => verifyLock(original));
-        restored = true;
-      }
-    } catch (error) {
-      const code = error instanceof BridgeError ? error.code : "TRIAL_FAILED";
-      const details =
-        error instanceof BridgeError
-          ? (error.details as JsonRecord | undefined)
-          : undefined;
-      const uncertain =
-        (applied && !restored) ||
-        (!applied &&
-          (code === "RESTORE_UNVERIFIED" ||
-            !(error instanceof BridgeError) ||
-            !!details?.outcomeUnknown ||
-            !!details?.partialWritePossible ||
-            !!details?.undoRequired));
-      throw new BridgeError(
-        uncertain
-          ? "Recovery unverified. Inspect the isolated project before continuing."
-          : "Audition interrupted.",
-        uncertain ? "RESTORE_UNVERIFIED" : code,
-        {
-          cause: code,
-          restored,
-          partialWritePossible: true,
-          // A later manual edit or a completed restoration can own the top
-          // Undo record. Never instruct a client to undo an unknown write.
-          ...(uncertain ? { outcomeUnknown: true } : { undoRequired: false }),
-          completedFiles: files.length,
-          ...(error instanceof BridgeError &&
-          error.details &&
-          typeof error.details === "object"
-            ? { causeDetails: error.details }
-            : {}),
-        },
-      );
-    }
+        await assertOriginal();
+        await verifyLock(original);
+        return false;
+      },
+    );
+    status.stage = baselineFound ? "baselineFound" : "restored";
+    if (status.interrupted) throw status.interrupted.error;
+    checkCaller();
+    ensure(!baselineFound, "The probe was reverted externally.", "LOCKED_FIELD_CHANGED");
     const test = await load(files[1]!);
     ensure(
       test.wave.sampleRate === base.wave.sampleRate &&
@@ -453,9 +582,10 @@ export async function runTrial(
       unchanged,
       after,
     );
+    checkCaller();
     return {
       ...common,
-      restored,
+      restored: true,
       files,
       undoRecords: 2,
       changedCount: 2,
@@ -479,7 +609,11 @@ export async function runTrial(
       },
     };
   };
-  return preview
-    ? perform()
-    : withLease(client.paths.lockFile + ".diction", perform);
+  if (preview) return perform();
+  try {
+    return await withLease(client.paths.lockFile + ".diction", perform);
+  } catch (error) {
+    if (!progress) throw error;
+    throw trialFailure(progress, error);
+  }
 }

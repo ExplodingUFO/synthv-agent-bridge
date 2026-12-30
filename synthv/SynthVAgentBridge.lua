@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.6.5"
+local BRIDGE_VERSION = "0.6.6"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -11631,7 +11631,7 @@ function handlers.apply_group_tuning(payload)
                 end
             end
         end,
-        verify = function(_state, plan)
+        verify = function(state, plan)
             local _currentProject, _currentTrack, currentTrackIndex,
                 currentReference, currentGroup, currentGroupIndex =
                 resolveGroup(payload)
@@ -11723,10 +11723,27 @@ function handlers.apply_group_tuning(payload)
                 end
             end
 
+            -- Bind an isolated audition to this verified host state before
+            -- yielding to the editor. A plan has at most eight variables.
+            local postNoteGuards
+            if payload.expectedProjectFile ~= nil and #state.preparedNotes > 0
+                and #state.preparedNotes <= 8 then
+                postNoteGuards = json.array()
+                for index, prepared in ipairs(state.preparedNotes) do
+                    local noteIndex = prepared.noteIndex
+                    postNoteGuards[index] = {
+                        noteIndex = noteIndex,
+                        fingerprint = makeNoteFingerprint(
+                            currentGroup:getUUID(), noteIndex, currentGroup:getNote(noteIndex)
+                        )
+                    }
+                end
+            end
             return {
                 trackIndex = currentTrackIndex,
                 groupIndex = currentGroupIndex,
                 groupUuid = currentGroup:getUUID(),
+                postNoteGuards = postNoteGuards,
                 summary = plan.summary,
                 changedCount = plan.changedCount,
                 voiceChanged = plan.voiceEffective,
@@ -13177,7 +13194,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 13,
+        versionNumber = 14,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end
