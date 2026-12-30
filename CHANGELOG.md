@@ -4,6 +4,8 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+- Align sung phones with an optional local HFA v5 model and check its estimates against acoustic releases.
+- Compare singer-relative expression and verify tuning candidates against the original dry take's spectral envelope.
 - Map Group notes to WAV frames and video time, and measure vocal attacks, releases and transitions with uncertainty intervals.
 - Inspect raw and filtered pitch, possible octave conflicts and independent reference suitability for pitch, rhythm, diction and dynamics.
 - Plan joint parameter probes and audition reversible phoneme changes in an isolated project.

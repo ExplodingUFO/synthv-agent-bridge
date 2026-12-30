@@ -38,6 +38,17 @@ export const loopSchema = z
     reference: clipSource,
     referenceKind: z.enum(referenceKinds).default("unknown"),
     matchScope: z.enum(matchScopes).default("unknown"),
+    transposeSemitones: z.number().int().min(-127).max(127).optional(),
+    timbreGuard: z
+      .strictObject({
+        maxDistanceDb: z.number().nonnegative(),
+        maxP90Db: z.number().nonnegative(),
+        minCoverage: z.number().min(0).max(1),
+      })
+      .optional()
+      .describe(
+        "Protect the first candidate render with caller-selected spectral drift limits.",
+      ),
     outputDirectory: absolute,
     suffix: z.string().min(1),
     driver: z.enum(["auto", "native", "desktop"]).default("auto"),

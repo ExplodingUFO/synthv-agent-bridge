@@ -120,7 +120,8 @@ function syllables(phrase: Phrase, section: Section) {
         noteIndices: [n.noteIndex],
         phones: n.phones,
         text: n.lyrics,
-        startSeconds: Math.max(0, start.fileFrame - startFrame) / sampleRate,
+        // Window clipping limits observations, never the original onset clock.
+        startSeconds: (start.fileFrame - startFrame) / sampleRate,
         endSeconds,
         ...(n.pitch === undefined ? {} : { pitch: n.pitch }),
       });
@@ -182,17 +183,25 @@ export function measureSection(
   input: AnalysisRequest,
 ) {
   const targets = syllables(phrase, lead);
+  const selectedChannel = input.forcedAlignment?.channel;
+  if (selectedChannel)
+    ensure(selectedChannel <= lead.wave.pcm.length, "Missing vocal channel.");
+  const channels = selectedChannel
+    ? [lead.wave.pcm[selectedChannel - 1]!]
+    : lead.wave.pcm;
   const {
     items,
+    pitches,
     diagnostics,
     analysis: settings,
-  } = measureDiction(lead.wave.pcm, lead.wave.sampleRate, targets, {
+  } = measureDiction(channels, lead.wave.sampleRate, targets, {
     languageProfile: input.languageProfile,
     hopMs: input.hopMs,
     maxFindings: input.maxFindings,
   });
   return {
     settings,
+    pitches,
     diagnostics,
     items: items.map((entry, i) => {
       const target = targets[i]!;
@@ -229,6 +238,22 @@ export function measureSection(
   };
 }
 
+export async function alignSection(
+  phrase: Phrase,
+  lead: Section,
+  input: AnalysisRequest,
+  measured: ReturnType<typeof measureSection>,
+) {
+  if (!input.forcedAlignment) return;
+  const { forceAlign } = await import("../alignment/align.js");
+  return forceAlign(
+    lead.wave,
+    syllables(phrase, lead),
+    input.forcedAlignment,
+    measured.items.map((item) => item.boundaries.acousticEnd?.rangeMs[1]),
+  );
+}
+
 export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
   const read = (source: MappedSource) =>
     readSection(
@@ -243,6 +268,7 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     ? compareReference(ref, lead, input.reference!)
     : undefined;
   const measured = measureSection(phrase, lead, input);
+  const aligned = await alignSection(phrase, lead, input, measured);
   const selectedMeasures = new Set(
     input.measure?.flatMap(
       (group) =>
@@ -276,6 +302,7 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     );
   const state = {
     phrase,
+    aligned,
     input: {
       ...input,
       lead: {
@@ -304,9 +331,16 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     ref?.manifest,
     input.hopMs,
     input.languageProfile,
+    ...(aligned
+      ? [
+          input.forcedAlignment,
+          aligned.summary.modelFingerprint,
+          aligned.summary.vocabularyFingerprint,
+        ]
+      : []),
   ]);
   const host = phrase.live?.host;
-  const page = measured.items.slice(offset, offset + limit).map((item) => {
+  const page = measured.items.slice(offset, offset + limit).map((item, i) => {
     const {
       measured: values,
       boundaries,
@@ -322,6 +356,7 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     );
     return {
       ...rest,
+      ...(aligned ? { alignedPhones: aligned.words[offset + i]!.phones } : {}),
       measured: displayed,
       ...(input.responseMode === "full"
         ? { anchor, authored, evidence, boundaries }
@@ -386,6 +421,7 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     },
     timebase: "millisecondsFromNoteOnset",
     settings: measured.settings,
+    ...(aligned ? { forcedAlignment: aligned.summary } : {}),
     diagnostics: measured.diagnostics,
     page: {
       offset,

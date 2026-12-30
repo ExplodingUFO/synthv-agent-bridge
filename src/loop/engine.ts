@@ -4,6 +4,7 @@ import type { planIteration } from "../audio/iteration.js";
 import { type LoopConfig, type Call, requireState } from "./contract.js";
 import { bindControl } from "./target.js";
 import { prepareRender, waitForRender } from "../audio/render-files.js";
+import { expressionDimensions } from "../audio/expression.js";
 
 interface LoopOptions {
   apply: boolean;
@@ -18,6 +19,8 @@ interface Trial {
   fileFingerprint: string;
   paired: number;
   needsReview: boolean;
+  timbre?: z.output<typeof timbreEvidence>;
+  timbreBlocked?: boolean;
 }
 const snapshot = z.object({
   connected: z.literal(true),
@@ -48,7 +51,41 @@ const analysis = z.object({
   voicedFrames: z.number(),
 });
 const reliability = z.enum(["yes", "review", "no"]);
+const timbreEvidence = z.object({
+  baselineFingerprint: z.string().length(64),
+  reliable: z.boolean(),
+  distanceDb: z.number().nonnegative().nullable(),
+  p90Db: z.number().nonnegative().nullable(),
+  coverage: z.number().min(0).max(1),
+  reasons: z.array(z.string()),
+});
 const comparison = z.object({
+  rawAndFiltered: z
+    .object({
+      transposeSemitones: z.number().nullable(),
+      filtered: z.object({
+        pitchPairs: z.number().int().nonnegative(),
+        coverage: z.number().nullable(),
+        pitchOffsetCents: z.number().nullable(),
+        pitchMaeCents: z.number().nullable(),
+        pitchRmseCents: z.number().nullable(),
+      }),
+    })
+    .optional(),
+  expression: z
+    .object({
+      metrics: z.record(z.string(), z.number().nullable()),
+      coverage: z.object({
+        pitchPairs: z.number().nonnegative(),
+        pitchFraction: z.number().nullable(),
+        dynamicsPairs: z.number().nonnegative(),
+        dynamicsFraction: z.number().nullable(),
+        voicedPairs: z.number().nonnegative(),
+        voicedFraction: z.number().nullable(),
+      }),
+    })
+    .optional(),
+  timbre: timbreEvidence.optional(),
   quality: z.object({
     canUseFor: z.object({
       pitch: reliability,
@@ -240,6 +277,9 @@ export async function runLoop(
   if (!options.apply)
     return { ...summary, outcome: "preview", projectWrites: 0 };
   const trials: Trial[] = [];
+  const expressionRequested = goals.some(({ metric }) =>
+    Object.hasOwn(expressionDimensions, metric),
+  );
   const objectives = goals.map(({ metric, tolerance, weight }) => ({
     metric,
     tolerance,
@@ -257,7 +297,23 @@ export async function runLoop(
       startSeconds: config.startSeconds,
       endSeconds: config.endSeconds,
     };
-    const { summary: measured, quality } = comparison.parse(
+    const guard = config.timbreGuard;
+    const first = trials[0];
+    const timbreBaseline =
+      guard && first
+        ? {
+            ...candidate,
+            filePath: first.filePath,
+            expectedFileFingerprint: first.fileFingerprint,
+          }
+        : candidate;
+    const {
+      summary: measured,
+      rawAndFiltered,
+      quality,
+      expression,
+      timbre,
+    } = comparison.parse(
       await call("sv_query", {
         action: "compare_vocal_performance",
         args: {
@@ -267,6 +323,11 @@ export async function runLoop(
           pitch: config.pitch,
           alignment: config.alignment,
           quality: true,
+          ...(expressionRequested ? { expression: true } : {}),
+          ...(guard ? { timbreBaseline } : {}),
+          ...(config.transposeSemitones === undefined
+            ? {}
+            : { transposeSemitones: config.transposeSemitones }),
           referenceKind: config.referenceKind,
           matchScope: config.matchScope,
           maxShiftSeconds: config.maxShiftSeconds,
@@ -278,16 +339,51 @@ export async function runLoop(
       (measured.referenceVoicedCoverage ?? 0) >= config.minVoicedCoverage &&
       (measured.candidateVoicedCoverage ?? 0) >= config.minVoicedCoverage;
     const metrics: Record<string, number | null> = Object.create(null);
+    let timbreBlocked = false;
+    if (guard) {
+      requireState(
+        timbre &&
+          timbre.baselineFingerprint === timbreBaseline.expectedFileFingerprint,
+        "Missing or mismatched original singer evidence.",
+      );
+      timbreBlocked =
+        !timbre.reliable ||
+        timbre.coverage < guard.minCoverage ||
+        timbre.distanceDb === null ||
+        timbre.p90Db === null ||
+        timbre.distanceDb > guard.maxDistanceDb ||
+        timbre.p90Db > guard.maxP90Db;
+      if (timbreBlocked) options.emit({ event: "timbreReview", timbre, guard });
+    }
     let needsReview = false;
     for (const { metric, target } of goals) {
-      const observed = measured[metric];
+      const isExpression = Object.hasOwn(expressionDimensions, metric);
+      const residual =
+        metric === "pitchOffsetCents" ||
+        metric === "pitchMaeCents" ||
+        metric === "pitchRmseCents";
+      if (residual)
+        requireState(
+          rawAndFiltered &&
+            rawAndFiltered.transposeSemitones ===
+              (config.transposeSemitones ?? null),
+          "Reliable pitch residuals at the requested transposition are required.",
+        );
+      const source: Record<string, unknown> | undefined = isExpression
+        ? expression?.metrics
+        : residual
+          ? rawAndFiltered?.filtered
+          : measured;
+      const observed = source?.[metric];
       requireState(
-        Object.hasOwn(measured, metric) &&
+        source &&
+          Object.hasOwn(source, metric) &&
           (typeof observed === "number" || observed === null),
         "Select a numeric comparison metric.",
       );
-      const dimension =
-        metric === "rmsDeltaDb" || metric === "dynamicsCorrelation"
+      const dimension = isExpression
+        ? expressionDimensions[metric]!
+        : metric === "rmsDeltaDb" || metric === "dynamicsCorrelation"
           ? "dynamics"
           : metric.toLowerCase().includes("pitch")
             ? "pitch"
@@ -296,9 +392,29 @@ export async function runLoop(
         quality.canUseFor[dimension] === "yes" &&
         (config.target.kind !== "noteDetune" ||
           quality.canUseFor.pitch === "yes");
+      let sufficient = supported;
+      if (isExpression && expression) {
+        const key = dimension === "rhythm" ? "voiced" : dimension;
+        const data = expression.coverage;
+        sufficient =
+          data[`${key}Pairs`] >= config.minPairs &&
+          (data[`${key}Fraction`] ?? 0) >= config.minVoicedCoverage;
+      } else if (residual && rawAndFiltered) {
+        const data = rawAndFiltered.filtered;
+        sufficient =
+          data.pitchPairs >= config.minPairs &&
+          (data.coverage ?? 0) >= config.minVoicedCoverage;
+      }
       metrics[metric] =
-        permitted && supported && observed !== null ? observed - target : null;
-      if (!permitted) {
+        permitted && sufficient && !timbreBlocked && observed !== null
+          ? observed - target
+          : null;
+      // A missing baseline yields noSupportedData. A later loss of support
+      // must stop exploration, even if an earlier trial had a usable score.
+      if (
+        !permitted ||
+        (trials.length > 0 && (!sufficient || observed === null))
+      ) {
         needsReview = true;
         options.emit({
           event: "referenceReview",
@@ -314,6 +430,7 @@ export async function runLoop(
       fileFingerprint: output.fileFingerprint,
       paired: measured.pitchPairCount,
       needsReview,
+      ...(guard && timbre ? { timbre, timbreBlocked } : {}),
     };
   };
   let plan: ReturnType<typeof planIteration>;
@@ -341,6 +458,15 @@ export async function runLoop(
           bestValue: control.baseline,
           converged: false,
         };
+      } else if (trial.timbreBlocked) {
+        // This observation has null scores. Keep only an earlier feasible
+        // winner, then re-render and verify it before retaining any edit.
+        plan = {
+          ...plan,
+          reason: "timbreReview",
+          nextValue: null,
+          converged: false,
+        };
       }
       options.emit({
         event: "trial",
@@ -348,6 +474,7 @@ export async function runLoop(
         value: trial.value,
         metrics: trial.metrics,
         paired: trial.paired,
+        ...(trial.timbre ? { timbre: trial.timbre } : {}),
         score: plan.scores.at(-1),
         reason: plan.reason,
       });
@@ -388,7 +515,10 @@ export async function runLoop(
         }),
       );
       requireState(
-        validation.bestIndex === 2 && (!plan.converged || validation.converged),
+        !confirmation.needsReview &&
+          !confirmation.timbreBlocked &&
+          validation.bestIndex === 2 &&
+          (!plan.converged || validation.converged),
         "The reapplied candidate did not reproduce its improvement.",
       );
     }

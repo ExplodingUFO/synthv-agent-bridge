@@ -8,7 +8,12 @@ import {
 import { z } from "zod";
 import { BridgeError } from "../errors.js";
 import type { ActionDependencies } from "./index.js";
-import { clipSource, rightsConfirmed } from "./audio-contract.js";
+import {
+  clipSource,
+  rightsConfirmed,
+  timelineWindow,
+  waveSource,
+} from "./audio-contract.js";
 
 const annotations = { readOnlyHint: true, openWorldHint: false };
 const band = z.strictObject({
@@ -135,6 +140,7 @@ export function registerVocalAnalysis({
   // Paged comparisons reopen and hash both files. Reuse the second pitch
   // track too when the verified contents, clock, window and settings match.
   const candidateCache: VocalFeatureCache = {};
+  const baselineCache: VocalFeatureCache = {};
   actions.define(
     "detect_vocal_pitch",
     {
@@ -170,6 +176,18 @@ export function registerVocalAnalysis({
       inputSchema: z.strictObject({
         reference: clipSource,
         candidate: clipSource,
+        expression: z
+          .boolean()
+          .optional()
+          .describe(
+            "Compare register- and gain-relative performance features with per-goal reliability. Only metrics can guide optimization. reviewWindows locate local passages for inspection.",
+          ),
+        timbreBaseline: waveSource
+          .extend(timelineWindow)
+          .optional()
+          .describe(
+            "Pinned original dry take of the candidate singer at the same timeline range. Compare spectral drift independently of the reference singer.",
+          ),
         rightsConfirmed,
         pitch,
         page,
@@ -217,26 +235,78 @@ export function registerVocalAnalysis({
       alignment,
       maxShiftSeconds,
       quality,
+      expression,
+      timbreBaseline,
       matchScope,
       referenceKind,
       transposeSemitones,
     }) => {
       validatePitch(options);
-      const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
+      const { analyzeVocalClip, analyzeTimbreClip } = await import(
+        "../audio/vocal-analysis.js"
+      );
+      if (
+        timbreBaseline &&
+        (timbreBaseline.startSeconds !== candidate.startSeconds ||
+          timbreBaseline.endSeconds !== candidate.endSeconds)
+      )
+        throw new BridgeError(
+          "Use identical project windows for the candidate and its timbre baseline.",
+          "INVALID_AUDIO_WINDOW",
+        );
       const a = await analyzeVocalClip(reference, options, cache);
-      const b = await analyzeVocalClip(candidate, options, candidateCache);
-      const compare = quality
-        ? (await import("../audio/reference-quality.js"))
-            .comparePerformancesWithQuality
-        : (await import("../audio/alignment.js")).comparePerformances;
-      const { summary, matches, ...details } = compare(a.frames, b.frames, {
+      const profiled = timbreBaseline
+        ? await analyzeTimbreClip(candidate, options, candidateCache)
+        : undefined;
+      const b =
+        profiled ??
+        (await analyzeVocalClip(candidate, options, candidateCache));
+      const settings = {
         alignment,
         maxShiftSeconds,
         hopMs: options.hopMs,
         matchScope,
         referenceKind,
         transposeSemitones,
-      });
+      };
+      const checked =
+        quality || expression
+          ? (
+              await import("../audio/reference-quality.js")
+            ).comparePerformancesWithQuality(a.frames, b.frames, settings)
+          : undefined;
+      const { summary, matches, ...details } =
+        checked ??
+        (await import("../audio/alignment.js")).comparePerformances(
+          a.frames,
+          b.frames,
+          settings,
+        );
+      const performance =
+        expression && checked
+          ? (await import("../audio/expression.js")).compareExpression(
+              a.frames,
+              b.frames,
+              checked,
+              options,
+            )
+          : undefined;
+      let timbre;
+      if (timbreBaseline && profiled) {
+        const original = await analyzeTimbreClip(
+          timbreBaseline,
+          options,
+          baselineCache,
+        );
+        timbre = {
+          baselineFingerprint: original.descriptor.fileFingerprint,
+          singerIdentity: "unverified",
+          ...(await import("../audio/timbre.js")).compareTimbre(
+            original.timbre,
+            profiled.timbre,
+          ),
+        };
+      }
       return {
         reference: a.descriptor,
         candidate: b.descriptor,
@@ -251,6 +321,8 @@ export function registerVocalAnalysis({
               : null,
         },
         ...details,
+        ...(performance ? { expression: performance } : {}),
+        ...(timbre ? { timbre } : {}),
         matches: detailPage<(typeof matches)[number]>(matches, request),
       };
     },

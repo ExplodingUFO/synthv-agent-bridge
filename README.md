@@ -118,6 +118,8 @@ Select a phrase and provide a lead WAV and an optional reference. Try “Check t
 
 The Bridge maps notes to WAV frames, estimates voicing, frication and releases, and checks pitch, rhythm, diction and dynamics independently. Ambiguous octaves go to review. In an isolated project, audition one phoneme change at a time or test several together. Each trial verifies restoration before you choose what to keep. [Diction and listening](docs/actions.md#diction-and-listening)
 
+Compare two singers’ phrasing independently of overall pitch and gain. Set spectral drift limits against the original dry take, then let the tuning loop render and verify candidates. An optional local singing model adds phone-level timing estimates. [Local alignment and timbre protection](docs/actions.md#local-alignment-and-timbre-protection)
+
 ## MCP interface
 
 Six tools expose 80 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.

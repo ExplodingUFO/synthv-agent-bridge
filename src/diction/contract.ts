@@ -81,6 +81,48 @@ export const timelineRequest = z.strictObject({
   source: mappedSource,
   rightsConfirmed,
 });
+const label = z.string().min(1).max(80);
+const forcedAlignment = z.strictObject({
+  language: z.string().trim().min(1).max(16),
+  channel: index
+    .max(2)
+    .optional()
+    .describe("Select a 1-based channel for stereo input."),
+  aliases: z
+    .record(label, z.union([label, z.array(label).min(1).max(4)]))
+    .refine(
+      (entries) => Object.keys(entries).length <= 256,
+      "Supply at most 256 phone mappings.",
+    )
+    .default({})
+    .describe(
+      "Map source symbols to local vocabulary symbols, without the language prefix.",
+    ),
+  minWinningShare: z
+    .number()
+    .min(0)
+    .max(1)
+    .default(0.5)
+    .describe(
+      "Minimum fraction of assigned frames that rank this phone first across the full vocabulary.",
+    ),
+  maxAnchorShiftMs: z
+    .number()
+    .nonnegative()
+    .max(2000)
+    .default(200)
+    .describe(
+      "Permit phone starts and ends this far outside the note interval.",
+    ),
+  maxBoundaryWidthMs: z
+    .number()
+    .positive()
+    .max(1000)
+    .default(80)
+    .describe(
+      "Abstain when the model onset interval exceeds this many milliseconds.",
+    ),
+});
 export const analysisRequest = z.strictObject({
   ...locator,
   lead: mappedSource,
@@ -92,6 +134,11 @@ export const analysisRequest = z.strictObject({
     .optional(),
   rightsConfirmed,
   languageProfile: z.enum(["mandarin", "generic"]).default("generic"),
+  forcedAlignment: forcedAlignment
+    .optional()
+    .describe(
+      "Opt in to offline HFA v5 forced alignment. Requires a trusted launcher-configured model and a 0.25–15 second window including context. Estimates are separate from measured acoustic events.",
+    ),
   hopMs: z.number().int().min(2).max(5).default(4),
   paddingSeconds: z.number().min(0).max(3).default(0.12),
   measure: z
