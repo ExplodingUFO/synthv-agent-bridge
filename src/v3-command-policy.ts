@@ -782,7 +782,7 @@ export function transactionEligibleActionNames(): readonly BridgeAction[] {
 }
 
 export function commandPolicyFor(action: string): V3CommandPolicy {
-  const policy = COMMAND_POLICIES[action];
+  const policy = optionalCommandPolicy(action);
   if (policy === undefined) {
     throw new Error(`No v3 command policy for ${action}`);
   }
@@ -792,7 +792,9 @@ export function commandPolicyFor(action: string): V3CommandPolicy {
 export function optionalCommandPolicy(
   action: string,
 ): V3CommandPolicy | undefined {
-  return COMMAND_POLICIES[action];
+  return Object.hasOwn(COMMAND_POLICIES, action)
+    ? COMMAND_POLICIES[action]
+    : undefined;
 }
 
 export function contextKindsForAction(

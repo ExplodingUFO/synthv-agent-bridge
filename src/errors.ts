@@ -1,3 +1,5 @@
+import { publicErrorDetails } from "./public-error-details.js";
+
 export class BridgeError extends Error {
   public constructor(
     message: string,
@@ -70,15 +72,51 @@ export interface PublicError {
 }
 
 export function toPublicError(error: unknown): PublicError {
-  if (error instanceof BridgeError) {
-    return error.details === undefined
-      ? { code: error.code, message: error.message }
-      : { code: error.code, message: error.message, details: error.details };
+  if (!(error instanceof BridgeError)) {
+    return { code: "INTERNAL_ERROR", message: "An internal error occurred." };
   }
+  const code = /^[A-Z][A-Z0-9_]{0,79}$/u.test(error.code)
+    ? error.code : "INTERNAL_ERROR";
+  const details = publicErrorDetails(error.details);
+  const message = error instanceof UnverifiedRenderError
+    ? "Export may have started. Check the files before retrying."
+    : publicMessage(code, details);
+  return details ? { code, message, details } : { code, message };
+}
 
-  if (error instanceof Error) {
-    return { code: "INTERNAL_ERROR", message: error.message };
+// Reconstruct diagnostics from public metadata. Even a short exception can
+// contain a complete lyric, local filename or capability.
+function publicMessage(code: string, details?: Record<string, unknown>): string {
+  switch (code) {
+    case "UNKNOWN_ACTION":
+      return "Unknown SynthV action. Use sv_describe to list public actions.";
+    case "INVALID_ACTION":
+      return details?.tool && details.action
+        ? `Use ${details.tool} for ${details.action}.`
+        : "Check the action and its tool using sv_describe.";
+    case "INVALID_ARGUMENT":
+      if (details?.availableNoteFields)
+        return "No requested note column exists on this page. See availableNoteFields.";
+      return details?.action
+        ? `Invalid arguments for ${details.action}`
+        : "Check the request against the schema in sv_describe.";
+    case "ACCESS_DENIED":
+      return "Check the action, target and write budget in the local client policy.";
+    case "EXPERIMENTAL_CAPABILITY_DISABLED":
+      return "This operation is disabled. Check stability in sv_describe.";
+    case "SHARED_GROUP_WRITE":
+      return "Check the Group reference count and sharedGroupPolicy before retrying.";
+    case "CONTEXT_NOT_WRITE_CAPABLE":
+      return "Read the target again with contextMode=writeIntent.";
+    case "BRIDGE_NOT_CONNECTED":
+      return "Project writes require a fresh, running SynthV session.";
+    case "SYNTHV_SESSION_CHANGED":
+      return "The SynthV session changed. Read the target again before writing.";
+    case "QUERY_RESPONSE_BUDGET_EXCEEDED":
+      return "Request a narrower page, range, include, or field projection.";
+    case "RESTORE_UNVERIFIED":
+      return "Recovery unverified. Inspect the isolated project before continuing.";
+    default:
+      return `SynthV request failed (${code}).`;
   }
-
-  return { code: "INTERNAL_ERROR", message: String(error) };
 }

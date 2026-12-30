@@ -16,6 +16,7 @@ import {
   assertActionCategory,
   catalog,
   describeActionTool,
+  publicActionDefinition,
 } from "./action-catalog.js";
 import type { ActionToolDefinitions } from "./action-registry.js";
 import { BridgeError, BridgeProtocolError } from "./errors.js";
@@ -24,6 +25,7 @@ import { pinIpcSession } from "./ipc/request-context.js";
 import { V3ContextStore, type V3ContextMode } from "./v3-context-store.js";
 
 import { commandOutcome, traceStage } from "./v3-command-kernel.js";
+import { validateActionInput } from "./v3-input.js";
 import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
 import {
   enforceQueryResponseBudget,
@@ -267,9 +269,7 @@ export function createV3Runtime(
   async function describe(action?: string, contextId?: string) {
     const response: JsonRecord = {};
     if (action) {
-      const tool = definitions.get(action);
-      if (!tool)
-        throw new BridgeProtocolError(`Unknown SynthV action: ${action}`);
+      const tool = publicActionDefinition(definitions, action);
       response.actions = [
         {
           ...describeActionTool(action, tool),
@@ -320,8 +320,9 @@ export function createV3Runtime(
   }
 
   async function query(input: QueryRequest) {
-    access.check(input.action);
     assertActionCategory(definitions, input.action, "read");
+    access.check(input.action);
+    validateActionInput(definitions.get(input.action), input.action, input.args);
     const { sessionChange, verifiedSession } = await observeSession();
     if (sessionChange !== undefined && input.contextId !== undefined) {
       throw sessionChangedError(sessionChange);
@@ -646,8 +647,9 @@ export function createV3Runtime(
   }
 
   async function ui(input: ActionRequest) {
-    access.check(input.action);
     assertActionCategory(definitions, input.action, "ui");
+    access.check(input.action);
+    validateActionInput(definitions.get(input.action), input.action, input.args);
     const { sessionChange, verifiedSession } = await observeSession();
     if (sessionChange !== undefined && input.contextId !== undefined) {
       throw sessionChangedError(sessionChange);

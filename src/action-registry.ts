@@ -13,7 +13,7 @@ type ActionName =
   | "sidebar_status";
 type Args = Record<string, unknown>;
 
-const sharedContentOptions = z.object({
+export const sharedContentOptions = z.object({
   sharedGroupPolicy: z.enum(["reject", "allowAllReferences"]).optional(),
   expectedReferenceCount: z.number().int().positive().optional(),
 });

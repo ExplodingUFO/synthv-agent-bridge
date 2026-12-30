@@ -143,10 +143,10 @@ test("v3 public command ignores an optional Sidebar mismatch", async (context) =
   assert.equal(commandResult.isError, true);
   const failure = toolJson(commandResult);
   assert.equal(failure.outcome, "failed");
-  assert.equal(failure.phase, "verified");
+  assert.equal(failure.phase, "preflighted");
   assert.equal(
     (failure.error as Record<string, unknown>).code,
-    "INTERNAL_ERROR",
+    "UNKNOWN_ACTION",
   );
   assert.ok(JSON.stringify(failure).length <= 4_096);
   await assert.rejects(fs.access(config.paths.requestFile), { code: "ENOENT" });

@@ -6,7 +6,6 @@ import {
   BridgeProtocolError,
   UnverifiedRenderError,
   toPublicError,
-  type PublicError,
 } from "./errors.js";
 import {
   V3_PERFORMANCE_BUDGETS,
@@ -379,25 +378,20 @@ function redactValue(value: unknown, depth = 0): unknown {
   return result;
 }
 
-function redactedPublicError(error: unknown): PublicError {
-  const source = toPublicError(error);
-  const message =
-    source.message.length > 1_024
-      ? `${source.message.slice(0, 1_024)}…`
-      : source.message;
-  return source.details === undefined
-    ? { ...source, message }
-    : { ...source, message, details: redactValue(source.details) };
-}
-
 export function failedOutcome(error: unknown, phase: string): JsonRecord {
-  const publicError = redactedPublicError(error);
+  const publicError = toPublicError(error);
   const details =
     typeof publicError.details === "object" &&
     publicError.details !== null &&
     !Array.isArray(publicError.details)
       ? (publicError.details as JsonRecord)
       : undefined;
+  // A success-stage fallback is not evidence of execution.
+  if (phase === "verified" && publicError.code !== "HOST_POSTCONDITION_FAILED") {
+    phase = details?.undoRequired || details?.partialWritePossible
+      ? "mutated"
+      : "resolved";
+  }
   const renderPending = error instanceof UnverifiedRenderError;
   const unknown = details?.outcomeUnknown === true;
   const interrupted =

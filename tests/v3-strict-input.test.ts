@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { z } from "zod";
+import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
+import { commandPayload } from "../src/command-preview.js";
+import { loadConfig } from "../src/config.js";
+import { toPublicError } from "../src/errors.js";
+import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import { createServer } from "../src/server.js";
+import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
+import { invalidInput } from "../src/v3-input.js";
+
+type Args = Record<string, unknown>;
+
+async function fixture(t: TestContext, actions?: string[]) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "sv-strict-"));
+  t.mock.method(SidebarStatusMonitor.prototype, "start", () => {});
+  t.mock.method(SidebarStatusMonitor.prototype, "stop", async () => {});
+  const status = t.mock.method(FileIpcClient.prototype, "getStatus", async () => ({
+    connected: true,
+    fresh: true,
+    status: { executorBuildId: EXECUTOR_BUILD_ID, sessionToken: "test-session" },
+  }));
+  const sent: Args[] = [];
+  t.mock.method(FileIpcClient.prototype, "send", async (action: string, args: Args) => {
+    sent.push(commandPayload(args));
+    if (action === "get_track_notes") {
+      const notes = [7, 8].map(noteIndex => ({ noteIndex, fingerprint: "test-" + noteIndex }));
+      return {
+        trackIndex: 1,
+        groups: [{ groupIndex: 2, groupUuid: "test-group", notes: notes.slice(0, Number(args.limit)) }],
+      };
+    }
+    return { preview: true, undoRecordCount: 0, wouldChange: true };
+  });
+  const server = createServer(loadConfig(actions
+    ? { SYNTHV_AGENT_BRIDGE_POLICY: JSON.stringify({ actions }) }
+    : {}, directory));
+  const client = new Client({ name: "strict-input", version: "1" });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(a), server.connect(b)]);
+  async function call(name: string, input: Args, error = false) {
+    const result = await client.callTool({ name, arguments: input });
+    const text = (result.content as { text: string }[])[0]!.text;
+    assert.equal(result.isError === true, error, text);
+    return JSON.parse(text);
+  }
+  return { call, sent, status, client };
+}
+
+test("SDK rejects invalid tool and action fields before any host access", async (t) => {
+  const { call, sent, status } = await fixture(t);
+  for (const [name, input, field, suggestion] of [
+    ["sv_command", { action: "add_track", preveiw: true }, ["preveiw"], "preview"],
+    ["sv_command", { action: "add_track", preview: "true" }, ["preview"]],
+    ["sv_command", {}, ["action"]],
+    ["sv_ui", {}, ["action"]],
+    ["sv_command", { action: "edit_notes", args: { preview: true } }, ["args", "[redacted]"]],
+    ["sv_query", { action: "plan_vocal_iteration", args: { typo: 1 } }, ["args", "[redacted]"]],
+    ["sv_query", { args: {} }, ["action"]],
+    ["sv_query", { action: "get_track_notes", args: { trackIndex: 1, limt: 1 } }, ["args", "limt"], "limit"],
+    ["sv_command", { action: "edit_notes", args: { trackIndex: 1, edits: [
+      { noteIndex: 1, fingerprint: "test", changes: { pitch: 60, pith: 61 } },
+    ] } }, ["args", "edits", 0, "changes", "pith"], "pitch"],
+    ["sv_command", { action: "apply_group_tuning", args: { summary: "test", trackIndex: 1,
+      pitchControls: { add: [{ kind: "point", position: 0, pitch: 1, points: [] }] } } },
+      ["args", "pitchControls", "add", 0, "[redacted]"]],
+    ["sv_ui", { action: "playback", args: { operation: "stop", postion: 1 } }, ["args", "[redacted]"]],
+    ["sv_status", { operaton: "reload" }, ["operaton"], "operation"],
+    ["sv_review", { operaton: "status" }, ["operaton"], "operation"],
+    ["sv_describe", { acton: "edit_notes" }, ["acton"], "action"],
+  ] as const) {
+    const failure = await call(name, input, true);
+    assert.ok(failure.traceId);
+    assert.equal(failure.phase, "preflighted");
+    assert.equal(failure.wrote, false);
+    assert.equal(failure.undoRequired, false);
+    assert.equal(failure.error.code, "INVALID_ARGUMENT");
+    assert.deepEqual(failure.error.details.issues[0].path, field);
+    assert.equal(failure.error.details.issues[0].suggestedField, suggestion);
+    if (field[0] === "args") assert.equal(failure.error.details.action, input.action);
+    assert.equal(status.mock.callCount(), 0);
+    assert.equal(sent.length, 0);
+  }
+});
+
+test("unrelated keys and dynamic record keys never become spelling hints", async (t) => {
+  const { call, sent, status } = await fixture(t);
+  const failure = await call("sv_command", {
+    action: "edit_notes", args: { edits: [
+      { noteIndex: 1, changes: { pitch: 60, privateCanary: 1 } },
+    ] },
+  }, true);
+  assert.doesNotMatch(JSON.stringify(failure), /privateCanary|suggestedField/);
+  assert.deepEqual(failure.error.details.issues[0].path,
+    ["args", "edits", 0, "changes", "[redacted]"]);
+  assert.equal(status.mock.callCount(), 0);
+  assert.deepEqual(sent, []);
+
+  const schema = z.strictObject({ metrics: z.record(z.string(), z.number()) });
+  for (const key of ["privateCanary", "limt", "pitch"]) {
+    const parsed = schema.safeParse({ metrics: { [key]: "bad" } });
+    assert.ok(!parsed.success);
+    const error = toPublicError(invalidInput("test", parsed.error, schema));
+    assert.deepEqual((error.details as { issues: { path: string[] }[] }).issues[0]?.path,
+      ["metrics", "[redacted]"]);
+    assert.doesNotMatch(JSON.stringify(error), /suggestedField/);
+  }
+});
+
+test("denied commands never validate arguments or consult the host", async (t) => {
+  const { call, sent, status } = await fixture(t, ["list_tracks"]);
+  for (const args of [{ privateCanary: true }, { name: "ok" }]) {
+    const result = await call("sv_command", { action: "add_track", args }, true);
+    assert.equal(result.error.code, "ACCESS_DENIED");
+    assert.doesNotMatch(JSON.stringify(result), /privateCanary/);
+  }
+  assert.equal(status.mock.callCount(), 0);
+  assert.deepEqual(sent, []);
+});
+
+test("script_data binds index only for indexed metadata targets", async (t) => {
+  const { call, sent, status } = await fixture(t);
+  const preview = (objectType: string, extra: Args, error = false) =>
+    call("sv_command", { action: "script_data", preview: true, args: {
+      operation: "set", key: "synthv-agent-bridge.test", value: true,
+      trackIndex: 1, groupIndex: 2, objectType, index: 7, fingerprint: "test", ...extra,
+    } }, error);
+  for (const objectType of ["project", "group", "track", "automation"]) {
+    assert.equal((await preview(objectType, {}, true)).error.code, "INVALID_ARGUMENT");
+  }
+  assert.equal((await preview("note", { index: 0 }, true)).error.code, "INVALID_ARGUMENT");
+  assert.equal((await preview("pitchControl", { noteIndex: 7 }, true)).error.code, "INVALID_ARGUMENT");
+  assert.equal((await preview("note", { pitchControlIndex: 7 }, true)).error.code, "INVALID_ARGUMENT");
+  assert.equal(status.mock.callCount(), 0);
+  for (const objectType of ["note", "retakes", "pitchControl"]) {
+    const field = objectType === "pitchControl" ? "pitchControlIndex" : "noteIndex";
+    assert.equal((await preview(objectType, { [field]: 8 }, true)).error.code, "CONTEXT_SCOPE_MISMATCH");
+    await preview(objectType, {});
+    const payload = sent.at(-1)!;
+    assert.equal(payload[field], 7);
+    assert.equal(payload.fingerprint, "test");
+    assert.equal(payload._preview, true);
+    assert.ok(!Object.hasOwn(payload, "index"));
+  }
+  assert.equal(sent.length, 3);
+});
+
+test("SDK discovery and one-note Context previews preserve guards and dictionaries", async (t) => {
+  const { call, sent, client } = await fixture(t);
+  const { tools } = await client.listTools();
+  assert.equal(tools.length, 6);
+  const command = tools.find(tool => tool.name === "sv_command")!.inputSchema;
+  assert.deepEqual(command.required, ["action"]);
+  assert.equal(command.additionalProperties, false);
+  assert.equal((command.properties?.preview as Args).default, false);
+  const catalog = await call("sv_describe", {});
+  assert.equal(Object.values(catalog.categories).flat().length, 80);
+  const page = await call("sv_query", {
+    action: "get_track_notes", contextMode: "writeIntent",
+    args: { trackIndex: 1, limit: 1 },
+  });
+  assert.equal(sent[0]?.limit, 1);
+  const contextId = page.groups[0].contextId;
+  const preview = (action: string, args: Args) => call("sv_command", { action, contextId, preview: true, args });
+  await preview("transform_notes", { target: "contextNotes", transform: { pitchOffsetSemitones: 1 } });
+  assert.deepEqual(sent[1]?.notes, [{ noteIndex: 7, fingerprint: "test-7" }]);
+  const changes = { attributes: { custom: { property: 1 } } };
+  await preview("edit_notes", { sharedGroupPolicy: "reject", edits: [{ index: 7, changes }] });
+  assert.deepEqual(sent[2]?.edits, [{ noteIndex: 7, fingerprint: "test-7", changes }]);
+  assert.equal(sent[2]?.sharedGroupPolicy, "reject");
+  await preview("set_note_phoneme_properties", {
+    edits: [{ noteIndex: 7, changes: { evenSyllableDuration: true } }],
+  });
+  assert.deepEqual(sent[3]?.edits, [{
+    noteIndex: 7,
+    fingerprint: "test-7",
+    changes: { evenSyllableDuration: true },
+  }]);
+  assert.ok(sent.slice(1).every(payload => payload._preview === true));
+});

@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.5
+
+- Validate tool inputs and nested edits before contacting the editor. Report the offending field, action route and trace ID, and flag omitted note columns. Keep raw host exceptions out of public errors.
+
 ### 0.6.4
 
 - Verify version increments for the package and Lua components. Set `SYNTHV_TEST_CONCURRENCY` to limit parallel test files on busy hosts.

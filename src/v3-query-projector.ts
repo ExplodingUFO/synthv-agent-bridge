@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
+import { isPublicNoteField } from "./public-note-fields.js";
 import { BridgeError } from "./errors.js";
 import { V3_PERFORMANCE_BUDGETS } from "./v3-performance.js";
 
@@ -269,10 +270,13 @@ function compactPhraseNotes(root: JsonRecord, keepCoordinates = false): void {
 }
 
 /** Project after private guards are captured and before row encoding. */
-function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
+function selectNoteFields(
+  root: JsonRecord,
+  fields: readonly string[],
+): JsonRecord | undefined {
   const requested = new Set(["noteIndex", ...fields]);
   const available = new Set<string>();
-  let matched = false;
+  let hasNotes = false;
   const groups = Array.isArray(root.groups)
     ? root.groups.map(optionalRecord)
     : [];
@@ -281,26 +285,39 @@ function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
     owner.notes = owner.notes.map((value) => {
       const note = optionalRecord(value);
       if (!note) return value;
+      hasNotes = true;
       const selected: JsonRecord = {};
       for (const key of Object.keys(note)) {
+        if (!isPublicNoteField(key)) continue;
         available.add(key);
         if (requested.has(key)) {
           selected[key] = note[key];
-          matched ||= key !== "noteIndex" || fields.includes(key);
         }
       }
       return selected;
     });
   }
-  if (available.size && !matched) {
+  if (!hasNotes) return undefined;
+  const unmatchedNoteFieldIndices = fields.flatMap((field, index) =>
+    available.has(field) ? [] : [index + 1],
+  );
+  if (!unmatchedNoteFieldIndices.length) return undefined;
+  const details = {
+    availableNoteFields: [...available],
+    unmatchedNoteFieldIndices,
+  };
+  if (unmatchedNoteFieldIndices.length === fields.length) {
     throw new BridgeError(
       "No requested note column exists on this page.",
       "INVALID_ARGUMENT",
-      {
-        availableNoteFields: [...available],
-      },
+      details,
     );
   }
+  return {
+    projectionWarning:
+      "Some noteFields were unavailable on this page. See unmatchedNoteFieldIndices (1-based).",
+    ...details,
+  };
 }
 
 function compactTrackNoteGroups(
@@ -451,8 +468,9 @@ export function projectQueryResult(
     if (!options.noteFields)
       compactPhraseNotes(root, options.include?.includes("coordinates"));
   }
+  let noteWarning: JsonRecord | undefined;
   if (options.noteFields) {
-    selectNoteFields(root, options.noteFields);
+    noteWarning = selectNoteFields(root, options.noteFields);
     if (Array.isArray(root.groups)) {
       for (const group of root.groups) {
         const record = optionalRecord(group);
@@ -474,6 +492,12 @@ export function projectQueryResult(
     if (warning !== undefined) {
       Object.assign(publicProjection, warning);
     }
+  }
+  if (noteWarning) {
+    const previous = publicProjection.projectionWarning;
+    Object.assign(publicProjection, noteWarning);
+    if (typeof previous === "string")
+      publicProjection.projectionWarning = `${previous} ${noteWarning.projectionWarning}`;
   }
   const budgetProjection = owns(publicProjection, "traceId")
     ? publicProjection
