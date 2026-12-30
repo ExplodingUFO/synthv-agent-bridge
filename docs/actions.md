@@ -8,10 +8,10 @@ for its current schema instead of copying schemas into a prompt.
 
 | Tool | Runs |
 |---|---|
-| `sv_status` | `operation`: `bridge`, `host`, `ping`, `reload` or `diagnostics`. |
-| `sv_describe` | No arguments for the catalog, or `action` for one schema. |
-| `sv_query` | Read actions. |
-| `sv_command` | Edit, delete and transaction actions. |
+| `sv_status` | Use `bridge`, `host` (includes edit limits), `ping`, `reload`, `diagnostics`, `receipt` (with `traceId`) or `stopWrites` until MCP restart. |
+| `sv_describe` | List actions or supply `action` for a schema. Inspect a `contextId` for its mode, target and guard coverage. |
+| `sv_query` | Read with top-level `fields` for root keys and `noteFields` for note columns. `noteIndex` stays visible. |
+| `sv_command` | Edit or delete. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
 | `sv_ui` | UI actions. |
 | `sv_review` | `operation: "status"` for the optional side panel. |
 
@@ -27,23 +27,22 @@ Conventions:
 
 Two labels mark actions that are not fully verified:
 
-- **Disabled:** the current build rejects these 7 actions before they reach
-  SynthV because they crashed SynthV 2.2.1. Their schemas remain for
-  diagnosis.
-- **Experimental:** the action works but has not yet passed its own real-host
-  acceptance.
+- **Disabled.** The runtime blocks six actions and isolated reference cloning
+  due to native crash risk. Their schemas remain available for diagnostics.
+- **Experimental.** The action still needs its own real-host acceptance.
 
 ### Read (`sv_query`)
 
 | Action | Purpose |
 |---|---|
 | `get_project_info` | Project file, timing, playback, host and current editor location. |
+| `get_script_data` | List public `synthv-agent-bridge.*` keys or get one value (up to 16 KiB of JSON). Internal Retake IDs stay private. |
 | `list_tracks` | A page of Track summaries with Group and note counts and mixer state. |
-| `list_note_groups` | A page of library Note Groups with reference counts and, on SynthV 2.3.0+, `scale`. |
+| `list_note_groups` | Page library Groups and counts, plus `scale` on 2.3.0+. With `includeReferences`, keep the Group page fixed while paging placements via `referenceOffset` and `referenceLimit`. |
 | `get_track_notes` | Group and note pages for one Track, with attributes, offsets and, on 2.3.0+, Group `scale`. |
 | `get_group_voice` | Group Voice parameters, Vocal Modes and experimental Unison fields. |
 | `get_note_phoneme_data` | User and computed phonemes, phoneset overrides and per-phoneme attributes. |
-| `get_phrase_context` | One compact, write-ready phrase: notes, Voice, Automation summaries and diagnostics. |
+| `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. Set `args.useArrangementSelection: true` to target the only selected vocal group even when the piano roll is focused elsewhere. |
 | `get_computed_group_data` | Computed phonemes, rap attributes and optional pitch samples. |
 | `get_note_retakes` | Take count and Bridge-tracked Take IDs. |
 | `get_pitch_controls` | Smart Pitch points and curves. |
@@ -53,26 +52,34 @@ Two labels mark actions that are not fully verified:
 | `get_time_axis` | Tempo and time-signature marks. |
 | `convert_time` | Convert between seconds, quarter notes and blicks, with optional grid rounding. |
 | `convert_pitch` | Convert MIDI pitch and frequency and identify black keys. |
+| `detect_vocal_pitch` | Measure monophonic F0, voicing, dynamics and supported periodic modulation. Set `pitch` range, hop, level and periodicity thresholds. Request `page: {}` for clip-relative frames. Unsupported estimates are null. |
+| `compare_vocal_performance` | Supply `reference` and `candidate` with independent absolute WAV paths and time windows. Choose `timeline`, `lag` or `elastic` alignment. Deltas are candidate minus reference. Check paired coverage before interpreting pitch errors, transposition and correlations. |
+| `analyze_correlations` | Compare 2–8 equally spaced, equal-length `series` with `name` and `values`. Pearson and Spearman support null observations. A positive lag in samples means the second series is later. |
+| `analyze_parameter_sensitivity` | Supply a single `parameter` and an `experiment` with `baseline` and `variants`. Each trial has a parameter `value` plus `metrics` for kind `measurements` or a `clip` for kind `renders`. Set `rightsConfirmed: true` inside a render experiment. Hold other conditions fixed. |
+| `plan_vocal_iteration` | Provide one control's bounds, resolution, maximum step and signed probe step. Supply the baseline first, then up to 31 more measured values. Each trial contains one signed residual (measurement minus target) per goal. Returns normalized scores, the best trial and a next value or a stop reason. |
+| `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
 
 ### Edit (`sv_command`)
 
 | Action | Purpose |
 |---|---|
-| `add_notes` | Add notes. Defaults to `grouping=ensureNonMain`, which puts notes for a Track's main Group into a new Note Group. SynthV 2.3.0 rejects `grouping=target` on a main Group. |
+| `add_notes` | Add notes. Defaults to `grouping=ensureNonMain`, which puts notes for a Track's main Group into a new Note Group. SynthV 2.3.0 rejects `grouping=target` on a main Group. Set `restBefore: true` on a note after an intentional gap. |
 | `edit_notes` | Change onset, duration, pitch, lyrics, phonemes, detune, language, type, rap accent or attributes. |
 | `transform_notes` | Apply one explicit offset or scale to onset, duration or pitch across guarded notes. |
 | `humanize_notes` | Apply seeded, bounded timing variation. |
 | `fit_lyrics` | Assign syllables and optional phonemes to guarded notes. |
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
+| `render_audio` | Supply the exact active `projectFile`, existing `outputDirectory`, `rightsConfirmed: true`, `startSeconds`, `endSeconds` and 1–8 `suffixes` such as `["Lead","MixDown"]`. Preview checks the visible panel. Apply sets a new prefix and exports every checked output. Only the specified WAVs are awaited and verified. The time range bounds verification. Use the returned paths and hashes for slicing. |
+| `export_audio_window` | Supply the same window and rights confirmation plus 1–8 `sources` with `filePath`, `expectedFileFingerprint` and optional `fileStartSeconds`. Up to 30 s or 2 million frames per file, whichever is shorter. Preview first. Saves verified lossless clips in a new directory beside the first WAV. No playback or project Undo. |
 | `import_monophonic_score` | Import up to 512 notes from one inspected, rights-confirmed lane. The file hash must still match. |
 | `generate_note_retake` | Generate a duration, pitch or timbre Take. |
-| `activate_note_retake` | Activate the default Take or one the Bridge generated. |
+| `activate_note_retake` | Activate the default Take or a Bridge Take. The host cannot confirm the active Take, so `activationVerified` is false and `mustChange` is unsupported. |
 | `add_pitch_controls` | Add Smart Pitch points or curves. |
 | `edit_pitch_controls` | Edit guarded Smart Pitch objects. |
 | `set_automation_points` | Add or update points, optionally clearing all or a range first. On 2.3.0+ `interpolationMethod` sets `linear`, `cosine` or `cubic`. |
 | `simplify_automation` | Remove insignificant points in a range. |
-| `apply_expression_preset` | Apply scoop, falloff, vibrato, crescendo or breathiness. |
+| `apply_expression_preset` | Vibrato needs notes and `strength`. Other presets replace the closed interval with two endpoints. Supply `beginPosition`, `endPosition`, `startValue` and `endValue`. |
 | `apply_group_tuning` | Change Voice, Vocal Modes, notes, phonemes and several curves of one Group in one Undo record. |
 | `set_group_voice` | Change Group Voice parameters and Vocal Modes. |
 | `copy_group_voice` | **Experimental.** Merge the Voice parameters and Vocal Mode axes stored on a source Group into a target Group. Target-only values are kept and defaults are not reset. The singer itself is not copied; choose it in SynthV. |
@@ -106,13 +113,13 @@ Two labels mark actions that are not fully verified:
 
 | Action | Purpose |
 |---|---|
-| `get_selection` | Selected Groups, notes, Smart Pitch controls and Automation points. |
+| `get_selection` | Read selected Groups, notes, Smart Pitch controls and Automation points. Use `summary` for counts and `sinceRevision` with optional `waitMs` to follow changes. |
 | `set_selection` | Replace, add, remove or clear selection, then report what SynthV selected. |
 | `get_editor_view` | Visible time and value ranges and pixel scales. |
 | `set_editor_view` | Move or zoom the piano roll or arrangement, then report the result. |
 | `snap_position` | Snap a position to the current grid. |
 | `convert_editor_coordinates` | Convert between time/value and x/y. |
-| `playback` | Status, play, pause, stop, seek or loop, then report status and playhead. |
+| `playback` | Read state, play, pause, stop, seek or loop. `audition` loops a window until stopped or restored. `restore` uses its `auditionId` once for the previous status and playhead only. |
 | `host_clipboard` | Read or write text on the host clipboard. |
 | `show_dialog` | Show a message, input, confirmation or custom-form dialog. |
 
@@ -133,6 +140,8 @@ A write needs proof that its target has not changed since it was read.
 - Pass that `contextId` to `sv_command`. The server fills in Group and
   reference UUIDs, Track, Automation and time-axis fingerprints, and note or
   Smart Pitch guards. A note edit needs only `noteIndex` and `changes`.
+- For `copy_group_voice`, `add_group_reference` and `clone_group_reference`, use
+  `args.sourceContextId` and `args.destinationContextId` to identify both ends.
 - A `contextId` is bound to its target kind and scope. Using it for another
   target, or next to a conflicting explicit locator or guard, fails with
   `CONTEXT_SCOPE_MISMATCH`. A `readOnly` Context never authorizes a write.
@@ -190,8 +199,7 @@ batches as long as every targeted note is unchanged. Read again in two cases:
 Both cases fail before writing, so reusing a Context too long costs a rejected
 call, never a wrong edit.
 
-**Undo.** Every successful write creates exactly one SynthV Undo record and
-reports `verified: true`. If a failure reports `undoRequired: true`, use
+**Undo.** A project change uses one SynthV Undo record. Local WAV exports use none. If a failure reports `undoRequired: true`, use
 **Edit → Undo** once in SynthV before reading again or retrying.
 
 ## Paging and compact responses
@@ -268,3 +276,30 @@ Guard Tokens instead of full notes or curves.
 For the full mapping of SynthV's scripting API to these actions, see the
 [API coverage matrix](sv2-api-coverage-v3.md). Error codes are listed in
 [errors-v3.md](errors-v3.md).
+
+## Silent tuning
+
+Copy [tune.example.json](tune.example.json) and supply absolute local paths.
+Use the project path from `get_project_info`. Set `rightsConfirmed` to true
+only for authorized inputs and exports. Stop playback, open Render, select WAV
+outputs and set the same destination. The suffix is the part between the new
+prefix plus underscore and `.wav`. Keep the panel and project unchanged.
+
+- `npm run tune -- --config plan.json` checks the reference, target and driver.
+  Add `--apply` to run. Add `--restore` with it to return to the original value.
+  Undo history and rendered WAVs remain. A reapplied winner can require one extra
+  confirmation render beyond `maxTrials`.
+- Choose one control. `noteDetune` applies a common offset in cents to the listed
+  notes, preserving their differences. For absolute `gain` in dB keep only the
+  track name and index and turn off gain bypass. For `groupVoice` replace
+  `noteIndices` with an existing numeric `parameter`. Indices start at 1.
+- Select numeric summary metrics from `compare_vocal_performance` such as
+  `pitchOffsetCents`, `pitchMaeCents` or `rmsDeltaDb`. Check paired voicing.
+  A target of zero for a signed delta means matching the reference. Set your
+  own bounds, steps, goals, tolerances and optional weights.
+- `auto` tries the native helper (macOS requires Command Line Tools at build
+  time and Accessibility permission at runtime). If unavailable during preview,
+  `desktop` mode emits a `renderPending` JSON line. An operator or desktop
+  agent must export with the requested folder and prefix before timeout.
+  Use `native` to require automatic dispatch. A lost reply never triggers a retry.
+  If project state or write outcome is uncertain, inspect SynthV before resuming.

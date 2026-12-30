@@ -1,5 +1,6 @@
+import { SERVER_VERSION } from "../src/config.js";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -75,7 +76,7 @@ test("doctor accepts a fresh MCP capability fingerprint", async () => {
       [
         "synthv-agent-bridge-sidebar-client-status-v1",
         "state=running",
-        "version=0.3.2",
+        `version=${SERVER_VERSION}`,
         `buildFingerprint=${SERVER_BUILD_FINGERPRINT}`,
         `capabilityFingerprint=${SERVER_CAPABILITY_FINGERPRINT}`,
         `updatedAtEpochMs=${Date.now()}`,
@@ -187,7 +188,7 @@ test("doctor rejects a fresh MCP process from a different build", async () => {
       [
         "synthv-agent-bridge-sidebar-client-status-v1",
         "state=running",
-        "version=0.3.2",
+        `version=${SERVER_VERSION}`,
         "buildFingerprint=stale-build",
         "capabilityFingerprint=stale-build",
         `updatedAtEpochMs=${Date.now()}`,
@@ -218,6 +219,7 @@ test(
       const identity =
         await componentBuildIdentity.readComponentBuildIdentity(process.cwd());
       await Promise.all([
+        copyFile("synthv/StopSynthVAgentBridge.lua", path.join(installedDirectory, "StopSynthVAgentBridge.lua")),
         writeFile(
           path.join(installedDirectory, "SynthVAgentBridge.lua"),
           identity.prepareExecutorSource(),
@@ -234,6 +236,8 @@ test(
       assert.equal(result.status, 0);
       assert.equal(check(result.checks, "installed-scripts").status, "ok");
       assert.equal(check(result.checks, "optional-sidebar").status, "ok");
+      await rm(path.join(installedDirectory, "StopSynthVAgentBridge.lua"));
+      assert.equal(check(runDoctor(directory, target).checks, "installed-scripts").status, "error");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -339,4 +343,92 @@ test("doctor --check-updates warns instead of failing when the source is unreach
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("profile discovery is confined to project dot directories and checks the actual launch", async (t) => {
+  const { discoverProjectProfiles } = await import(
+    new URL("../../scripts/project-profiles.mjs", import.meta.url).href
+  );
+  const root = await mkdtemp(path.join(os.tmpdir(), "doctor-profiles-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const name = "synthv-agent-bridge";
+  const json = (args: string[]) => JSON.stringify({ mcpServers: { [name]: { command: "node", args } } });
+  const entry = "dist/src/cli.js";
+  const header = `[mcp_servers."${name}"]`;
+  const files = {
+    ".mcp.json": json([entry]),
+    "ordinary/mcp.json": json([entry]),
+    ".git/mcp.json": json([entry]),
+    ".nested/inner/mcp.json": json([entry]),
+    ".large/mcp.json": " ".repeat(1024 * 1024) + json([entry]),
+    ".invalid/mcp.json": json(["wrong.js", entry]),
+    ".other/config.toml": `${header}\ncommand="node"\n[other]\nargs=["${entry}"]`,
+    ".comment/config.toml": `# ${header}\n[other]\ncommand="node"\nargs=["${entry}"]`,
+    ".command/config.toml": `${header}\ncommand="other"\nargs=["${entry}"]`,
+    ".args/config.toml": `${header}\ncommand="node"\nargs=["other.js", "${entry}"]`,
+    ".valid/config.toml": `${header} # target\ncommand = 'node'\nargs = [\n"${entry}", # entry\n]\n`,
+  };
+  for (const [id, content] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, id)), { recursive: true });
+    await writeFile(path.join(root, id), content);
+  }
+  const profiles = await discoverProjectProfiles(root, name);
+  assert.deepEqual(profiles.map(({ id }: {id: string}) => id),
+    [".args/config.toml", ".command/config.toml", ".comment/config.toml", ".invalid/mcp.json",
+      ".large/mcp.json", ".mcp.json", ".other/config.toml", ".valid/config.toml"]);
+  for (const { id, launches } of profiles) {
+    assert.equal(launches, id === ".mcp.json" || id === ".valid/config.toml", id);
+  }
+});
+
+test("Doctor rejects newer but incoherent or unreadable build metadata", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "doctor-build-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const dir of ["scripts", "synthv", "dist/src"]) await mkdir(path.join(root, dir), { recursive: true });
+  for (const file of ["package.json", "tsconfig.json", "scripts/doctor.mjs",
+    "scripts/component-build-identity.mjs", "scripts/project-profiles.mjs",
+    "synthv/SynthVAgentBridge.lua", "synthv/SynthVAgentSidebar.lua"]) {
+    await copyFile(file, path.join(root, file));
+  }
+  const identity = await componentBuildIdentity.readComponentBuildIdentity(root);
+  for (const source of [
+    `export const EXECUTOR_BUILD_ID = "wrong", SIDEBAR_BUILD_ID = "${identity.sidebarBuildId}",
+      SERVER_BUILD_FINGERPRINT = "build", SERVER_CAPABILITY_FINGERPRINT = "cap",
+      BUILD_IDENTITY = {version:"${identity.version}"};`,
+    "invalid js",
+  ]) {
+    await writeFile(path.join(root, "dist/src/build-info.js"), source);
+    const result = spawnSync(process.execPath, [path.join(root, "scripts/doctor.mjs"), "--json"],
+      { encoding: "utf8", env: { ...process.env, SYNTHV_AGENT_BRIDGE_DIR: root } });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(check(JSON.parse(result.stdout).checks, "mcp-build").status, "error");
+  }
+});
+
+test("Stop script skips missing environment variables when choosing the Bridge directory", () => {
+  const executable = [process.env.SYNTHV_AGENT_LUA54, "lua5.4", "lua54", "lua"]
+    .find((candidate) => candidate && spawnSync(candidate, ["-v"]).status === 0);
+  assert.ok(executable);
+  const result = spawnSync(executable, ["-"], {
+    input: `
+      local env = {}
+      os.getenv = function(key) return env[key] end
+      local file
+      io.open = function(name) file = name; return {write=function() end, close=function() end} end
+      SV = { showMessageBox=function() end, finish=function() end }
+      local function check(separator, vars, expected)
+        env = vars
+        package.config = separator
+        dofile("synthv/StopSynthVAgentBridge.lua")
+        main()
+        assert(file == expected .. separator .. "synthv-agent-bridge.stop", file)
+      end
+      check("/", {}, "/tmp")
+      check("/", {TMPDIR="", TMP="/tmp/其他 目录/"}, "/tmp/其他 目录")
+      check("/", {SYNTHV_AGENT_BRIDGE_DIR="/own/"}, "/own")
+      check(string.char(92), {TMP="temporary"}, "temporary")
+    `,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
 });

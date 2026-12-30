@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import type { BridgeConfig } from "../src/config.js";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, SERVER_VERSION } from "../src/config.js";
 import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
 import { parseBridgeRequest } from "../src/protocol.js";
 import { createServer } from "../src/server.js";
@@ -30,6 +30,7 @@ async function serveOneBridgeRequest(
   config: BridgeConfig,
   inspect: (request: ReturnType<typeof parseBridgeRequest>) => unknown,
 ): Promise<void> {
+  const deadline = Date.now() + 3_000;
   while (true) {
     try {
       await fs.rename(config.paths.requestFile, config.paths.processingFile);
@@ -38,6 +39,7 @@ async function serveOneBridgeRequest(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw error;
       }
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for score import");
       await sleep(5);
     }
   }
@@ -116,7 +118,7 @@ test("local score actions inspect in Node and import through one guarded add_not
     preferredProtocolVersion: 3,
     state: "running",
     updatedAtEpochMs: Date.now(),
-    bridgeVersion: "0.3.2",
+    bridgeVersion: SERVER_VERSION,
     executorBuildId: EXECUTOR_BUILD_ID,
     host: { osType: "Windows" },
     projectFile: "test.svp",
@@ -136,6 +138,26 @@ test("local score actions inspect in Node and import through one guarded add_not
   assert.match(String(inspected.fileFingerprint), /^sha256:[0-9a-f]{64}$/u);
   assert.equal(inspected.writesProject, false);
   assert.equal(inspected.sourceTempoAppliedToProject, false);
+
+  const lanes = path.join(directory, "lanes.xml");
+  await fs.writeFile(lanes, (await fs.readFile(scorePath, "utf8")).replace("</measure>",
+    '<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>2</voice></note></measure>'));
+  const ambiguous = readToolJson(await client.callTool({
+    name: "sv_query",
+    arguments: { action: "inspect_score_file", args: { filePath: lanes } },
+  }));
+  assert.equal(ambiguous.selectedPreview, undefined);
+  assert.equal((ambiguous.previewError as {code: string}).code, "INVALID_SCORE_SELECTION");
+  const refused = readToolJson(await client.callTool({
+    name: "sv_command",
+    arguments: {
+      action: "import_monophonic_score",
+      args: { trackIndex: 2, groupIndex: 1, filePath: lanes, rightsConfirmed: true,
+        expectedFileFingerprint: ambiguous.fileFingerprint },
+    },
+  }));
+  assert.equal((refused.error as {code: string}).code, "INVALID_SCORE_SELECTION");
+  await assert.rejects(fs.access(config.paths.requestFile), { code: "ENOENT" });
 
   const rightsRejectedResult = await client.callTool({
     name: "sv_command",
@@ -174,6 +196,9 @@ test("local score actions inspect in Node and import through one guarded add_not
       createdGroup: true,
       libraryIndex: 1,
       addedCount: 1,
+      changedCount: 1,
+      undoRecordCount: 1,
+      verified: true,
       notes: [],
     };
   });

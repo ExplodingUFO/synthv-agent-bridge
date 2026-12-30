@@ -1,3 +1,4 @@
+import { SERVER_VERSION } from "../src/config.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -40,7 +41,7 @@ async function writeStatus(config: BridgeConfig): Promise<void> {
     preferredProtocolVersion: 3,
     state: "running",
     updatedAtEpochMs: Date.now(),
-    bridgeVersion: "0.3.2",
+    bridgeVersion: SERVER_VERSION,
     executorBuildId: EXECUTOR_BUILD_ID,
     host: { osType: "Windows" },
     projectFile: "query-shadow-test.svp",
@@ -179,6 +180,12 @@ function toolJson(result: unknown): Record<string, unknown> {
 }
 
 const EXPECTED_QUERY_ACTIONS = [
+  "analyze_audio_window",
+  "detect_vocal_pitch",
+  "compare_vocal_performance",
+  "analyze_correlations",
+  "analyze_parameter_sensitivity",
+  "plan_vocal_iteration",
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",
@@ -195,6 +202,7 @@ const EXPECTED_QUERY_ACTIONS = [
   "get_pitch_controls",
   "get_automation",
   "sample_automation",
+  "get_script_data",
   "get_track_mixer",
 ] as const;
 

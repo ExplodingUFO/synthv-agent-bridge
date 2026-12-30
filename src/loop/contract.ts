@@ -1,0 +1,72 @@
+import path from "node:path";
+import { z } from "zod";
+import {
+  controlsSchema,
+  goalSchema,
+  budgetSchema,
+} from "../actions/iteration.js";
+import { audioWindow, clipSource } from "../actions/audio-contract.js";
+import { pitch } from "../actions/vocal-analysis.js";
+import { BridgeError } from "../errors.js";
+
+const index = z.number().int().positive();
+const track = { trackIndex: index, trackName: z.string().min(1) };
+const group = { ...track, groupIndex: index };
+const target = z.discriminatedUnion("kind", [
+  z.strictObject({ ...track, kind: z.literal("gain") }),
+  z.strictObject({
+    ...group,
+    kind: z.literal("groupVoice"),
+    parameter: z.string().min(1),
+  }),
+  z.strictObject({
+    ...group,
+    kind: z.literal("noteDetune"),
+    noteIndices: z
+      .array(index)
+      .min(1)
+      .max(512)
+      .refine((ids) => new Set(ids).size === ids.length),
+  }),
+]);
+const absolute = z.string().refine(path.isAbsolute);
+export const loopSchema = z
+  .strictObject({
+    ...audioWindow,
+    projectFile: absolute,
+    reference: clipSource,
+    outputDirectory: absolute,
+    suffix: z.string().min(1),
+    driver: z.enum(["auto", "native", "desktop"]).default("auto"),
+    timeoutMs: z.number().int().min(500).max(300000).default(30000),
+    target,
+    controls: controlsSchema,
+    goals: z
+      .array(goalSchema.extend({ target: z.number().default(0) }))
+      .min(1)
+      .max(16)
+      .refine((g) => new Set(g.map((x) => x.metric)).size === g.length),
+    maxTrials: budgetSchema,
+    minVoicedCoverage: z.number().min(0).max(1),
+    minPairs: z.number().int().min(3).default(3),
+    alignment: z.enum(["timeline", "lag", "elastic"]).default("timeline"),
+    maxShiftSeconds: z.number().nonnegative().max(3).default(0.5),
+    pitch,
+  })
+  .refine(
+    ({ startSeconds, endSeconds }) =>
+      endSeconds > startSeconds && endSeconds <= startSeconds + 30,
+    "Provide a nonempty render window of at most 30 seconds.",
+  );
+export type LoopConfig = z.output<typeof loopSchema>;
+export type Call = (
+  name: string,
+  args: Record<string, unknown>,
+  timeoutMs?: number,
+) => Promise<unknown>;
+export function requireState(
+  condition: unknown,
+  reason: string,
+): asserts condition {
+  if (!condition) throw new BridgeError(reason, "TUNING_STATE_CHANGED");
+}

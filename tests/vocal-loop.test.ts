@@ -1,0 +1,310 @@
+import { silence } from "./fixtures/pcm.js";
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { runLoop } from "../src/loop/engine.js";
+import { loopSchema, type Call } from "../src/loop/contract.js";
+import { iterationSchema } from "../src/actions/iteration.js";
+import { planIteration } from "../src/audio/iteration.js";
+import { BridgeError } from "../src/errors.js";
+
+function fixture() {
+  const config = loopSchema.parse({
+    projectFile: path.resolve("fixture.svp"),
+    outputDirectory: path.resolve("renders"),
+    rightsConfirmed: true,
+    suffix: "Voice",
+    startSeconds: 0,
+    endSeconds: 0.1,
+    reference: {
+      filePath: path.resolve("reference.wav"),
+      startSeconds: 0,
+      endSeconds: 0.1,
+    },
+    target: { kind: "gain", trackIndex: 1, trackName: "Voice" },
+    controls: { min: -5, max: 3, resolution: 0.25, maxStep: 2, probeStep: -1 },
+    goals: [{ metric: "rmsDeltaDb", tolerance: 0.01 }],
+    minVoicedCoverage: 0.7,
+    maxTrials: 5,
+  });
+  const options = {
+    apply: true,
+    restore: false,
+    signal: new AbortController().signal,
+    emit: (_row: Record<string, unknown>) => {},
+  };
+  const state = {
+    gain: 0,
+    renders: 0,
+    writes: [] as number[],
+    identity: "A",
+    previewed: "",
+    read: 0,
+    session: "test",
+    stopped: true,
+    bypass: false,
+  };
+  const call: Call = async (tool, input) => {
+    const args = input.args as Record<string, unknown>;
+    if (tool === "sv_status")
+      return {
+        connected: true,
+        fresh: true,
+        coherence: { state: "matched", writesAllowed: true },
+        status: {
+          sessionToken: state.session,
+          projectFile: config.projectFile,
+          executorBuildId: "build",
+        },
+      };
+    if (tool === "sv_describe")
+      return {
+        context: { targetId: state.identity, mode: "writeIntent" },
+        actions: [{ allowedByClient: true }],
+      };
+    switch (input.action) {
+      case "get_project_info":
+        return {
+          fileName: config.projectFile,
+          playback: { status: state.stopped ? "stopped" : "playing" },
+        };
+      case "get_track_mixer":
+        return {
+          gainDecibel: state.gain,
+          trackName: "Voice",
+          contextId: String(++state.read),
+        };
+      case "detect_vocal_pitch":
+        return { fileFingerprint: "a".repeat(64), voicedFrames: 5 };
+      case "set_track_mixer":
+        assert.equal(input.contextId, String(state.read));
+        if (input.preview) {
+          state.previewed = String(input.contextId);
+          return { wrote: false, undoRecords: 0 };
+        }
+        assert.equal(input.contextId, state.previewed);
+        state.previewed = "";
+        state.gain = Number(args.gainDecibel);
+        state.writes.push(state.gain);
+        return { verified: true, undoRecords: 1, outcome: "changed" };
+      case "render_audio": {
+        const settings = { bypassGain: state.bypass, bypassEffects: false };
+        if (input.preview) return { ...settings, wrote: false, undoRecords: 0 };
+        state.renders++;
+        return {
+          ...settings,
+          verified: true,
+          files: [
+            {
+              filePath: path.resolve("render.wav"),
+              fileFingerprint: "b".repeat(64),
+            },
+          ],
+        };
+      }
+      case "compare_vocal_performance":
+        assert.equal(
+          (args.reference as Record<string, unknown>).expectedFileFingerprint,
+          "a".repeat(64),
+        );
+        assert.equal(
+          typeof (args.candidate as Record<string, unknown>)
+            .expectedFileFingerprint,
+          "string",
+        );
+        return {
+          summary: {
+            rmsDeltaDb: state.gain + 3,
+            pitchPairCount: 5,
+            referenceVoicedCoverage: 1,
+            candidateVoicedCoverage: 1,
+          },
+        };
+      case "plan_vocal_iteration":
+        return planIteration(iterationSchema.parse(args));
+      default:
+        throw new Error("Unexpected call");
+    }
+  };
+  return { call, state, config, options };
+}
+
+test("preview checks availability and reference without triggering the panel or changing a project", async () => {
+  const { call, state, config, options } = fixture();
+  const result = await runLoop(config, call, { ...options, apply: false });
+  assert.equal(result.outcome, "preview");
+  assert.equal(state.renders, 0);
+  assert.deepEqual(state.writes, []);
+});
+test("one baseline, guarded probes, verified convergence and optional restoration", async () => {
+  for (const restore of [false, true]) {
+    const { call, state, config, options } = fixture();
+    const result = await runLoop(config, call, { ...options, restore });
+    assert.ok("bestValue" in result);
+    assert.equal(result.bestValue, -3);
+    assert.equal(state.renders, 3);
+    assert.deepEqual(state.writes, restore ? [-1, -3, 0] : [-1, -3]);
+    assert.equal(result.converged, true);
+  }
+});
+test("the winning earlier trial must reproduce its improvement when re-applied", async () => {
+  const { call, state, config, options } = fixture();
+  config.maxTrials = 3;
+  const intercept: Call = async (tool, input) => {
+    const result = await call(tool, input);
+    if (input.action === "compare_vocal_performance") {
+      const summary = (result as { summary: Record<string, unknown> }).summary;
+      summary.rmsDeltaDb = [3, 2, 4, 2][state.renders - 1];
+    }
+    return result;
+  };
+  const result = await runLoop(config, intercept, options);
+  assert.ok("bestValue" in result);
+  assert.equal(result.bestValue, -1);
+  assert.equal(result.confirmation?.value, -1);
+  assert.equal(state.renders, 4);
+  assert.equal(state.gain, -1);
+});
+test("an unverified trial restores only an unchanged, known target", async () => {
+  for (const replace of [false, true]) {
+    const { call, state, config, options } = fixture();
+    const failing: Call = async (tool, input) => {
+      if (input.action === "compare_vocal_performance" && state.renders === 2) {
+        if (replace) state.identity = "B";
+        throw new BridgeError("file changed", "AUDIO_FILE_CHANGED");
+      }
+      return call(tool, input);
+    };
+    await assert.rejects(
+      runLoop(config, failing, options),
+      replace ? /safely restore/ : /file changed/,
+    );
+    assert.deepEqual(state.writes, replace ? [-1] : [-1, 0]);
+  }
+});
+test("stopped transport, unchanged session, active gain and adequate voiced coverage are required", async () => {
+  for (const problem of ["transport", "session", "bypass", "coverage"]) {
+    const { call, state, config, options } = fixture();
+    if (problem === "transport") state.stopped = false;
+    if (problem === "bypass") state.bypass = true;
+    const guarded: Call = async (tool, input) => {
+      const result = await call(tool, input);
+      if (problem === "session" && input.action === "detect_vocal_pitch")
+        state.session = "new";
+      if (
+        problem === "coverage" &&
+        input.action === "compare_vocal_performance"
+      )
+        return {
+          summary: {
+            rmsDeltaDb: 0,
+            pitchPairCount: 5,
+            referenceVoicedCoverage: 0.1,
+            candidateVoicedCoverage: 1,
+          },
+        };
+      return result;
+    };
+    if (problem === "coverage") {
+      const result = await runLoop(config, guarded, options);
+      assert.ok("reason" in result);
+      assert.equal(result.reason, "noSupportedData");
+    } else await assert.rejects(runLoop(config, guarded, options));
+    assert.equal(state.writes.length, 0);
+    assert.equal(state.renders, problem === "coverage" ? 1 : 0);
+  }
+});
+
+async function temp(t: TestContext) {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "loop-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test("auto mode only hands off unavailable previews, never an ambiguous press", async (t) => {
+  const { call, state, config, options } = fixture();
+  config.outputDirectory = await temp(t);
+  const fallback: Call = async (tool, input) => {
+    if (input.action === "render_audio" && tool === "sv_command")
+      throw new BridgeError("unavailable", "RENDER_DRIVER_UNAVAILABLE");
+    return call(tool, input);
+  };
+  const dry = await runLoop(config, fallback, { ...options, apply: false });
+  assert.equal(dry.driver, "desktop");
+  const uncertain: Call = async (tool, input) => {
+    if (input.action === "render_audio" && !input.preview)
+      throw new BridgeError("unknown", "RENDER_TRIGGER_FAILED");
+    return call(tool, input);
+  };
+  await assert.rejects(runLoop(config, uncertain, options), /unknown/);
+  assert.equal(state.writes.length, 0);
+});
+
+test("desktop handoff resumes on a fresh matching WAV without invoking native controls", async (t) => {
+  const { call, config, options, state } = fixture();
+  config.driver = "desktop";
+  config.maxTrials = 1;
+  config.outputDirectory = await temp(t);
+  const writes: Promise<void>[] = [];
+  const result = await runLoop(config, call, {
+    ...options,
+    emit: (row) => {
+      if (row.event !== "renderPending") return;
+      const wave = silence();
+      writes.push(
+        writeFile(
+          path.join(config.outputDirectory, String(row.prefix) + "_Voice.wav"),
+          wave,
+          { flag: "wx" },
+        ),
+      );
+    },
+  });
+  await Promise.all(writes);
+  assert.equal(writes.length, 1);
+  assert.equal(result.driver, "desktop");
+  assert.equal(state.renders, 0);
+  assert.equal(state.writes.length, 0);
+});
+
+test("a probe leaves room for verification and recovery under a limited write policy", async () => {
+  const { call, config, options, state } = fixture();
+  const limited: Call = async (tool, input) => {
+    const payload = await call(tool, input);
+    return tool === "sv_status"
+      ? {
+          ...(payload as object),
+          access: { remainingWrites: 3 - state.renders - state.writes.length },
+        }
+      : payload;
+  };
+  await assert.rejects(runLoop(config, limited, options), /budget/);
+  assert.deepEqual(state.writes, []);
+  assert.equal(state.renders, 1);
+});
+
+test("cancellation restores known edits and an ambiguous write requires inspection", async () => {
+  for (const ambiguous of [false, true]) {
+    const { call, config, options, state } = fixture();
+    const stop = new AbortController();
+    const changed: Call = async (tool, input) => {
+      const result = await call(tool, input);
+      if (
+        input.action === "set_track_mixer" &&
+        !input.preview &&
+        state.writes.length === 1
+      ) {
+        if (ambiguous) throw new BridgeError("lost response", "BRIDGE_TIMEOUT");
+        stop.abort();
+      }
+      return result;
+    };
+    await assert.rejects(
+      runLoop(config, changed, { ...options, signal: stop.signal }),
+      ambiguous ? /Unverified write/ : /cancelled/,
+    );
+    assert.deepEqual(state.writes, ambiguous ? [-1] : [-1, 0]);
+  }
+});

@@ -1,3 +1,5 @@
+import { SERVER_VERSION } from "../src/config.js";
+import { expandContext } from "../src/context-expansion.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -14,7 +16,6 @@ import { parseBridgeRequest } from "../src/protocol.js";
 import { createServer } from "../src/server.js";
 import { V3ContextStore } from "../src/v3-context-store.js";
 import { commandPolicyFor } from "../src/v3-command-policy.js";
-import { v3Testing } from "../src/v3-surface.js";
 
 function toolJson(result: unknown): Record<string, unknown> {
   const root = result as {
@@ -47,7 +48,7 @@ async function writeStatus(config: BridgeConfig): Promise<void> {
     preferredProtocolVersion: 3,
     state: "running",
     updatedAtEpochMs: Date.now(),
-    bridgeVersion: "0.3.2",
+    bridgeVersion: SERVER_VERSION,
     executorBuildId: EXECUTOR_BUILD_ID,
     host: { osType: "Windows" },
     projectFile: "clone-command-test.svp",
@@ -60,6 +61,7 @@ async function serveOneCloneCommand(
   config: BridgeConfig,
   response: Record<string, unknown> = {
     changedCount: 1,
+    undoRecordCount: 1,
     verified: true,
     targetGroupUuid: "00000000-0000-4000-8000-000000000099",
     trackIndex: 3,
@@ -138,7 +140,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
 
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_group_reference",
         {
           cloneIntent: "isolated",
@@ -154,7 +156,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
   );
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_group_reference",
         {
           sourceTrackIndex: 1,
@@ -168,7 +170,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
   );
   assert.throws(
     () =>
-      v3Testing.expandContext(
+      expandContext(
         "clone_track",
         {
           cloneIntent: "linked",
@@ -180,7 +182,7 @@ test("v3 clone commands require a named cloneIntent and reject deepCopy", () => 
     /cloneIntent must be isolated/u,
   );
   assert.deepEqual(
-    v3Testing.expandContext(
+    expandContext(
       "clone_track_shell",
       {
         cloneIntent: "shell",
@@ -257,7 +259,9 @@ test("sv_describe and sv_command expose only script-data writes", async (context
   );
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
-  const server = createServer(loadConfig({}, directory));
+  const config = loadConfig({}, directory);
+  await writeStatus(config);
+  const server = createServer(config);
   const client = new Client({
     name: "v3-script-data-command-test",
     version: "1.0.0",
@@ -303,12 +307,12 @@ test("sv_describe and sv_command expose only script-data writes", async (context
       }),
     );
     assert.equal(rejected.outcome, "failed");
-    assert.equal(rejected.phase, "freshRead");
+    assert.equal(rejected.phase, "preflighted");
     assert.equal(rejected.wrote, false);
     assert.equal(rejected.undoRequired, false);
     assert.equal(
       (rejected.error as Record<string, unknown>).code,
-      "BRIDGE_PROTOCOL_ERROR",
+      "INVALID_ARGUMENT",
     );
   }
 });
@@ -479,6 +483,7 @@ test("sv_command exposes manual review warnings through the bounded public outco
 
   const bridge = serveOneCloneCommand(config, {
     changedCount: 1,
+    undoRecordCount: 1,
     verified: true,
     trackIndex: 3,
     manualReviewWarnings: [
@@ -551,6 +556,9 @@ test("sv_command copy_group_voice keeps merge and voicebank warnings in its publ
   const bridge = serveOneCloneCommand(config, {
     groupIndex: 2,
     trackIndex: 3,
+    changedCount: 1,
+    undoRecordCount: 1,
+    verified: true,
     referenceFingerprint: "private-reference",
     voicebankIdentityReadable: false,
     manualVoicebankSelectionRequired: true,

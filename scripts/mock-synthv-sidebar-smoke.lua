@@ -18,6 +18,7 @@ local function readFile(path)
     return content
 end
 
+local sidebarVersion = assert(readFile(sidebarScript):match('SIDEBAR_VERSION%s*=%s*"([^"]+)"'))
 local fakeNowSeconds = os.time()
 os.time = function() return fakeNowSeconds end
 local now = fakeNowSeconds * 1000
@@ -26,8 +27,9 @@ local function writeBridgeStatus(updatedAt, sessionToken)
     writeFile(
         prefix .. ".status.json",
         string.format(
-            '{"state":"running","updatedAtEpochMs":%d,"bridgeVersion":"0.3.2","sessionToken":"%s"}\n',
+            '{"state":"running","updatedAtEpochMs":%d,"bridgeVersion":"%s","sessionToken":"%s"}\n',
             updatedAt,
+            sidebarVersion,
             sessionToken
         )
     )
@@ -39,7 +41,7 @@ writeFile(
     table.concat({
         "synthv-agent-bridge-sidebar-client-status-v1",
         "state=running",
-        "version=0.3.2",
+        "version=" .. sidebarVersion,
         "updatedAtEpochMs=" .. tostring(now),
         ""
     }, "\n")
@@ -114,10 +116,10 @@ end
 
 local clientInfo = getClientInfo()
 assert(clientInfo.type == "SidePanelSection", "side panel client type was not registered")
-assert(clientInfo.versionNumber == 10, "side panel version number was not updated")
+assert(clientInfo.versionNumber == 11, "side panel version number was not updated")
 
 local state = getSidePanelSectionState()
-assert(state.title:find("0.3.2", 1, true), "side panel title has no version")
+assert(state.title:find(sidebarVersion, 1, true), "side panel title has no version")
 assert(#state.rows == 7, "connection-only side panel layout changed unexpectedly")
 
 local bridgeStatusWidget = state.rows[1].columns[1].value

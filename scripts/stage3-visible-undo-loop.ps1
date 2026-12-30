@@ -188,7 +188,10 @@ for ($index = $StartIndex; $index -le $EndIndex; $index += 1) {
         completedCount = $verified.completedCount
         index = $index
         remainingCount = $verified.remainingCount
+        beforeDigest = $verified.beforeDigest
+        writtenDigest = $verified.writtenDigest
         restoredDigest = $verified.restoredDigest
+        manualReviewRequired = $verified.manualReviewRequired
         undoVerified = $verified.undoVerified
     } | ConvertTo-Json -Compress
 }

@@ -1,17 +1,17 @@
+import { V3ContextStore } from "../src/v3-context-store.js";
+import { V3SessionTracker, waitForSessionTokenChange } from "../src/v3-surface.js";
+import { queryProjectorTesting } from "../src/v3-query-projector.js";
+import { addNestedContexts } from "../src/context-capture.js";
+import { expandContext } from "../src/context-expansion.js";
+import { normalizePhraseReadInclude } from "../src/phrase-projection.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import { GuardTokenStore } from "../src/guard-token-store.js";
-import { V3ContextStore as V2ContextStore } from "../src/v3-context-store.js";
-import {
-  V3SessionTracker as V2SessionTracker,
-  v3Testing as v2Testing,
-} from "../src/v3-surface.js";
-
 const GROUP_UUID = "8ab8ba75-f776-402b-a8bb-ee1f64bcf95e";
 
 test("v3 context expands one scope guard across a batch note edit", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -27,7 +27,7 @@ test("v3 context expands one scope guard across a batch note edit", () => {
     automationFingerprints: new Map(),
   });
 
-  const expanded = v2Testing.expandContext(
+  const expanded = expandContext(
     "edit_notes",
     {
       edits: [
@@ -49,7 +49,7 @@ test("v3 context expands one scope guard across a batch note edit", () => {
 });
 
 test("v3 context refuses a note missing from the original read", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -62,7 +62,7 @@ test("v3 context refuses a note missing from the original read", () => {
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "delete_notes",
         { notes: [{ index: 2 }] },
         contextId,
@@ -73,7 +73,7 @@ test("v3 context refuses a note missing from the original read", () => {
 });
 
 test("v3 context expands one same-Group tuning batch", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_phrase_context",
     targetKind: "group",
@@ -92,7 +92,7 @@ test("v3 context expands one same-Group tuning batch", () => {
     ]),
   });
 
-  const expanded = v2Testing.expandContext(
+  const expanded = expandContext(
     "apply_group_tuning",
     {
       summary: "one pass",
@@ -170,7 +170,7 @@ test("v3 add_pitch_controls accepts array payloads without guard expansion", () 
   const controls = [
     { kind: "point" as const, position: 0, pitch: 60 },
   ];
-  const expanded = v2Testing.expandContext(
+  const expanded = expandContext(
     "add_pitch_controls",
     {
       trackIndex: 1,
@@ -178,7 +178,7 @@ test("v3 add_pitch_controls accepts array payloads without guard expansion", () 
       pitchControls: controls,
     },
     undefined,
-    new V2ContextStore(),
+    new V3ContextStore(),
   );
   assert.deepEqual(expanded, {
     trackIndex: 1,
@@ -188,7 +188,7 @@ test("v3 add_pitch_controls accepts array payloads without guard expansion", () 
 });
 
 test("v3 expands every guarded context note for one deterministic transform", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -204,7 +204,7 @@ test("v3 expands every guarded context note for one deterministic transform", ()
     automationFingerprints: new Map(),
   });
 
-  const expanded = v2Testing.expandContext(
+  const expanded = expandContext(
     "transform_notes",
     {
       target: "contextNotes",
@@ -225,7 +225,7 @@ test("v3 expands every guarded context note for one deterministic transform", ()
 });
 
 test("v3 context-note transforms reject ambiguous or missing context targets", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -238,7 +238,7 @@ test("v3 context-note transforms reject ambiguous or missing context targets", (
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "transform_notes",
         {
           target: "contextNotes",
@@ -252,7 +252,7 @@ test("v3 context-note transforms reject ambiguous or missing context targets", (
   );
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "transform_notes",
         {
           target: "contextNotes",
@@ -266,14 +266,14 @@ test("v3 context-note transforms reject ambiguous or missing context targets", (
 });
 
 test("v3 note insertion ensures an editable non-main group by default", () => {
-  const contexts = new V2ContextStore();
-  const automatic = v2Testing.expandContext(
+  const contexts = new V3ContextStore();
+  const automatic = expandContext(
     "add_notes",
     { trackIndex: 1, groupIndex: 1, notes: [] },
     undefined,
     contexts,
   );
-  const explicitTarget = v2Testing.expandContext(
+  const explicitTarget = expandContext(
     "add_notes",
     {
       trackIndex: 1,
@@ -284,7 +284,7 @@ test("v3 note insertion ensures an editable non-main group by default", () => {
     undefined,
     contexts,
   );
-  const scoreImport = v2Testing.expandContext(
+  const scoreImport = expandContext(
     "import_monophonic_score",
     {
       trackIndex: 1,
@@ -303,7 +303,7 @@ test("v3 note insertion ensures an editable non-main group by default", () => {
 });
 
 test("v3 score import inherits only the target Group locator from context", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -315,7 +315,7 @@ test("v3 score import inherits only the target Group locator from context", () =
     automationFingerprints: new Map(),
   });
 
-  const expanded = v2Testing.expandContext(
+  const expanded = expandContext(
     "import_monophonic_score",
     {
       filePath: "D:\\scores\\lead.mid",
@@ -333,7 +333,7 @@ test("v3 score import inherits only the target Group locator from context", () =
 });
 
 test("get_track_notes nested Group contexts retain the parent track locator", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const guards = new GuardTokenStore();
   const result: Record<string, unknown> = {
     track: {
@@ -351,7 +351,7 @@ test("get_track_notes nested Group contexts retain the parent track locator", ()
     ],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_track_notes",
     result,
     contexts,
@@ -372,7 +372,7 @@ test("get_track_notes nested Group contexts retain the parent track locator", ()
 });
 
 test("list_note_groups writeIntent Context retains private library guards", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: {
     groups: Record<string, unknown>[];
   } = {
@@ -387,7 +387,7 @@ test("list_note_groups writeIntent Context retains private library guards", () =
     ],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "list_note_groups",
     result,
     contexts,
@@ -400,10 +400,13 @@ test("list_note_groups writeIntent Context retains private library guards", () =
   assert.equal(typeof group?.contextId, "string");
   assert.equal(group?.groupUuid, undefined);
   assert.equal(group?.fingerprint, undefined);
+  assert.throws(() => expandContext(
+    "delete_note_group", {}, group?.contextId as string, contexts,
+  ), { code: "SHARED_GROUP_WRITE" });
   assert.deepEqual(
-    v2Testing.expandContext(
+    expandContext(
       "delete_note_group",
-      {},
+      { sharedGroupPolicy: "allowAllReferences", expectedReferenceCount: 2 },
       group?.contextId as string,
       contexts,
     ),
@@ -411,19 +414,21 @@ test("list_note_groups writeIntent Context retains private library guards", () =
       libraryIndex: 3,
       groupUuid: GROUP_UUID,
       expectedFingerprint: "library-group-fingerprint",
+      sharedGroupPolicy: "allowAllReferences",
+      expectedReferenceCount: 2,
     },
   );
 });
 
 test("locator-only reads do not mint write-capable contexts", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackIndex: 2,
     trackName: "Lead",
     gainDecibel: 0,
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_track_mixer",
     result,
     contexts,
@@ -434,7 +439,7 @@ test("locator-only reads do not mint write-capable contexts", () => {
 });
 
 test("focused mixer guards mint a scoped writeIntent Context without exposing the guard", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackIndex: 2,
     trackName: "Lead",
@@ -442,7 +447,7 @@ test("focused mixer guards mint a scoped writeIntent Context without exposing th
     gainDecibel: 0,
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_track_mixer",
     result,
     contexts,
@@ -461,7 +466,7 @@ test("focused mixer guards mint a scoped writeIntent Context without exposing th
 });
 
 test("contextId rejects explicit scope conflicts and incompatible targets", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const groupContextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -475,7 +480,7 @@ test("contextId rejects explicit scope conflicts and incompatible targets", () =
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "edit_notes",
         {
           trackIndex: 9,
@@ -498,7 +503,7 @@ test("contextId rejects explicit scope conflicts and incompatible targets", () =
   });
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "edit_notes",
         { edits: [{ noteIndex: 1, fingerprint: "note", changes: { pitch: 61 } }] },
         trackContextId,
@@ -509,7 +514,7 @@ test("contextId rejects explicit scope conflicts and incompatible targets", () =
 });
 
 test("set_selection consumes only a compatible piano-roll Group context", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -522,7 +527,7 @@ test("set_selection consumes only a compatible piano-roll Group context", () => 
   });
 
   assert.deepEqual(
-    v2Testing.expandContext(
+    expandContext(
       "set_selection",
       {
         scope: "pianoRoll",
@@ -546,7 +551,7 @@ test("set_selection consumes only a compatible piano-roll Group context", () => 
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "set_selection",
         {
           scope: "pianoRoll",
@@ -563,7 +568,7 @@ test("set_selection consumes only a compatible piano-roll Group context", () => 
 });
 
 test("selection write readback hides the private Group UUID", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const guardTokens = new GuardTokenStore();
   const result: Record<string, unknown> = {
     current: {
@@ -580,7 +585,7 @@ test("selection write readback hides the private Group UUID", () => {
     selectedPitchControls: [],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_selection",
     result,
     contexts,
@@ -604,7 +609,7 @@ test("selection write readback hides the private Group UUID", () => {
 });
 
 test("contextId fails closed for UI operations that do not consume it", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_track_notes",
     targetKind: "group",
@@ -618,7 +623,7 @@ test("contextId fails closed for UI operations that do not consume it", () => {
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "playback",
         { operation: "status" },
         contextId,
@@ -628,7 +633,7 @@ test("contextId fails closed for UI operations that do not consume it", () => {
   );
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "set_selection",
         {
           scope: "arrangement",
@@ -643,7 +648,7 @@ test("contextId fails closed for UI operations that do not consume it", () => {
   );
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "set_selection",
         { scope: "pianoRoll", operation: "clear", kind: "notes" },
         contextId,
@@ -654,7 +659,7 @@ test("contextId fails closed for UI operations that do not consume it", () => {
 });
 
 test("untyped contexts fail closed even for otherwise compatible actions", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     trackIndex: 2,
     groupIndex: 3,
@@ -666,7 +671,7 @@ test("untyped contexts fail closed even for otherwise compatible actions", () =>
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "edit_notes",
         { edits: [{ noteIndex: 1, changes: { pitch: 61 } }] },
         contextId,
@@ -677,7 +682,7 @@ test("untyped contexts fail closed even for otherwise compatible actions", () =>
 });
 
 test("track contexts locate track reads without becoming Group contexts", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "list_tracks",
     targetKind: "track",
@@ -689,13 +694,13 @@ test("track contexts locate track reads without becoming Group contexts", () => 
   });
 
   assert.deepEqual(
-    v2Testing.expandContext("get_track_notes", {}, contextId, contexts),
+    expandContext("get_track_notes", {}, contextId, contexts),
     { trackIndex: 5 },
   );
 });
 
 test("v3 Retake reads keep the note fingerprint inside a write-intent Context", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackIndex: 2,
     groupIndex: 3,
@@ -705,7 +710,7 @@ test("v3 Retake reads keep the note fingerprint inside a write-intent Context", 
     takeCount: 2,
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_note_retakes",
     result,
     contexts,
@@ -724,7 +729,7 @@ test("v3 Retake reads keep the note fingerprint inside a write-intent Context", 
     "private-note-fingerprint-with-lyric-content",
   );
   assert.deepEqual(
-    v2Testing.expandContext(
+    expandContext(
       "generate_note_retake",
       { noteIndex: 7, newPitch: true },
       contextId as string,
@@ -743,7 +748,7 @@ test("v3 Retake reads keep the note fingerprint inside a write-intent Context", 
 });
 
 test("v3 guardless Group reads still redact the private Group UUID", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackIndex: 1,
     groupIndex: 2,
@@ -752,7 +757,7 @@ test("v3 guardless Group reads still redact the private Group UUID", () => {
     pitchControls: [],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_pitch_controls",
     result,
     contexts,
@@ -766,7 +771,7 @@ test("v3 guardless Group reads still redact the private Group UUID", () => {
 });
 
 test("v3 guardless Track pages still redact the private main Group UUID", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackCount: 1,
     tracks: [
@@ -778,7 +783,7 @@ test("v3 guardless Track pages still redact the private main Group UUID", () => 
     ],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "list_tracks",
     result,
     contexts,
@@ -793,7 +798,7 @@ test("v3 guardless Track pages still redact the private main Group UUID", () => 
 });
 
 test("v3 Track-note reads remove the nested Track fingerprint", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const result: Record<string, unknown> = {
     trackIndex: 2,
     track: {
@@ -811,7 +816,7 @@ test("v3 Track-note reads remove the nested Track fingerprint", () => {
     ],
   };
 
-  v2Testing.addNestedContexts(
+  addNestedContexts(
     "get_track_notes",
     result,
     contexts,
@@ -828,15 +833,15 @@ test("v3 Track-note reads remove the nested Track fingerprint", () => {
 });
 
 test("v3 Group Voice refresh defaults to a compact write-ready projection", () => {
-  assert.deepEqual(v2Testing.defaultReadFields("get_group_voice"), [
+  assert.deepEqual(queryProjectorTesting.defaultReadFields("get_group_voice"), [
     "trackIndex",
     "groupIndex",
     "parameters",
     "vocalModes",
   ]);
-  assert.equal(v2Testing.defaultReadFields("get_project_info"), undefined);
+  assert.equal(queryProjectorTesting.defaultReadFields("get_project_info"), undefined);
 
-  const projected = v2Testing.projectFields(
+  const projected = queryProjectorTesting.projectFields(
     {
       trackIndex: 1,
       groupIndex: 2,
@@ -847,7 +852,7 @@ test("v3 Group Voice refresh defaults to a compact write-ready projection", () =
       phonemeCapabilities: { strengthRetained: true },
       contextId: "ctx_voice",
     },
-    v2Testing.defaultReadFields("get_group_voice") ?? [],
+    queryProjectorTesting.defaultReadFields("get_group_voice") ?? [],
   );
 
   assert.deepEqual(projected, {
@@ -861,7 +866,7 @@ test("v3 Group Voice refresh defaults to a compact write-ready projection", () =
 });
 
 test("v3 context store evicts by total guard weight", () => {
-  const contexts = new V2ContextStore(10, 3);
+  const contexts = new V3ContextStore(10, 3);
   const first = contexts.issue({
     noteFingerprints: new Map([
       [1, "one"],
@@ -881,7 +886,7 @@ test("v3 context store evicts by total guard weight", () => {
 });
 
 test("session changes clear context and Guard Token stores", () => {
-  const tracker = new V2SessionTracker();
+  const tracker = new V3SessionTracker();
   assert.equal(tracker.observe(undefined), undefined);
   assert.equal(tracker.observe("session-a"), undefined);
   assert.equal(tracker.observe("session-a"), undefined);
@@ -890,7 +895,7 @@ test("session changes clear context and Guard Token stores", () => {
     currentSessionToken: "session-b",
   });
 
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     noteFingerprints: new Map([[1, "note"]]),
     pitchControlFingerprints: new Map(),
@@ -921,7 +926,7 @@ test("session changes clear context and Guard Token stores", () => {
 
 test("reload waiting observes a delayed SynthV session token", async () => {
   const tokens = ["session-a", "session-a", "session-b"];
-  const changed = await v2Testing.waitForSessionTokenChange(
+  const changed = await waitForSessionTokenChange(
     async () => tokens.shift(),
     "session-a",
     1_000,
@@ -929,7 +934,7 @@ test("reload waiting observes a delayed SynthV session token", async () => {
   );
   assert.equal(changed, "session-b");
 
-  const unchanged = await v2Testing.waitForSessionTokenChange(
+  const unchanged = await waitForSessionTokenChange(
     async () => "session-a",
     "session-a",
     0,
@@ -957,7 +962,7 @@ test("v3 phrase reads promote nested include projections before Guard capture", 
     pitchAnalysisFrames: 168,
   };
 
-  const include = v2Testing.normalizePhraseReadInclude(undefined, args);
+  const include = normalizePhraseReadInclude(undefined, args);
 
   assert.deepEqual(include, [
     "notes",
@@ -980,7 +985,7 @@ test("v3 phrase reads promote nested include projections before Guard capture", 
 test("v3 phrase reads reject conflicting include locations", () => {
   assert.throws(
     () =>
-      v2Testing.normalizePhraseReadInclude(
+      normalizePhraseReadInclude(
         ["notes", "voice", "automation"],
         { include: ["notes", "voice", "pitchAnalysis"] },
       ),
@@ -991,7 +996,7 @@ test("v3 phrase reads reject conflicting include locations", () => {
     include: ["automation", "voice", "notes"],
   };
   assert.deepEqual(
-    v2Testing.normalizePhraseReadInclude(
+    normalizePhraseReadInclude(
       ["notes", "voice", "automation"],
       duplicateArgs,
     ),
@@ -1002,7 +1007,7 @@ test("v3 phrase reads reject conflicting include locations", () => {
 
 test("explicit phrase diagnostics survive the default non-debug projection", () => {
   assert.equal(
-    v2Testing.shouldStripDiagnostics(
+    queryProjectorTesting.shouldStripDiagnostics(
       "get_phrase_context",
       ["notes", "diagnostics"],
       false,
@@ -1010,7 +1015,7 @@ test("explicit phrase diagnostics survive the default non-debug projection", () 
     false,
   );
   assert.equal(
-    v2Testing.shouldStripDiagnostics(
+    queryProjectorTesting.shouldStripDiagnostics(
       "get_phrase_context",
       ["notes"],
       false,
@@ -1018,7 +1023,7 @@ test("explicit phrase diagnostics survive the default non-debug projection", () 
     true,
   );
   assert.equal(
-    v2Testing.shouldStripDiagnostics("get_phrase_context", ["notes"], true),
+    queryProjectorTesting.shouldStripDiagnostics("get_phrase_context", ["notes"], true),
     false,
   );
 });
@@ -1047,8 +1052,8 @@ test("v3 phrase projection removes unused sections and redundant note fields", (
     selectionContext: {},
   };
 
-  v2Testing.projectIncludes(result, ["notes", "analysis"]);
-  v2Testing.compactPhraseNotes(result);
+  queryProjectorTesting.projectIncludes(result, ["notes", "analysis"]);
+  queryProjectorTesting.compactPhraseNotes(result);
 
   assert.deepEqual(Object.keys(result).sort(), ["analysis", "notes"]);
   const note = result.notes[0];
@@ -1066,7 +1071,7 @@ test("v3 dense rows preserve every note field", () => {
     pitch: 60 + (index % 5),
   }));
   const result: Record<string, unknown> = { notes };
-  v2Testing.denseNotes(result, "auto");
+  queryProjectorTesting.denseNotes(result, "auto");
 
   assert.equal(result.noteFormat, "rows");
   assert.deepEqual(result.notes, {
@@ -1099,7 +1104,7 @@ test("v3 track note reads compact and densify nested group notes", () => {
     ],
   };
 
-  v2Testing.compactTrackNoteGroups(result, "auto");
+  queryProjectorTesting.compactTrackNoteGroups(result, "auto");
 
   const group = (result.groups as Record<string, unknown>[])[0];
   assert.ok(group);
@@ -1137,20 +1142,20 @@ test("v3 field projection warns instead of returning a silent empty result", () 
     page: { offset: 0, limit: 64 },
   };
 
-  const missed = v2Testing.fieldProjectionWarning(root, ["noteIndex", "lyrics"]);
+  const missed = queryProjectorTesting.fieldProjectionWarning(root, ["noteIndex", "lyrics"]);
   assert.ok(missed);
   assert.match(String(missed.projectionWarning), /top-level keys only/);
   assert.deepEqual(missed.requestedFields, ["noteIndex", "lyrics"]);
   assert.deepEqual(missed.availableFields, ["track", "groups", "page"]);
 
   assert.equal(
-    v2Testing.fieldProjectionWarning(root, ["groups"]),
+    queryProjectorTesting.fieldProjectionWarning(root, ["groups"]),
     undefined,
   );
 });
 
 test("v3 Pitch Control arrays expand without being read as tuning objects", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
   const contextId = contexts.issue({
     sourceAction: "get_pitch_controls",
     targetKind: "group",
@@ -1163,7 +1168,7 @@ test("v3 Pitch Control arrays expand without being read as tuning objects", () =
     automationFingerprints: new Map(),
   });
 
-  const added = v2Testing.expandContext(
+  const added = expandContext(
     "add_pitch_controls",
     { pitchControls: [{ kind: "point", position: 0, pitch: 61 }] },
     contextId,
@@ -1173,7 +1178,7 @@ test("v3 Pitch Control arrays expand without being read as tuning objects", () =
     { kind: "point", position: 0, pitch: 61 },
   ]);
 
-  const deleted = v2Testing.expandContext(
+  const deleted = expandContext(
     "delete_pitch_controls",
     { pitchControls: [{ pitchControlIndex: 1 }] },
     contextId,
@@ -1185,11 +1190,11 @@ test("v3 Pitch Control arrays expand without being read as tuning objects", () =
 });
 
 test("v3 note guards fail closed in TypeScript without a Context", () => {
-  const contexts = new V2ContextStore();
+  const contexts = new V3ContextStore();
 
   assert.throws(
     () =>
-      v2Testing.expandContext(
+      expandContext(
         "edit_notes",
         {
           trackIndex: 1,
@@ -1203,7 +1208,7 @@ test("v3 note guards fail closed in TypeScript without a Context", () => {
   );
 
   assert.doesNotThrow(() =>
-    v2Testing.expandContext(
+    expandContext(
       "edit_notes",
       {
         trackIndex: 1,
@@ -1216,4 +1221,160 @@ test("v3 note guards fail closed in TypeScript without a Context", () => {
       contexts,
     ),
   );
+});
+
+test("a new non-main Group stays editable without acquiring library deletion rights", () => {
+  const contexts = new V3ContextStore();
+  for (const action of ["add_notes", "import_monophonic_score"]) {
+    const root: Record<string, unknown> = {
+      trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+      createdGroup: true, libraryIndex: 3, referenceFingerprint: "ref",
+      notes: [{ noteIndex: 1, fingerprint: "n1" }],
+    };
+    addNestedContexts(action, root, contexts, new GuardTokenStore());
+    const id = root.contextId as string;
+    assert.equal(contexts.resolve(id).targetKind, "group");
+    const result = expandContext("edit_notes", {
+      edits: [{ index: 1, changes: { pitch: 65 } }],
+    }, id, contexts);
+    assert.deepEqual(result.edits, [{ noteIndex: 1, fingerprint: "n1", changes: { pitch: 65 } }]);
+    assert.throws(() => expandContext("delete_note_group", {}, id, contexts),
+      { code: "CONTEXT_INCOMPATIBLE" });
+  }
+});
+
+test("instrumental references authorize reference operations only", () => {
+  const contexts = new V3ContextStore();
+  const group: Record<string, unknown> = {
+    groupIndex: 2, instrumental: true, referenceFingerprint: "instrument",
+  };
+  addNestedContexts("get_track_notes", { trackIndex: 4, groups: [group] },
+    contexts, new GuardTokenStore());
+  const id = group.contextId as string;
+  assert.deepEqual(expandContext("delete_group_reference", {}, id, contexts), {
+    trackIndex: 4, groupIndex: 2, referenceFingerprint: "instrument",
+  });
+  assert.throws(() => expandContext("add_notes", {}, id, contexts),
+    { code: "CONTEXT_INCOMPATIBLE" });
+});
+
+test("explicit guards cannot extend a Context or override a conflicting index alias", () => {
+  const contexts = new V3ContextStore();
+  const id = contexts.issue({
+    targetKind: "group", trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    noteFingerprints: new Map([[1, "n1"]]),
+    pitchControlFingerprints: new Map([[1, "p1"]]),
+    automationFingerprints: new Map(),
+  });
+  for (const [action, args] of [
+    ["delete_notes", { notes: [{ noteIndex: 1, index: 2 }] }],
+    ["delete_notes", { notes: [{ noteIndex: 2, fingerprint: "n2" }] }],
+    ["activate_note_retake", { noteIndex: 2, fingerprint: "n2" }],
+    ["edit_pitch_controls", { edits: [{ pitchControlIndex: 1, index: 2 }] }],
+    ["delete_pitch_controls", { pitchControls: [{ index: 2, fingerprint: "p2" }] }],
+    ["apply_group_tuning", { pitchControls: { deletes: [{ index: 2, fingerprint: "p2" }] } }],
+    ["script_data", { objectType: "note", noteIndex: 2, fingerprint: "n2" }],
+    ["script_data", { objectType: "pitchControl", pitchControlIndex: 2, fingerprint: "p2" }],
+  ] as const) {
+    assert.throws(() => expandContext(action, args, id, contexts),
+      { code: "CONTEXT_SCOPE_MISMATCH" }, action);
+  }
+  assert.throws(() => expandContext("delete_notes", {
+    notes: [{ index: 1, noteIndex: 2, fingerprint: "n2" }],
+  }, undefined, contexts), { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => expandContext("edit_notes", {
+    edits: [{ index: 1, guardToken: "bogus" }],
+  }, id, contexts), { code: "INVALID_ARGUMENT" });
+});
+
+test("presets and metadata use the guards of the affected objects", () => {
+  const contexts = new V3ContextStore();
+  const id = contexts.issue({
+    targetKind: "group", trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    noteFingerprints: new Map([[7, "note"]]),
+    pitchControlFingerprints: new Map([[4, "control"]]),
+    automationFingerprints: new Map([
+      ["pitchDelta", "pitch"], ["loudness", "volume"], ["breathiness", "air"],
+    ]),
+  });
+  for (const [preset, fingerprint] of [
+    ["scoop", "pitch"], ["falloff", "pitch"], ["crescendo", "volume"], ["breathiness", "air"],
+  ]) {
+    const result = expandContext("apply_expression_preset", { preset }, id, contexts);
+    assert.equal(result.expectedAutomationFingerprint, fingerprint);
+  }
+  const vibrato = expandContext("apply_expression_preset",
+    { preset: "vibrato", notes: [{ index: 7 }] }, id, contexts);
+  assert.equal(vibrato.expectedAutomationFingerprint, undefined);
+  assert.deepEqual(vibrato.notes, [{ noteIndex: 7, fingerprint: "note" }]);
+  assert.throws(() => expandContext("apply_expression_preset",
+    { preset: "falloff", parameter: "loudness" }, id, contexts),
+  { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => expandContext("script_data",
+    { objectType: "note", noteIndex: 7, pitchControlIndex: 4 }, id, contexts),
+  { code: "INVALID_ARGUMENT" });
+  for (const [args, field, expected] of [
+    [{ objectType: "note", noteIndex: 7 }, "fingerprint", "note"],
+    [{ objectType: "retakes", noteIndex: 7 }, "fingerprint", "note"],
+    [{ objectType: "pitchControl", pitchControlIndex: 4 }, "fingerprint", "control"],
+    [{ objectType: "automation", parameter: "loudness" }, "expectedFingerprint", "volume"],
+  ] as const) {
+    const result = expandContext("script_data", { operation: "remove", ...args }, id, contexts);
+    assert.equal(result[field], expected);
+  }
+});
+
+test("named reference endpoints are independent and conflicts hide private values", () => {
+  const contexts = new V3ContextStore();
+  function reference(trackIndex: number, sessionToken = "A") {
+    const root: Record<string, unknown> = {
+      trackIndex, groupIndex: 2, groupUuid: `private-uuid-${trackIndex}`,
+      referenceFingerprint: `private-ref-${trackIndex}`,
+    };
+    addNestedContexts("get_group_voice", root, contexts,
+      new GuardTokenStore(), "writeIntent", sessionToken);
+    return root.contextId as string;
+  }
+  const sourceContextId = reference(1);
+  const destinationContextId = reference(2);
+  const pair = { sourceContextId, destinationContextId };
+  const expected = {
+    sourceTrackIndex: 1, sourceGroupIndex: 2, sourceGroupUuid: "private-uuid-1",
+    sourceReferenceFingerprint: "private-ref-1", trackIndex: 2, groupIndex: 2,
+    groupUuid: "private-uuid-2", referenceFingerprint: "private-ref-2",
+  };
+  assert.deepEqual(expandContext("copy_group_voice", pair, undefined, contexts), expected);
+  assert.deepEqual(expandContext("copy_group_voice", { sourceContextId },
+    destinationContextId, contexts), expected);
+  assert.throws(() => expandContext("copy_group_voice", {
+    ...pair, sourceReferenceFingerprint: "private-conflict",
+  }, undefined, contexts), (error: unknown) => {
+    assert.equal((error as { code: string }).code, "CONTEXT_SCOPE_MISMATCH");
+    assert.doesNotMatch(JSON.stringify(error), /private-|ctx_/u);
+    return true;
+  });
+  assert.throws(() => expandContext("copy_group_voice", pair,
+    sourceContextId, contexts), { code: "CONTEXT_SCOPE_MISMATCH" });
+  assert.throws(() => expandContext("copy_group_voice", {
+    sourceContextId, destinationContextId: reference(2, "B"),
+  }, undefined, contexts), { code: "SYNTHV_SESSION_CHANGED" });
+  assert.throws(() => expandContext("delete_track", pair,
+    undefined, contexts), { code: "INVALID_ARGUMENT" });
+});
+
+test("multi-range phrase automation preserves gaps in Group-local coordinates", () => {
+  const contexts = new V3ContextStore();
+  const root: Record<string, unknown> = {
+    trackIndex: 1, groupIndex: 2, groupUuid: GROUP_UUID,
+    scope: { beginPosition: 0, endPosition: 40 },
+    ranges: [{ startPosition: 90, endPosition: 110 }, { startPosition: 130, endPosition: 140 }],
+    automation: [{ parameter: "tension", fingerprint: "curve" }],
+  };
+  addNestedContexts("get_phrase_context", root, contexts, new GuardTokenStore());
+  const id = root.contextId as string;
+  const expand = (rangeBegin: number, rangeEnd: number) =>
+    expandContext("clear_automation", { parameter: "tension", rangeBegin, rangeEnd }, id, contexts);
+  assert.equal(expand(0, 10).expectedFingerprint, "curve");
+  assert.equal(expand(30, 40).expectedFingerprint, "curve");
+  assert.throws(() => expand(10, 30), { code: "CONTEXT_SCOPE_MISMATCH" });
 });

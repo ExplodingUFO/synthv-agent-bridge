@@ -160,10 +160,15 @@ depends on these:
 
 ## 9. Audio-capable hosts
 
-The Bridge neither reads nor returns audio; artistic listening and critique
-workflows belong in `SynthVCopilot/SKILLS`. When an audio-capable host inspects
-audio alongside Bridge calls, keep perceptual listening and deterministic
-Bridge state separated and obey these timing, coordinate, and rights rules:
+Render authorized WAV stems before silent analysis and again after edits.
+Use `sv_command` → `render_audio` with the stopped project and prepared Render
+panel, or have a desktop operator export. Pass an absolute local path, `rightsConfirmed: true`, project seconds
+and the file origin (`fileStartSeconds`) to `sv_query` → `analyze_audio_window`.
+For `sv_command` → `export_audio_window`, preview the same window with one
+fingerprint per source, then apply to create a new local folder. Neither
+operation plays or captures audio. FFT peaks can be harmonics. Use
+computed pitch for the host's pitch estimate. Artistic listening workflows
+belong in `SynthVCopilot/SKILLS`.
 
 - **Convert clip-relative seconds to project-absolute time.** `get_phrase_context`
   (`startSeconds`/`endSeconds`), `sv_ui` (`playback`), and `convert_time` use

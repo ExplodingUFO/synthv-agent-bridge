@@ -1,7 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 
-import { toPublicError, type PublicError } from "./errors.js";
+import { readVerifiedEffect } from "./command-effect.js";
+import {
+  BridgeProtocolError,
+  UnverifiedRenderError,
+  toPublicError,
+  type PublicError,
+} from "./errors.js";
 import {
   V3_PERFORMANCE_BUDGETS,
   serializedUtf8ByteCount,
@@ -73,9 +79,7 @@ export function traceIdForCurrentOperation(): string {
   return traceStorage.getStore()?.traceId ?? createTraceId();
 }
 
-export async function runWithTrace<T>(
-  operation: () => Promise<T>,
-): Promise<T> {
+export async function runWithTrace<T>(operation: () => Promise<T>): Promise<T> {
   const existing = traceStorage.getStore();
   if (existing !== undefined) {
     return operation();
@@ -144,26 +148,20 @@ export function traceStage(
   });
 }
 
-export function recentTraceSummaries(
-  limit = 5,
-): readonly {
+export function recentTraceSummaries(limit = 5): readonly {
   readonly traceId: string;
   readonly durationMs: number;
   readonly stages: readonly string[];
 }[] {
-  return recentTraces
-    .slice(-Math.max(0, Math.min(limit, 20)))
-    .map((trace) => ({
-      traceId: trace.traceId,
-      durationMs: trace.durationMs,
-      stages: trace.stages.map((entry) => entry.stage),
-    }));
+  return recentTraces.slice(-Math.max(0, Math.min(limit, 20))).map((trace) => ({
+    traceId: trace.traceId,
+    durationMs: trace.durationMs,
+    stages: trace.stages.map((entry) => entry.stage),
+  }));
 }
 
 function sanitizeTraceMetadata(
-  metadata:
-    | Readonly<Record<string, string | number | boolean>>
-    | undefined,
+  metadata: Readonly<Record<string, string | number | boolean>> | undefined,
 ): Readonly<Record<string, string | number | boolean>> | undefined {
   if (metadata === undefined) {
     return undefined;
@@ -191,9 +189,7 @@ export interface TraceDiagnosticsOptions {
   readonly limit?: number;
 }
 
-export function traceDiagnostics(
-  options: TraceDiagnosticsOptions,
-): JsonRecord {
+export function traceDiagnostics(options: TraceDiagnosticsOptions): JsonRecord {
   const limit = Math.max(1, Math.min(options.limit ?? 5, 20));
   const matching = recentTraces.filter(
     (trace) =>
@@ -262,36 +258,7 @@ export function traceDiagnostics(
   return result;
 }
 
-function changedCount(result: JsonRecord): number | undefined {
-  if (
-    typeof result.changedCount === "number" &&
-    Number.isInteger(result.changedCount) &&
-    result.changedCount >= 0
-  ) {
-    return result.changedCount;
-  }
-  for (const [key, value] of Object.entries(result)) {
-    if (
-      typeof value === "number" &&
-      Number.isInteger(value) &&
-      value >= 0 &&
-      /(?:added|changed|cleared|created|deleted|edited|removed|updated)Count$/u.test(
-        key,
-      )
-    ) {
-      return value;
-    }
-  }
-  if (result.changed === false || result.alreadySatisfied === true) {
-    return 0;
-  }
-  return undefined;
-}
-
-function copyDurableIdentifiers(
-  source: JsonRecord,
-  target: JsonRecord,
-): void {
+function copyDurableIdentifiers(source: JsonRecord, target: JsonRecord): void {
   let copied = 0;
   for (const [key, value] of Object.entries(source)) {
     if (copied >= 8) {
@@ -310,27 +277,35 @@ function copyDurableIdentifiers(
   }
 }
 
-export function commandOutcome(
-  action: string,
-  result: JsonRecord,
-): JsonRecord {
-  const count = changedCount(result);
-  const outcome: Exclude<V3Outcome, "failed"> =
-    count === 0 ? "alreadySatisfied" : "changed";
+export function commandOutcome(action: string, result: JsonRecord): JsonRecord {
+  const effect = readVerifiedEffect(result);
+  if (!effect) {
+    const knownUndo = result.undoRecordCount === 1;
+    throw new BridgeProtocolError(
+      "The executor did not return a consistent, verified command receipt.",
+      {
+        action,
+        ...(knownUndo
+          ? { partialWritePossible: true, undoRequired: true }
+          : { outcomeUnknown: true }),
+      },
+    );
+  }
   const projected: JsonRecord = {
-    outcome,
+    ...effect,
     traceId: traceIdForCurrentOperation(),
     action,
-    changedCount: count ?? 1,
-    undoRecords:
-      typeof result.undoRecordCount === "number"
-        ? result.undoRecordCount
-        : outcome === "alreadySatisfied"
-          ? 0
-          : 1,
-    verified:
-      typeof result.verified === "boolean" ? result.verified : true,
   };
+  for (const key of [
+    "voiceChanged",
+    "noteEditedCount",
+    "automationChangedCount",
+    "pitchControlChangedCount",
+  ]) {
+    const value = result[key];
+    if (typeof value === "boolean" || typeof value === "number")
+      projected[key] = value;
+  }
   copyDurableIdentifiers(result, projected);
   if (typeof result.contextId === "string") {
     projected.contextId = result.contextId;
@@ -415,10 +390,7 @@ function redactedPublicError(error: unknown): PublicError {
     : { ...source, message, details: redactValue(source.details) };
 }
 
-export function failedOutcome(
-  error: unknown,
-  phase: string,
-): JsonRecord {
+export function failedOutcome(error: unknown, phase: string): JsonRecord {
   const publicError = redactedPublicError(error);
   const details =
     typeof publicError.details === "object" &&
@@ -426,30 +398,57 @@ export function failedOutcome(
     !Array.isArray(publicError.details)
       ? (publicError.details as JsonRecord)
       : undefined;
+  const renderPending = error instanceof UnverifiedRenderError;
+  const unknown = details?.outcomeUnknown === true;
+  const interrupted =
+    publicError.code === "BRIDGE_TIMEOUT" ||
+    publicError.code === "BRIDGE_CANCELLED" ||
+    publicError.code === "BRIDGE_BUSY";
+  if (renderPending) phase = "renderReadback";
+  else if (interrupted && !details?.delivery) phase = "ipcQueued";
+  const traceId = traceIdForCurrentOperation();
+  const queryAgain =
+    interrupted ||
+    publicError.code === "SYNTHV_SESSION_CHANGED" ||
+    publicError.code.startsWith("STALE_");
   const result: JsonRecord = {
     outcome: "failed",
-    traceId: traceIdForCurrentOperation(),
+    traceId,
     phase,
-    wrote: details?.partialWritePossible === true,
-    undoRequired: details?.undoRequired === true,
-    retry:
-      details?.undoRequired === true
-        ? "undo_once_then_query_again"
-        : publicError.code === "SYNTHV_SESSION_CHANGED" ||
-            publicError.code.startsWith("STALE_")
-          ? "query_again"
-          : "correct_request",
+    wrote: unknown
+      ? null
+      : details?.partialWritePossible === true ||
+        details?.undoRequired === true,
+    undoRequired:
+      unknown && !renderPending ? null : details?.undoRequired === true,
+    retry: renderPending
+      ? "inspect_render_outputs"
+      : unknown
+        ? "check_receipt_then_query"
+        : details?.undoRequired === true
+          ? "undo_once_then_query_again"
+          : queryAgain
+            ? "query_again"
+            : "correct_request",
+    ...(unknown && !renderPending
+      ? {
+          recovery: {
+            tool: "sv_status",
+            arguments: { operation: "receipt", traceId },
+          },
+        }
+      : {}),
     error: publicError,
   };
   if (
     JSON.stringify(result).length >
       V3_PERFORMANCE_BUDGETS.publicErrorCharacters ||
-    serializedUtf8ByteCount(result) >
-      V3_PERFORMANCE_BUDGETS.publicErrorBytes
+    serializedUtf8ByteCount(result) > V3_PERFORMANCE_BUDGETS.publicErrorBytes
   ) {
     result.error = {
       code: publicError.code,
-      message: "Request failed; details were omitted to satisfy the public response budget.",
+      message:
+        "Request failed; details were omitted to satisfy the public response budget.",
       details: {
         redacted: true,
         reason: "public_error_size_budget",
@@ -459,8 +458,7 @@ export function failedOutcome(
   if (
     JSON.stringify(result).length >
       V3_PERFORMANCE_BUDGETS.publicErrorCharacters ||
-    serializedUtf8ByteCount(result) >
-      V3_PERFORMANCE_BUDGETS.publicErrorBytes
+    serializedUtf8ByteCount(result) > V3_PERFORMANCE_BUDGETS.publicErrorBytes
   ) {
     return {
       outcome: "failed",

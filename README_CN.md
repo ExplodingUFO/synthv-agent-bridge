@@ -6,28 +6,29 @@
 服务器，让任意支持 stdio 的 MCP 宿主读取和编辑当前在
 **Synthesizer V Studio 2 Pro** 中打开的工程。
 
-- 只通过 SynthV 公开的 Lua 脚本 API 工作，从不解析或改写 `.svp` 文件。
+- 工程读写通过 SynthV 公开的 Lua 脚本 API 完成，从不解析或改写 `.svp` 文件。
 - 完全本地运行：不开网络端口，也不调用任何 AI API。
-- 出错即停：每次写入都会先核对最新的工程状态，只产生一条 SynthV 撤销记录，
-  写完再读回校验。
+- 每次工程写入先核对目标，实际修改使用一条 SynthV 撤销记录，并报告宿主可验证的结果。
 
-对于具备音频理解能力的 MCP 宿主，听觉判断留在 Agent 层，Bridge 本身既不读取也
-不返回音频；边界与时间轴约束见[职责边界](docs/responsibility-boundaries_cn.md)和
-[SKILL.md §9](skill/synthv-bridge-skill/SKILL.md#9-audio-capable-hosts)，艺术听
-审工作流见 [`SynthVCopilot/SKILLS`](https://github.com/SynthVCopilot/SKILLS)。
+**静默渲染与调音**　停止播放，打开渲染面板，选好 WAV 输出目录和分轨。
+`render_audio` 通过 macOS 辅助功能或实验性的 Windows UI 自动化导出面板勾选的全部音轨和混音。
+`export_audio_window` 可以对最多 8 条分轨按相同时段切片，`analyze_audio_window`
+可以读取电平、主峰和 FFT 频点，全程无需播放。
+
+复制[配置示例](docs/tune.example.json)，填写路径、目标、范围和容差并确认音频授权。
+用 `npm run tune -- --config plan.json` 预检。加 `--apply` 自动测量、调整一个参数、重新渲染并保留实测最佳值。
+同时加 `--restore` 则在测试后恢复原值。每次工程修改各有一条撤销记录。详见[动作说明](docs/actions_cn.md#静默调音)。
+
+**跨音色对照**　对已获授权的独立人声，先用 `detect_vocal_pitch` 提取基频和颤音特征，再用
+`compare_vocal_performance` 比较移调后的音高走向、力度与时序。选用 `analyze_correlations`
+检查曲线关联，用 `analyze_parameter_sensitivity` 测量单一参数变化的影响。
 
 **视频演示：** [在哔哩哔哩观看](https://www.bilibili.com/video/BV1kU3P6LEoF)
 
 ## 状态
 
-**v0.3.2 · 协议 v3。** 已在 Synthesizer V Studio 2 Pro 2.2.1 和 2.3.0 上测试。
-全部 17 个读取动作和 9 个界面动作已在真机上验证；39 个写入动作中有 31 个
-已验证，其余 8 个中：
-
-- 7 个已禁用，见[当前限制](#当前限制)；
-- `copy_group_voice` 可以使用，但还在等待它自己的真机验收。
-
-请在已保存的工程副本上测试写入。
+**v0.5.0 候选版 · 协议 v3。** 静默调音已在 macOS 的 SynthV Studio 2 Pro 2.3.1 实测。Windows UI 自动化仍待真机验证。升级时请重新构建
+MCP 服务，同步安装并重载配套的 Lua 脚本，再重连客户端。请用保存过的工程副本测试写入。
 
 ## 功能
 
@@ -71,6 +72,12 @@ Agent 决定改什么；MCP 服务器负责校验和转发请求；Lua 脚本读
 ## 快速开始
 
 每一步的详细说明见[快速开始](docs/quickstart_cn.md)（[English](docs/quickstart.md)）。
+
+**一键安装或升级**　装好 Node.js 和 npm 后，macOS 双击 `Setup.command`，Windows 双击
+`Setup.cmd`，也可以运行 `npm run setup`。完成后从第 3 步继续。安装器会备份有差异的脚本。
+跟踪远程 `main` 的本地 `main` 在工作区干净时会尝试快进，其他分支安装当前检出版本。
+压缩包用户升级时解压新版并运行其中的安装器。用 `npm run setup -- --dry-run` 检查安装目录。
+手动安装可从第 1 步开始。
 
 1. **构建服务器。**
 
@@ -149,22 +156,21 @@ SynthV 的脚本 API 读不出音符组用的是哪个歌手，也列不出从�
 
 ## 使用方式
 
-服务器只暴露 6 个 MCP 工具，65 个具体的 SynthV 动作都藏在它们后面；Agent
-需要时才用 `sv_describe` 获取某个动作的参数结构。
+服务器提供 6 个 MCP 工具。通过 `sv_describe` 可按需查看 74 个动作的参数、可用状态及所需凭据，包括当前禁用的动作。
 
 | 工具 | 用途 |
 |---|---|
-| `sv_status` | 连接、会话、宿主版本和构建一致性检查。 |
-| `sv_describe` | 列出动作，或返回某个动作的参数结构。 |
-| `sv_query` | 读取工程状态；`writeIntent` 读取会返回供写入使用的 `contextId`。 |
-| `sv_command` | 带守卫、单条撤销记录和结果校验的编辑、删除与导入。 |
+| `sv_status` | 检查连接和构建。用 `host` 查看参数范围，`receipt` 按 `traceId` 查回执，`stopWrites` 停止本进程后续工程写入、渲染及切片导出。 |
+| `sv_describe` | 查看目录、动作参数或指定 `contextId` 的目标和守卫范围。 |
+| `sv_query` | 读取工程、乐句和元数据。用 `noteFields` 选取音符列。 |
+| `sv_command` | 预检与执行工程编辑（单条撤销记录）或渲染并切分本地 WAV（无工程撤销记录）。 |
 | `sv_ui` | 选区、视图、剪贴板、对话框、吸附、坐标和播放。 |
 | `sv_review` | 可选侧栏的状态。 |
 
-每次写入都遵循同样的流程：
+以下流程适用于需要 Context 的编辑。
 
 1. 用 `sv_query` 加 `contextMode: "writeIntent"` 读取目标。
-2. 带上返回的 `contextId`，发送一次 `sv_command`。
+2. 发送 `sv_command` 时带上返回的 `contextId`。可先在顶层传 `preview: true` 预检，确认后去掉该字段重新提交。
 3. 如果结果是 `STALE_*` 或 `SYNTHV_SESSION_CHANGED`，重新读取，不要猜。
 
 索引从 1 开始，音符位置是音符组内的 blick，播放时间以秒为单位。全部动作，
@@ -204,19 +210,17 @@ MCP 服务器和 SynthV 脚本必须使用**同一个 IPC 目录**。
 | `SYNTHV_AGENT_BRIDGE_STALE_REQUEST_MS` | `60000` | 超过这个时长的遗留请求和锁会被回收，必须大于超时时间。 |
 | `SYNTHV_AGENT_BRIDGE_STATUS_STALE_MS` | `5000` | 心跳在多长时间内视为已连接。 |
 
+可在启动时用 `SYNTHV_AGENT_BRIDGE_POLICY` 限制动作、写入目标、次数和有效期，示例见
+[.env.example](.env.example)。未配置时开放所有稳定性策略允许的动作，保留目标校验。
+
 **Windows 搭配 WSL：** 最简单的做法是用 Windows 版 Node.js 运行 MCP 服务器。
 如果服务器跑在 WSL 里，SynthV 一侧不要设置这个变量（它会使用 `%TEMP%`），
 服务器一侧设置 `SYNTHV_AGENT_BRIDGE_DIR=/mnt/c/Users/<你的用户名>/AppData/Local/Temp`。
 
 ## 当前限制
 
-- **为稳定性禁用：** 下面这 7 个动作曾导致 SynthV 2.2.1 崩溃，会在到达 SynthV
-  之前被拒绝：
-  - 隔离式音符组克隆和音符组克隆；
-  - 轨道克隆、轨道外壳克隆，以及和声轨；
-  - 事务的应用和回滚。
-
-  关联式音符组引用克隆可以正常使用。
+- **稳定性限制。** 因原生崩溃风险，隔离式引用克隆、音符组克隆、轨道及外壳克隆、
+  和声轨和事务仍禁用。可创建关联引用。`copy_group_voice` 仍为实验功能。
 - **脚本 API 不支持：** 保存工程、渲染音频、读取或选择歌手，以及列出未调整过
   的唱法。
 - **SynthV 2.3.0：**
@@ -224,8 +228,7 @@ MCP 服务器和 SynthV 脚本必须使用**同一个 IPC 目录**。
   - 轨道效果器参数只读；
   - 详见 [2.3.0 运行时说明](docs/sv2-api-coverage-v3.md#synthv-230-runtime-delta)。
 - **一次只处理一个请求：** 第二个客户端会短暂等待，然后收到 `BRIDGE_BUSY`。
-- **超时不代表失败：** 超时的写入可能已经在 SynthV 中完成，Agent 会先重新读取
-  再决定是否重试。
+- **超时不代表失败：** 写入可能已在 SynthV 中完成。先用 `receipt` 核对，再重读目标，避免重复提交。
 - **部分写入后的恢复：** 失败结果报告 `undoRequired: true` 时，先在 SynthV 中
   执行一次 **编辑 → 撤销**，再做别的操作。
 - **乐谱导入有上限：** 每次最多从本地文件的一条单声部旋律导入 512 个音符；

@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.3.2"
+local BRIDGE_VERSION = "0.5.0"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -483,9 +483,13 @@ local function writeFileAtomically(filePath, content)
         return false, writeError
     end
 
-    -- Lua's os.rename does not replace an existing destination on Windows.
-    removeFile(filePath)
+    -- Prefer one atomic replacement. Only Windows needs an unlink fallback.
     local renamed, renameError = os.rename(temporary, filePath)
+    if not renamed and PATH_SEPARATOR == "\\"
+        and fileExists(filePath) then
+        removeFile(filePath)
+        renamed, renameError = os.rename(temporary, filePath)
+    end
     if not renamed then
         removeFile(temporary)
         return false, renameError
@@ -969,9 +973,29 @@ local function executeCommandPipeline(specification)
     end
     recordLuaStage("preflighted")
     recordLuaStage("effectPlanned")
+    if runtimeState.preview then
+        runtimeState.preview.plannedChanges = plan.changedCount
+        local impact = runtimeState.preview.impact
+        impact.notes = plan.effectiveNoteCount
+        impact.automations = plan.effectiveAutomationCount
+        impact.pitchControls = plan.pitchControlChangedCount
+        impact.voice = plan.voiceEffective
+    end
+
+    local function receipt(observed)
+        if type(observed) ~= "table" or observed.verified == false or
+            (observed.changedCount ~= nil and observed.changedCount ~= plan.changedCount) then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "The readback did not match the effect plan")
+        end
+        observed.changedCount = plan.changedCount
+        observed.verified = true
+        observed.undoRecordCount = plan.changedCount == 0 and 0 or 1
+        if plan.changedCount == 0 then observed.alreadySatisfied = true end
+        return observed
+    end
 
     if plan.changedCount == 0 then
-        local result = specification.alreadySatisfied(state, plan)
+        local result = receipt(specification.alreadySatisfied(state, plan))
         recordLuaStage("verified")
         return result
     end
@@ -987,16 +1011,29 @@ local function executeCommandPipeline(specification)
     end
     recordLuaStage("mutated")
 
-    local verificationOk, resultOrError = pcall(
-        specification.verify,
-        state,
-        plan
-    )
+    local verificationOk, resultOrError = pcall(function()
+        return receipt(specification.verify(state, plan))
+    end)
     if not verificationOk then
         raiseUndoRequiredExecutionError(specification.action, resultOrError)
     end
     recordLuaStage("verified")
     return resultOrError
+end
+
+-- Adapters with an already validated plan still need the same undo boundary,
+-- failure reporting and effect accounting as multi-stage commands.
+local writes = {}
+
+function writes.commit(action, project, changedCount, mutate, readBack)
+    return executeCommandPipeline({
+        action = action,
+        freshRead = function() return { project = project } end,
+        preflight = function() return { changedCount = changedCount } end,
+        alreadySatisfied = readBack,
+        mutate = mutate,
+        verify = readBack
+    })
 end
 
 local function resolveTrack(payload)
@@ -1021,7 +1058,7 @@ local function resolveReference(payload)
     end
 
     local instrumental = reference:isInstrumental()
-    local group = instrumental and nil or reference:getTarget()
+    local group = not instrumental and reference:getTarget() or nil
 
     local expectedUuid = optionalString(payload.groupUuid, "groupUuid", false)
     if expectedUuid then
@@ -1262,40 +1299,41 @@ local function serializeNote(group, reference, note, noteIndex)
     return result
 end
 
-local function countTrackNotes(track)
-    local count = 0
-    for groupIndex = 1, track:getNumGroups() do
+local function readTrackGroups(track)
+    local summary = { groupCount = track:getNumGroups(), noteCount = 0 }
+    for groupIndex = 1, summary.groupCount do
         local reference = track:getGroupReference(groupIndex)
         if reference and not reference:isInstrumental() then
             local group = reference:getTarget()
             if group then
-                count = count + group:getNumNotes()
+                if groupIndex == 1 then
+                    summary.mainGroupUuid = group:getUUID()
+                end
+                summary.noteCount = summary.noteCount + group:getNumNotes()
             end
         end
     end
-    return count
+    return summary
 end
 
-local function getMainGroupUuid(track)
+function writes.mainGroupUuid(track)
     local reference = track:getGroupReference(1)
     if reference and not reference:isInstrumental() then
         local group = reference:getTarget()
-        if group then
-            return group:getUUID()
-        end
+        return group and group:getUUID()
     end
-    return nil
 end
 
-local function makeTrackFingerprint(track)
-    local mainGroupUuid = getMainGroupUuid(track)
+local function makeTrackFingerprint(track, groups)
+    local mainGroupUuid = groups and groups.mainGroupUuid
+    if not groups then mainGroupUuid = writes.mainGroupUuid(track) end
     if mainGroupUuid then
         return "main-group:" .. mainGroupUuid
     end
     return table.concat({
         "fallback",
         track:getName() or "",
-        tostring(track:getNumGroups()),
+        tostring(groups and groups.groupCount or track:getNumGroups()),
         tostring(track:getDuration())
     }, "|")
 end
@@ -1433,35 +1471,45 @@ local function serializePitchControls(group)
 end
 
 local function makeLibraryGroupFingerprint(group)
+    local groupUuid = group:getUUID()
     local noteFingerprints = json.array()
     for noteIndex = 1, group:getNumNotes() do
         noteFingerprints[#noteFingerprints + 1] =
-            makeNoteFingerprint(group:getUUID(), noteIndex, group:getNote(noteIndex))
+            makeNoteFingerprint(groupUuid, noteIndex, group:getNote(noteIndex))
     end
     return json.encode({
-        groupUuid = group:getUUID(),
+        groupUuid = groupUuid,
         name = group:getName(),
         notes = noteFingerprints,
         pitchControls = serializePitchControls(group)
     })
 end
 
-local function countGroupReferences(project, group)
-    local count = 0
-    local groupUuid = group:getUUID()
+local function visitGroupReferences(project, visit)
     for trackIndex = 1, project:getNumTracks() do
         local track = project:getTrack(trackIndex)
         for groupIndex = 1, track:getNumGroups() do
             local reference = track:getGroupReference(groupIndex)
             if reference and not reference:isInstrumental() then
                 local target = reference:getTarget()
-                if target and target:getUUID() == groupUuid then
-                    count = count + 1
+                if target then
+                    visit(target:getUUID(), reference, trackIndex, groupIndex)
                 end
             end
         end
     end
+end
+
+function writes.countReferences(project, groupUuid)
+    local count = 0
+    visitGroupReferences(project, function(uuid)
+        if uuid == groupUuid then count = count + 1 end
+    end)
     return count
+end
+
+local function countGroupReferences(project, group)
+    return writes.countReferences(project, group:getUUID())
 end
 
 local GROUP_CONTENT_WRITE_ACTIONS = {
@@ -1515,33 +1563,7 @@ local function actionMutatesGroupContent(action, payload, reference)
     return false
 end
 
-local function validateSharedGroupWriteSafety(action, payload)
-    if not GROUP_CONTENT_WRITE_ACTIONS[action]
-        and action ~= "update_group"
-        and action ~= "script_data" then
-        return
-    end
-    if action == "update_group"
-        and not isProvided(payload.name)
-        and not isProvided(payload.scale) then
-        return
-    end
-    if action == "script_data"
-        and (payload.operation ~= "set" and payload.operation ~= "remove"
-            or (payload.objectType ~= "group"
-                and payload.objectType ~= "note"
-                and payload.objectType ~= "retakes"
-                and payload.objectType ~= "automation"
-                and payload.objectType ~= "pitchControl")) then
-        return
-    end
-
-    local project, _track, trackIndex, reference, group, groupIndex =
-        resolveGroup(payload)
-    if not actionMutatesGroupContent(action, payload, reference) then
-        return
-    end
-
+function writes.validateOwnership(action, payload, project, group, trackIndex, groupIndex)
     local policy =
         optionalString(payload.sharedGroupPolicy, "sharedGroupPolicy", false)
             or "reject"
@@ -1554,10 +1576,13 @@ local function validateSharedGroupWriteSafety(action, payload)
     end
 
     local referenceCount = countGroupReferences(project, group)
+    if runtimeState.preview then
+        runtimeState.preview.impact.referenceCount = referenceCount
+    end
     local expectedReferenceCount = optionalInteger(
         payload.expectedReferenceCount,
         "expectedReferenceCount",
-        1
+        0
     )
     if expectedReferenceCount ~= nil and expectedReferenceCount ~= referenceCount then
         raiseBridgeError(
@@ -1601,6 +1626,36 @@ local function validateSharedGroupWriteSafety(action, payload)
             }
         )
     end
+end
+
+local function validateSharedGroupWriteSafety(action, payload)
+    if not GROUP_CONTENT_WRITE_ACTIONS[action]
+        and action ~= "update_group"
+        and action ~= "script_data" then
+        return
+    end
+    if action == "update_group"
+        and not isProvided(payload.name)
+        and not isProvided(payload.scale) then
+        return
+    end
+    if action == "script_data"
+        and (payload.operation ~= "set" and payload.operation ~= "remove"
+            or (payload.objectType ~= "group"
+                and payload.objectType ~= "note"
+                and payload.objectType ~= "retakes"
+                and payload.objectType ~= "automation"
+                and payload.objectType ~= "pitchControl")) then
+        return
+    end
+
+    local project, _track, trackIndex, reference, group, groupIndex =
+        resolveGroup(payload)
+    if not actionMutatesGroupContent(action, payload, reference) then
+        return
+    end
+
+    writes.validateOwnership(action, payload, project, group, trackIndex, groupIndex)
 end
 
 -- Adapters for SynthV 2.3.0 runtime behavior that the official index generated
@@ -1775,7 +1830,7 @@ function HOST_2_3.interpolationMatches(actual, method)
     return type(actual) == "string" and actual:lower() == method
 end
 
-local function serializeLibraryGroup(project, group, libraryIndex)
+local function serializeLibraryGroup(project, group, libraryIndex, referenceCount)
     return {
         libraryIndex = libraryIndex,
         groupUuid = group:getUUID(),
@@ -1786,27 +1841,28 @@ local function serializeLibraryGroup(project, group, libraryIndex)
         pitchControlCount = safeCall(function()
             return group:getNumPitchControls()
         end, 0),
-        referenceCount = countGroupReferences(project, group)
+        referenceCount = referenceCount or countGroupReferences(project, group)
     }
 end
 
 local function serializeTrackSummary(track, trackIndex)
+    local groups = readTrackGroups(track)
     local rawDisplayColor = safeCall(function()
         return track:getDisplayColor()
     end, "")
     local color = describeDisplayColor(rawDisplayColor)
     local result = {
         trackIndex = trackIndex,
-        fingerprint = makeTrackFingerprint(track),
-        mainGroupUuid = getMainGroupUuid(track),
+        fingerprint = makeTrackFingerprint(track, groups),
+        mainGroupUuid = groups.mainGroupUuid,
         name = track:getName(),
         displayColor = color.displayColor,
         displayOrder = safeCall(function()
             return track:getDisplayOrder()
         end, trackIndex),
         duration = track:getDuration(),
-        groupCount = track:getNumGroups(),
-        noteCount = countTrackNotes(track),
+        groupCount = groups.groupCount,
+        noteCount = groups.noteCount,
         bounced = safeCall(function()
             return track:isBounced()
         end, false),
@@ -1903,21 +1959,24 @@ local function valueOrNull(value)
     return value
 end
 
+-- Report the same constraints used at preflight. No setter is probed.
+local PHONEME_ATTRIBUTE_RANGES = {
+    leftOffset = { unit = "seconds" },
+    position = { minimum = 0, maximum = 1 },
+    activity = { minimum = 0, maximum = 1 },
+    strength = { minimum = -1, maximum = 1 }
+}
+HOST_2_3.vocalModeRange = { minimum = 0, maximum = 150 }
+
 local function inspectPhonemeCapabilities(_group)
+    local ranges = sanitizeForJson(PHONEME_ATTRIBUTE_RANGES)
+    ranges.leftOffset.minimum = JSON_NULL
+    ranges.leftOffset.maximum = JSON_NULL
     return {
         strengthRetained = JSON_NULL,
         reason = "not_probed_write_verified",
         probed = false,
-        ranges = {
-            leftOffset = {
-                minimum = JSON_NULL,
-                maximum = JSON_NULL,
-                unit = "seconds"
-            },
-            position = { minimum = 0, maximum = 1 },
-            activity = { minimum = 0, maximum = 1 },
-            strength = { minimum = -1, maximum = 1 }
-        }
+        ranges = ranges
     }
 end
 
@@ -2166,7 +2225,8 @@ local function prepareGroupVoiceUpdate(reference, payload)
             for _, axis in ipairs({ "pitch", "timbre", "pronunciation" }) do
                 if isProvided(update[axis]) then
                     local value =
-                        requireFiniteNumber(update[axis], path .. "." .. axis, 0, 150)
+                        requireFiniteNumber(update[axis], path .. "." .. axis,
+                            HOST_2_3.vocalModeRange.minimum, HOST_2_3.vocalModeRange.maximum)
                     sparseMode[axis] = value
                     mergedMode[axis] = value
                     checks[#checks + 1] = {
@@ -2697,14 +2757,15 @@ local function snapshotCloneSourceReferences(track)
 end
 
 function CLONE_STATE.track(track, trackIndex)
+    local groups = readTrackGroups(track)
     local rawDisplayColor = CLONE_STATE.requireState(function()
         return track:getDisplayColor()
     end, "Track.getDisplayColor")
     local color = describeDisplayColor(rawDisplayColor)
     return json.encode({
         trackIndex = trackIndex,
-        fingerprint = makeTrackFingerprint(track),
-        mainGroupUuid = getMainGroupUuid(track),
+        fingerprint = makeTrackFingerprint(track, groups),
+        mainGroupUuid = groups.mainGroupUuid,
         name = track:getName(),
         displayColor = color.displayColor,
         displayColorArgb = color.displayColorArgb or JSON_NULL,
@@ -2713,8 +2774,8 @@ function CLONE_STATE.track(track, trackIndex)
             return track:getDisplayOrder()
         end, "Track.getDisplayOrder"),
         duration = track:getDuration(),
-        groupCount = track:getNumGroups(),
-        noteCount = countTrackNotes(track),
+        groupCount = groups.groupCount,
+        noteCount = groups.noteCount,
         bounced = CLONE_STATE.requireState(function()
             return track:isBounced()
         end, "Track.isBounced"),
@@ -2741,7 +2802,7 @@ local function verifyPreparedAutomation(
     end
 
     for position, value in pairs(expected) do
-        if actual[position] == nil or not numbersMatch(actual[position], value) then
+        if actual[position] == nil or not runtimeState.automationValuesEqual(value, actual[position]) then
             raiseBridgeError(
                 "HOST_POSTCONDITION_FAILED",
                 "SynthV did not retain an Automation control point",
@@ -2903,10 +2964,12 @@ local function resolveLibraryGroup(payload)
         group = safeCall(function()
             return project:getNoteGroup(groupUuid)
         end, nil)
-        if group then
-            libraryIndex = safeCall(function()
-                return group:getIndexInParent()
-            end, nil)
+        if isProvided(payload.libraryIndex) then
+            libraryIndex = requireInteger(payload.libraryIndex, "libraryIndex", 1)
+            if libraryIndex > project:getNumNoteGroupsInLibrary()
+                or project:getNoteGroup(libraryIndex):getUUID() ~= groupUuid then
+                raiseBridgeError("STALE_LIBRARY_GROUP", "libraryIndex and groupUuid identify different groups")
+            end
         end
     elseif isProvided(payload.libraryIndex) then
         libraryIndex = requireInteger(
@@ -2933,6 +2996,9 @@ local function resolveLibraryGroup(payload)
         end
     end
 
+    if not libraryIndex then
+        raiseBridgeError("GROUP_NOT_FOUND", "The target is not a library Note Group")
+    end
     validateExpectedFingerprint(
         makeLibraryGroupFingerprint(group),
         optionalString(payload.expectedFingerprint, "expectedFingerprint", false),
@@ -2976,7 +3042,7 @@ local function locateReference(reference)
             return {
                 trackIndex = trackIndex,
                 groupIndex = groupIndex,
-                groupUuid = reference:isInstrumental() and nil or reference:getTarget():getUUID(),
+                groupUuid = not reference:isInstrumental() and reference:getTarget():getUUID() or nil,
                 instrumental = reference:isInstrumental(),
                 main = reference:isMain()
             }
@@ -2992,7 +3058,7 @@ local function locateReference(reference)
                 return {
                     trackIndex = trackIndex,
                     groupIndex = groupIndex,
-                    groupUuid = candidate:isInstrumental() and nil or candidate:getTarget():getUUID(),
+                    groupUuid = not candidate:isInstrumental() and candidate:getTarget():getUUID() or nil,
                     instrumental = candidate:isInstrumental(),
                     main = candidate:isMain()
                 }
@@ -3280,7 +3346,7 @@ local function prepareNoteChanges(note, changes, path)
         prepared.rapAccent = rapAccent
     end
     if isProvided(changes.attributes) then
-        prepared.attributes = requireObject(changes.attributes, path .. ".attributes")
+        prepared.attributes = writes.noteAttributes(changes.attributes, path .. ".attributes")
     end
 
     if next(prepared) == nil then
@@ -3303,21 +3369,9 @@ local function prepareNoteChanges(note, changes, path)
         })
     end
 
-    return prepared
+    writes.verifyNotePhonemes(candidate, prepared, path)
+    return prepared, candidate
 end
-
-local PHONEME_ATTRIBUTE_KEYS = {
-    leftOffset = true,
-    position = true,
-    activity = true,
-    strength = true
-}
-
-local PHONEME_ATTRIBUTE_RANGES = {
-    position = { minimum = 0, maximum = 1 },
-    activity = { minimum = 0, maximum = 1 },
-    strength = { minimum = -1, maximum = 1 }
-}
 
 local function preparePhonemeAttributes(value, path)
     local input = requireArray(value, path, 0, 256)
@@ -3327,7 +3381,7 @@ local function preparePhonemeAttributes(value, path)
         local attribute = requireObject(input[index], attributePath)
         local prepared = {}
         for key, rawValue in pairs(attribute) do
-            if not PHONEME_ATTRIBUTE_KEYS[key] then
+            if not PHONEME_ATTRIBUTE_RANGES[key] then
                 raiseBridgeError("INVALID_ARGUMENT", attributePath .. " contains an unsupported field", {
                     field = key
                 })
@@ -3462,30 +3516,16 @@ local function preparePhonemePropertyChanges(note, changes, path)
 
     local attributes = {}
     if isProvided(changes.phonesetOverride) then
-        local phonesetOverride = requireString(
-            changes.phonesetOverride,
-            path .. ".phonesetOverride",
-            true
-        )
-        if #phonesetOverride > 200 then
-            raiseBridgeError("INVALID_ARGUMENT", path .. ".phonesetOverride must be at most 200 bytes")
-        end
         local currentAttributes = safeCall(function()
             return note:getAttributes()
         end, nil)
-        attributes[HOST_2_3.phonesetAttributeKey(currentAttributes)] = phonesetOverride
+        attributes[HOST_2_3.phonesetAttributeKey(currentAttributes)] = changes.phonesetOverride
     end
     if isProvided(changes.evenSyllableDuration) then
-        attributes.evenSyllableDuration = requireBoolean(
-            changes.evenSyllableDuration,
-            path .. ".evenSyllableDuration"
-        )
+        attributes.evenSyllableDuration = changes.evenSyllableDuration
     end
     if isProvided(changes.phonemeAttributes) then
-        attributes.phonemes = preparePhonemeAttributes(
-            changes.phonemeAttributes,
-            path .. ".phonemeAttributes"
-        )
+        attributes.phonemes = changes.phonemeAttributes
     end
     if next(attributes) ~= nil then
         mapped.attributes = attributes
@@ -3493,11 +3533,45 @@ local function preparePhonemePropertyChanges(note, changes, path)
     if next(mapped) == nil then
         raiseBridgeError("INVALID_ARGUMENT", path .. " must change at least one phoneme property")
     end
-    local prepared = prepareNoteChanges(note, mapped, path)
-    local candidate = note:clone()
-    applyPreparedNoteChanges(candidate, prepared, path)
-    verifyPhonemePostconditions(candidate, prepared, path, "preflight")
-    return prepared
+    return prepareNoteChanges(note, mapped, path)
+end
+
+function writes.noteAttributes(input, path)
+    local attributes = requireObject(input, path)
+    local result = {}
+    for key, value in pairs(attributes) do
+        if key == "phonemes" then
+            result[key] = preparePhonemeAttributes(value, path .. "." .. key)
+        elseif key == "evenSyllableDuration" then
+            result[key] = requireBoolean(value, path .. "." .. key)
+        elseif key == "phoneset" or key == "phonesetOverride" then
+            result[key] = requireString(value, path .. "." .. key, true)
+            if #result[key] > 200 then
+                raiseBridgeError("INVALID_ARGUMENT", path .. "." .. key .. " must be at most 200 bytes")
+            end
+        else
+            result[key] = value
+        end
+    end
+    return result
+end
+
+function writes.verifyNotePhonemes(note, prepared, path)
+    local attributes
+    if prepared.attributes then
+        local input = prepared.attributes
+        attributes = {
+            phonemes = input.phonemes,
+            phoneset = input.phoneset,
+            phonesetOverride = input.phonesetOverride,
+            evenSyllableDuration = input.evenSyllableDuration
+        }
+    end
+    verifyPhonemePostconditions(note, {
+        phonemes = prepared.phonemes,
+        languageOverride = prepared.languageOverride,
+        attributes = attributes
+    }, path, "preflight")
 end
 
 local function createNoteFromInput(input, path)
@@ -3542,10 +3616,58 @@ local function createNoteFromInput(input, path)
         end
         note:setRapAccent(rapAccent)
     end
+    local attributes
     if isProvided(input.attributes) then
-        note:setAttributes(requireObject(input.attributes, path .. ".attributes"))
+        attributes = writes.noteAttributes(input.attributes, path .. ".attributes")
+        note:setAttributes(attributes)
+    end
+    writes.verifyNotePhonemes(note, {
+        phonemes = isProvided(input.phonemes) and input.phonemes or nil,
+        languageOverride = isProvided(input.languageOverride) and input.languageOverride or nil,
+        attributes = attributes
+    }, path)
+    if note:getOnset() ~= input.onset or note:getDuration() ~= input.duration
+        or note:getPitch() ~= input.pitch then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV changed the requested note geometry", {
+            field = path
+        })
     end
     return note
+end
+
+function writes.prepareNotes(group, inputs)
+    local prepared, chronological = {}, {}
+    local expected = runtimeState.snapshotNoteContent(group)
+    for index, input in ipairs(inputs) do
+        local path = "notes[" .. index .. "]"
+        local note = createNoteFromInput(input, path)
+        prepared[index] = note
+        chronological[index] = {
+            onset = input.onset, duration = input.duration, index = index,
+            restBefore = optionalBoolean(input.restBefore, path .. ".restBefore")
+        }
+        expected[#expected + 1] = runtimeState.makeNoteContentFingerprint(group:getUUID(), note)
+    end
+    table.sort(chronological, function(a, b) return a.onset < b.onset end)
+    local lastEnd = nil
+    for _, item in ipairs(chronological) do
+        if lastEnd and item.onset > lastEnd and not item.restBefore then
+            raiseBridgeError("INVALID_ARGUMENT", "Set restBefore=true on the note after an intentional gap", {
+                noteIndex = item.index, gap = item.onset - lastEnd
+            })
+        end
+        lastEnd = math.max(lastEnd or 0, item.onset + item.duration)
+    end
+    table.sort(expected)
+    return prepared, expected
+end
+
+function writes.verifyNotes(group, expected)
+    if not runtimeState.noteContentSnapshotsEqual(runtimeState.snapshotNoteContent(group), expected) then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV changed or omitted notes during insertion", {
+            expectedCount = #expected, actualCount = group:getNumNotes()
+        })
+    end
 end
 
 local function preparePitchControlInput(input, path, expectedKind)
@@ -3650,7 +3772,7 @@ local function applyPitchControlChanges(control, changes, kind, path)
             cause = tostring(validationError)
         })
     end
-    return apply
+    return apply, candidate
 end
 
 local function getNavigation(viewName)
@@ -3686,16 +3808,19 @@ end
 local RETAKE_IDS_KEY = "synthv-agent-bridge.retakeIds"
 
 local function getTrackedRetakeIds(retakes)
-    local raw = safeCall(function()
-        return retakes:getScriptData(RETAKE_IDS_KEY)
-    end, nil)
-    local result = json.array()
-    if type(raw) == "table" then
-        for index = 1, #raw do
-            if type(raw[index]) == "number" then
-                result[#result + 1] = raw[index]
-            end
+    local raw = retakes:getScriptData(RETAKE_IDS_KEY)
+    local result, seen = json.array(), {}
+    if raw == nil then return result end
+    if type(raw) ~= "table" then
+        raiseBridgeError("INVALID_RETAKE_METADATA", "Retake tracking data is not a list")
+    end
+    for index, id in pairs(raw) do
+        if type(index) ~= "number" or index < 1 or index > #raw or index % 1 ~= 0
+            or type(id) ~= "number" or id <= 0 or id % 1 ~= 0 or seen[id] then
+            raiseBridgeError("INVALID_RETAKE_METADATA", "Retake tracking data contains invalid IDs")
         end
+        seen[id] = true
+        result[index] = id
     end
     return result
 end
@@ -3746,9 +3871,9 @@ local function registerSelectionObservers()
         return
     end
     local function attach(selection, source)
-        if not selection then return end
-        safeCall(function()
-            selection:registerSelectionCallback(function(selectionType, isSelected)
+        if not selection then return false end
+        local selectedOk, selectedResult = pcall(function()
+            return selection:registerSelectionCallback(function(selectionType, isSelected)
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3759,8 +3884,8 @@ local function registerSelectionObservers()
                 }
             end)
         end)
-        safeCall(function()
-            selection:registerClearCallback(function(selectionType)
+        local clearedOk, clearedResult = pcall(function()
+            return selection:registerClearCallback(function(selectionType)
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3770,9 +3895,16 @@ local function registerSelectionObservers()
                 }
             end)
         end)
+        return selectedOk and selectedResult ~= false and clearedOk and clearedResult ~= false
     end
-    attach(SV:getMainEditor():getSelection(), "pianoRoll")
-    attach(SV:getArrangement():getSelection(), "arrangement")
+    local piano = attach(safeCall(function()
+        return SV:getMainEditor():getSelection()
+    end), "pianoRoll")
+    local arrangement = attach(safeCall(function()
+        return SV:getArrangement():getSelection()
+    end), "arrangement")
+    -- Only a complete set of callbacks can support conditional reads.
+    runtimeState.selectionObserversActive = piano and arrangement
     runtimeState.selectionObserversRegistered = true
 end
 
@@ -3824,7 +3956,7 @@ local function resolveScriptDataObject(payload)
             groupUuid = group and group:getUUID() or JSON_NULL
         }
     elseif objectType == "note" or objectType == "retakes" then
-        local requireFingerprint = objectType == "note" or writing or isProvided(payload.fingerprint)
+        local requireFingerprint = writing or isProvided(payload.fingerprint)
         local project, _track, trackIndex, _reference, group, groupIndex, note, noteIndex, retakes =
             resolveRetakeNote(payload, requireFingerprint)
         return project, objectType == "retakes" and retakes or note, {
@@ -3954,7 +4086,26 @@ function handlers.reload_bridge(payload)
 end
 
 function handlers.get_host_info(_payload)
+    local languages = json.array()
+    local version = tonumber(HOST_INFO.hostVersionNumber) or 0
+    for language, introduced in pairs(HOST_2_3.noteLanguageOverrides) do
+        if version >= introduced then languages[#languages + 1] = language end
+    end
+    table.sort(languages)
+    local parameters = {}
+    for name, definition in pairs(GROUP_VOICE_PARAMETERS) do
+        parameters[name] = { minimum = definition.minimum, maximum = definition.maximum }
+    end
     return {
+        editCapabilities = {
+            languageOverrides = languages,
+            groupVoice = parameters,
+            vocalModeAxis = HOST_2_3.vocalModeRange,
+            phonemeAttributes = inspectPhonemeCapabilities().ranges,
+            automationDefinitions = "get_phrase_context",
+            singerIdentityReadable = false,
+            singerIdentityAssignable = false
+        },
         bridgeVersion = BRIDGE_VERSION,
         executorBuildId = EXECUTOR_BUILD_ID,
         protocolVersion = PROTOCOL_VERSION,
@@ -3975,9 +4126,12 @@ function handlers.host_clipboard(payload)
     elseif operation == "write" then
         local text = requireString(payload.text, "text", true)
         SV:setHostClipboard(text)
+        local observed = SV:getHostClipboard()
         return {
             operation = operation,
-            characterCount = #text
+            byteCount = #observed,
+            characterCount = utf8.len(observed) or JSON_NULL,
+            verified = observed == text
         }
     end
     raiseBridgeError("INVALID_ARGUMENT", "operation must be read or write")
@@ -4202,7 +4356,7 @@ function handlers.set_time_axis(payload)
     local project = getProject()
     local timeAxis = project:getTimeAxis()
     local before = serializeTimeAxis(timeAxis)
-    local expectedFingerprint = optionalString(payload.expectedFingerprint, "expectedFingerprint", false)
+    local expectedFingerprint = requireString(payload.expectedFingerprint, "expectedFingerprint", false)
     validateExpectedFingerprint(
         before.fingerprint,
         expectedFingerprint,
@@ -4425,32 +4579,50 @@ function handlers.set_time_axis(payload)
         })
     end
 
-    if candidateResult.fingerprint == before.fingerprint then
-        before.appliedOperationCount = 0
-        before.changedCount = 0
-        before.alreadySatisfied = true
-        before.undoRecordCount = 0
-        before.verified = true
-        return before
+    -- Count each affected position once, even for a remove-and-replace.
+    local function countDifferences(old, new, key, equal)
+        local previous, count = {}, 0
+        for _, mark in ipairs(old) do previous[mark[key]] = mark end
+        for _, mark in ipairs(new) do
+            local prior = previous[mark[key]]
+            if not prior or not equal(mark, prior) then count = count + 1 end
+            previous[mark[key]] = nil
+        end
+        for _ in pairs(previous) do count = count + 1 end
+        return count
     end
+    local function differences(axis)
+        return countDifferences(axis.tempoMarks, candidateResult.tempoMarks, "position",
+            function(a, b) return numbersMatch(a.bpm, b.bpm) end)
+            + countDifferences(axis.measureMarks, candidateResult.measureMarks, "measure",
+                function(a, b) return a.numerator == b.numerator and a.denominator == b.denominator end)
+    end
+    local changedCount = differences(before)
 
-    createUndoRecord(project)
-    applyOperations(timeAxis)
-    local result = serializeTimeAxis(timeAxis)
-    assertPostconditions(result, "HOST_POSTCONDITION_FAILED", "project")
-    result.appliedOperationCount =
-        #preparedTempoMarks + #preparedRemoveTempoPositions +
-        #preparedMeasureMarks + #preparedRemoveMeasurePositions
-    result.verified = true
-    return result
+    return writes.commit("set_time_axis", project, changedCount, function()
+        applyOperations(timeAxis)
+    end, function()
+        local result = serializeTimeAxis(project:getTimeAxis())
+        assertPostconditions(result, "HOST_POSTCONDITION_FAILED", "project")
+        if differences(result) ~= 0 then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV changed the time axis outside the requested marks")
+        end
+        result.appliedOperationCount = changedCount == 0 and 0 or
+            #preparedTempoMarks + #preparedRemoveTempoPositions +
+            #preparedMeasureMarks + #preparedRemoveMeasurePositions
+        return result
+    end)
 end
 
 function handlers.list_tracks(payload)
     payload = requireObject(payload or {}, "payload")
     local project = getProject()
+    local trackCount = project:getNumTracks()
+    if optionalBoolean(payload.countOnly, "countOnly") then
+        return { trackCount = trackCount }
+    end
     local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
     local limit = optionalInteger(payload.limit, "limit", 1, 1000, 128)
-    local trackCount = project:getNumTracks()
     local tracks = json.array()
     local firstIndex = math.min(trackCount + 1, offset + 1)
     local lastIndex = math.min(trackCount, offset + limit)
@@ -4477,19 +4649,69 @@ end
 function handlers.list_note_groups(payload)
     payload = requireObject(payload or {}, "payload")
     local project = getProject()
+    local groupCount = project:getNumNoteGroupsInLibrary()
+    if optionalBoolean(payload.countOnly, "countOnly") then
+        return { groupCount = groupCount }
+    end
     local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
     local limit = optionalInteger(payload.limit, "limit", 1, 1000, 128)
-    local groupCount = project:getNumNoteGroupsInLibrary()
+    local referencePage
+    if optionalBoolean(payload.includeReferences, "includeReferences") then
+        referencePage = {
+            offset = optionalInteger(payload.referenceOffset, "referenceOffset", 0, nil, 0),
+            limit = optionalInteger(payload.referenceLimit, "referenceLimit", 1, 1000, 128),
+            totalCount = 0,
+            returnedCount = 0
+        }
+    end
     local groups = json.array()
+    local byUuid = {}
     local firstIndex = math.min(groupCount + 1, offset + 1)
     local lastIndex = math.min(groupCount, offset + limit)
     for libraryIndex = firstIndex, lastIndex do
-        groups[#groups + 1] =
-            serializeLibraryGroup(project, project:getNoteGroup(libraryIndex), libraryIndex)
+        local group = project:getNoteGroup(libraryIndex)
+        local entry = serializeLibraryGroup(project, group, libraryIndex, 0)
+        if referencePage then entry.references = json.array() end
+        groups[#groups + 1] = entry
+        byUuid[entry.groupUuid] = entry
+    end
+
+    -- One reference budget across this library page, in Track/Group storage
+    -- order. Count every match but read positions only for the requested slice.
+    if #groups > 0 then
+        visitGroupReferences(project, function(uuid, reference, trackIndex, groupIndex)
+            local entry = byUuid[uuid]
+            if not entry then return end
+            entry.referenceCount = entry.referenceCount + 1
+            if not referencePage then return end
+            referencePage.totalCount = referencePage.totalCount + 1
+            if referencePage.totalCount <= referencePage.offset
+                or referencePage.returnedCount >= referencePage.limit then
+                return
+            end
+            entry.references[#entry.references + 1] = {
+                trackIndex = trackIndex,
+                groupIndex = groupIndex,
+                timeOffset = reference:getTimeOffset(),
+                pitchOffset = reference:getPitchOffset(),
+                onset = reference:getOnset(),
+                duration = reference:getDuration()
+            }
+            referencePage.returnedCount = referencePage.returnedCount + 1
+        end)
+    end
+    if referencePage then
+        local nextOffset = referencePage.offset + referencePage.returnedCount
+        referencePage.hasMore = nextOffset < referencePage.totalCount
+        referencePage.nextOffset = referencePage.hasMore and nextOffset or JSON_NULL
+        for _, entry in ipairs(groups) do
+            entry.referencesTruncated = #entry.references < entry.referenceCount
+        end
     end
     return {
         groupCount = groupCount,
         groups = groups,
+        referencePage = referencePage,
         returnedGroupOffset = offset,
         returnedGroupCount = #groups,
         hasMore = lastIndex < groupCount,
@@ -4504,14 +4726,63 @@ function handlers.list_note_groups(payload)
     }
 end
 
-function handlers.create_note_group(payload)
-    payload = requireObject(payload, "payload")
-    local project = getProject()
+function writes.insertLibraryGroup(action, project, group, suggestedIndex, source)
+    local uuid = group:getUUID()
+    local expectedFingerprint = makeLibraryGroupFingerprint(group)
     local groupCountBefore = project:getNumNoteGroupsInLibrary()
     local groupUuidsBefore = {}
     for libraryIndex = 1, groupCountBefore do
         groupUuidsBefore[libraryIndex] = project:getNoteGroup(libraryIndex):getUUID()
     end
+    local libraryIndex
+    return writes.commit(action, project, 1, function()
+        libraryIndex = project:addNoteGroup(group, suggestedIndex)
+        if type(libraryIndex) ~= "number" then
+            libraryIndex = group:getIndexInParent()
+        end
+    end, function()
+        local groupCountAfter = project:getNumNoteGroupsInLibrary()
+        if groupCountAfter ~= groupCountBefore + 1 then
+            raiseUndoRequiredPostconditionError(
+                action,
+                "SynthV did not add exactly one library Note Group",
+                { libraryIndex = libraryIndex }
+            )
+        end
+        local inserted = project:getNoteGroup(libraryIndex)
+        if not inserted or inserted:getUUID() ~= uuid then
+            raiseUndoRequiredPostconditionError(
+                action,
+                "SynthV did not retain the created Note Group at the reported library index",
+                { libraryIndex = libraryIndex }
+            )
+        end
+        local beforeIndex = 1
+        for observedIndex = 1, groupCountAfter do
+            if observedIndex ~= libraryIndex then
+                local observedUuid = project:getNoteGroup(observedIndex):getUUID()
+                if observedUuid ~= groupUuidsBefore[beforeIndex] then
+                    raiseUndoRequiredPostconditionError(
+                        action,
+                        "SynthV did not preserve library Note Group order after creation",
+                        { libraryIndex = libraryIndex }
+                    )
+                end
+                beforeIndex = beforeIndex + 1
+            end
+        end
+        local result = serializeLibraryGroup(project, inserted, libraryIndex)
+        if result.fingerprint ~= expectedFingerprint then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV changed the inserted Note Group")
+        end
+        result.source = source
+        return result
+    end)
+end
+
+function handlers.create_note_group(payload)
+    payload = requireObject(payload, "payload")
+    local project = getProject()
     local name = optionalString(payload.name, "name", false) or "New Group"
     local suggestedIndex = optionalInteger(
         payload.suggestedIndex,
@@ -4523,50 +4794,14 @@ function handlers.create_note_group(payload)
         and requireArray(payload.notes, "notes", 0, 512) or json.array()
     local group = SV:create("NoteGroup")
     group:setName(name)
-    for noteIndex = 1, #noteInputs do
-        group:addNote(createNoteFromInput(noteInputs[noteIndex], "notes[" .. noteIndex .. "]"))
-    end
+    local prepared, expected = writes.prepareNotes(group, noteInputs)
+    for _, note in ipairs(prepared) do group:addNote(note) end
+    writes.verifyNotes(group, expected)
 
-    createUndoRecord(project)
-    local libraryIndex = project:addNoteGroup(group, suggestedIndex)
-    if type(libraryIndex) ~= "number" then
-        libraryIndex = group:getIndexInParent()
+    if group:getName() ~= name then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the requested Note Group name")
     end
-    local groupCountAfter = project:getNumNoteGroupsInLibrary()
-    if groupCountAfter ~= groupCountBefore + 1 then
-        raiseUndoRequiredPostconditionError(
-            "create_note_group",
-            "SynthV did not add exactly one library Note Group",
-            { libraryIndex = libraryIndex }
-        )
-    end
-    local inserted = project:getNoteGroup(libraryIndex)
-    if not inserted or inserted:getUUID() ~= group:getUUID() then
-        raiseUndoRequiredPostconditionError(
-            "create_note_group",
-            "SynthV did not retain the created Note Group at the reported library index",
-            { libraryIndex = libraryIndex }
-        )
-    end
-    local beforeIndex = 1
-    for observedIndex = 1, groupCountAfter do
-        if observedIndex ~= libraryIndex then
-            local observedUuid = project:getNoteGroup(observedIndex):getUUID()
-            if observedUuid ~= groupUuidsBefore[beforeIndex] then
-                raiseUndoRequiredPostconditionError(
-                    "create_note_group",
-                    "SynthV did not preserve library Note Group order after creation",
-                    { libraryIndex = libraryIndex }
-                )
-            end
-            beforeIndex = beforeIndex + 1
-        end
-    end
-    local result = serializeLibraryGroup(project, inserted, libraryIndex)
-    result.changedCount = 1
-    result.undoRecordCount = 1
-    result.verified = true
-    return result
+    return writes.insertLibraryGroup("create_note_group", project, group, suggestedIndex)
 end
 
 function handlers.clone_note_group(payload)
@@ -4605,58 +4840,152 @@ function handlers.clone_note_group(payload)
         1,
         project:getNumNoteGroupsInLibrary() + 1
     )
-    createUndoRecord(project)
-    local libraryIndex = project:addNoteGroup(cloned, suggestedIndex)
-    if type(libraryIndex) ~= "number" then
-        libraryIndex = cloned:getIndexInParent()
+    if cloned:getUUID() == sourceDescription.groupUuid
+        or cloned:getName() ~= (name or sourceGroup:getName())
+        or cloned:getNumNotes() ~= sourceGroup:getNumNotes()
+        or cloned:getNumPitchControls() ~= sourceGroup:getNumPitchControls() then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not prepare an independent Note Group clone")
     end
-    local result = serializeLibraryGroup(project, cloned, libraryIndex)
-    result.source = sourceDescription
-    return result
+    return writes.insertLibraryGroup("clone_note_group", project, cloned, suggestedIndex, sourceDescription)
 end
 
 function handlers.delete_note_group(payload)
     payload = requireObject(payload, "payload")
+    requireString(payload.expectedFingerprint, "expectedFingerprint", false)
     local project, group, libraryIndex = resolveLibraryGroup(payload)
+    writes.validateOwnership("delete_note_group", payload, project, group)
+    local uuid = group:getUUID()
     local groupCountBefore = project:getNumNoteGroupsInLibrary()
     local groupUuidsBefore = {}
     for index = 1, groupCountBefore do
         groupUuidsBefore[index] = project:getNoteGroup(index):getUUID()
     end
     local deleted = serializeLibraryGroup(project, group, libraryIndex)
-    createUndoRecord(project)
-    project:removeNoteGroup(libraryIndex)
-    local groupCountAfter = project:getNumNoteGroupsInLibrary()
-    if groupCountAfter ~= groupCountBefore - 1 then
-        raiseUndoRequiredPostconditionError(
-            "delete_note_group",
-            "SynthV did not remove exactly one library Note Group",
-            { libraryIndex = libraryIndex }
-        )
-    end
-    local expectedIndex = 1
-    for observedIndex = 1, groupCountAfter do
-        if expectedIndex == libraryIndex then
-            expectedIndex = expectedIndex + 1
-        end
-        local observedUuid = project:getNoteGroup(observedIndex):getUUID()
-        if observedUuid ~= groupUuidsBefore[expectedIndex] then
+    return writes.commit("delete_note_group", project, 1, function()
+        project:removeNoteGroup(libraryIndex)
+    end, function()
+        local groupCountAfter = project:getNumNoteGroupsInLibrary()
+        if groupCountAfter ~= groupCountBefore - 1 then
             raiseUndoRequiredPostconditionError(
                 "delete_note_group",
-                "SynthV did not preserve library Note Group order after deletion",
+                "SynthV did not remove exactly one library Note Group",
                 { libraryIndex = libraryIndex }
             )
         end
-        expectedIndex = expectedIndex + 1
+        if writes.countReferences(project, uuid) ~= 0 then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV retained references to the deleted Group")
+        end
+        local expectedIndex = 1
+        for observedIndex = 1, groupCountAfter do
+            if expectedIndex == libraryIndex then
+                expectedIndex = expectedIndex + 1
+            end
+            local observedUuid = project:getNoteGroup(observedIndex):getUUID()
+            if observedUuid ~= groupUuidsBefore[expectedIndex] then
+                raiseUndoRequiredPostconditionError(
+                    "delete_note_group",
+                    "SynthV did not preserve library Note Group order after deletion",
+                    { libraryIndex = libraryIndex }
+                )
+            end
+            expectedIndex = expectedIndex + 1
+        end
+        return {
+            deletedGroup = deleted,
+            removedReferenceCount = deleted.referenceCount,
+            groupCount = groupCountAfter
+        }
+    end)
+end
+
+-- Generic reference writes accept host field names. Translate once so that
+-- both entry points use the same ranges, capability checks and mode merge.
+function writes.prepareVoice(reference, rawVoice)
+    local parameters = {}
+    local payload = { parameters = parameters }
+    local parameterNames = {}
+    for name, definition in pairs(GROUP_VOICE_PARAMETERS) do
+        parameterNames[definition.hostKey] = name
     end
-    return {
-        deletedGroup = deleted,
-        removedReferenceCount = deleted.referenceCount,
-        groupCount = groupCountAfter,
-        changedCount = 1,
-        undoRecordCount = 1,
-        verified = true
-    }
+    for key, value in pairs(requireObject(rawVoice, "voice")) do
+        if parameterNames[key] then
+            parameters[parameterNames[key]] = value
+        elseif key == "singers" or key == "spacing" then
+            payload.experimentalUnison = payload.experimentalUnison or {}
+            payload.experimentalUnison[key] = value
+        elseif key == "vocalModeParams" then
+            local modes = json.array()
+            for name, axes in pairs(requireObject(value, "voice.vocalModeParams")) do
+                local mode = { name = name }
+                for axis, number in pairs(requireObject(axes, "voice.vocalModeParams." .. name)) do
+                    if axis == "name" then
+                        raiseBridgeError("INVALID_ARGUMENT", "A Vocal Mode name must be its map key")
+                    end
+                    mode[axis] = number
+                end
+                modes[#modes + 1] = mode
+            end
+            payload.vocalModes = modes
+        else
+            raiseBridgeError("INVALID_ARGUMENT", "voice contains an unsupported field", { field = key })
+        end
+    end
+    return prepareGroupVoiceUpdate(reference, payload)
+end
+
+function writes.prepareReference(reference, payload)
+    local muted = optionalBoolean(payload.muted, "muted")
+    local timeOffset = optionalInteger(payload.timeOffset, "timeOffset", 0)
+    local pitchOffset = optionalInteger(payload.pitchOffset, "pitchOffset", -127, 127)
+    local onset, duration, voice, checks, modes, allowAdditional
+    if isProvided(payload.timeRange) then
+        local range = requireObject(payload.timeRange, "timeRange")
+        onset = requireInteger(range.onset, "timeRange.onset", 0)
+        duration = requireInteger(range.duration, "timeRange.duration", 1)
+    end
+    if isProvided(payload.voice) then
+        if reference:isInstrumental() then
+            raiseBridgeError("INVALID_ARGUMENT", "Instrumental references do not expose vocal voice properties")
+        end
+        voice, checks, modes, allowAdditional = writes.prepareVoice(reference, payload.voice)
+    end
+
+    local function differences(target)
+        local changed = {}
+        if muted ~= nil and target:isMuted() ~= muted then changed.muted = true end
+        if timeOffset and target:getTimeOffset() ~= timeOffset then changed.timeOffset = true end
+        if pitchOffset and target:getPitchOffset() ~= pitchOffset then changed.pitchOffset = true end
+        if onset and (target:getOnset() ~= onset or target:getDuration() ~= duration) then
+            changed.timeRange = true
+        end
+        if voice and not runtimeState.groupVoiceChecksSatisfied(
+            target:getVoice(), checks, modes, allowAdditional
+        ) then
+            changed.voice = true
+        end
+        return changed
+    end
+    local changed = differences(reference)
+    local count = 0
+    for _ in pairs(changed) do count = count + 1 end
+    local function apply(target)
+        if changed.muted then target:setMuted(muted) end
+        if changed.timeOffset then target:setTimeOffset(timeOffset) end
+        if changed.pitchOffset then target:setPitchOffset(pitchOffset) end
+        if onset and (changed.timeRange or changed.timeOffset) then
+            target:setTimeRange(onset, duration)
+        end
+        if changed.voice then target:setVoice(voice) end
+    end
+    local function verify(target)
+        local field = next(differences(target))
+        if field then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain a requested Group Reference field", {
+                field = field
+            })
+        end
+    end
+    return apply, verify, count
 end
 
 function handlers.add_group_reference(payload)
@@ -4674,67 +5003,55 @@ function handlers.add_group_reference(payload)
     })
     local reference = SV:create("NoteGroupReference")
     reference:setTarget(group)
-    local timeOffset = optionalInteger(payload.timeOffset, "timeOffset", 0)
-    local pitchOffset = optionalInteger(payload.pitchOffset, "pitchOffset", -127, 127)
-    local muted = optionalBoolean(payload.muted, "muted")
-    local voice = isProvided(payload.voice) and requireObject(payload.voice, "voice") or nil
-    local timeRange = nil
-    if isProvided(payload.timeRange) then
-        local rawRange = requireObject(payload.timeRange, "timeRange")
-        timeRange = {
-            onset = requireInteger(rawRange.onset, "timeRange.onset", 0),
-            duration = requireInteger(rawRange.duration, "timeRange.duration", 1)
-        }
-    end
-    if timeOffset ~= nil then reference:setTimeOffset(timeOffset) end
-    if pitchOffset ~= nil then reference:setPitchOffset(pitchOffset) end
-    if muted ~= nil then reference:setMuted(muted) end
-    if voice ~= nil then reference:setVoice(voice) end
-    if timeRange ~= nil then reference:setTimeRange(timeRange.onset, timeRange.duration) end
+    local apply, verify = writes.prepareReference(reference, payload)
+    apply(reference)
+    verify(reference)
 
     local groupCountBefore = track:getNumGroups()
-    local referenceCountBefore = countGroupReferences(project, group)
+    local targetUuid = group:getUUID()
+    local referenceCountBefore = writes.countReferences(project, targetUuid)
     local expectedReferenceFingerprint = makeReferenceFingerprint(reference)
-    createUndoRecord(project)
-    local groupIndex = track:addGroupReference(reference)
-    if type(groupIndex) ~= "number" then
-        groupIndex = reference:getIndexInParent()
-    end
-    if track:getNumGroups() ~= groupCountBefore + 1 then
-        raiseUndoRequiredPostconditionError(
-            "add_group_reference",
-            "SynthV did not add exactly one Group Reference",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    local observedReference = track:getGroupReference(groupIndex)
-    if not observedReference
-        or observedReference:isInstrumental()
-        or not observedReference:getTarget()
-        or observedReference:getTarget():getUUID() ~= group:getUUID()
-        or makeReferenceFingerprint(observedReference)
-            ~= expectedReferenceFingerprint then
-        raiseUndoRequiredPostconditionError(
-            "add_group_reference",
-            "SynthV did not retain the requested Group Reference",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    if countGroupReferences(project, group) ~= referenceCountBefore + 1 then
-        raiseUndoRequiredPostconditionError(
-            "add_group_reference",
-            "SynthV did not update the shared Note Group reference count",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    return {
-        trackIndex = trackIndex,
-        group = serializeGroup(observedReference, groupIndex, 0, 0),
-        track = serializeTrackSummary(track, trackIndex),
-        changedCount = 1,
-        undoRecordCount = 1,
-        verified = true
-    }
+    local groupIndex
+    return writes.commit("add_group_reference", project, 1, function()
+        groupIndex = track:addGroupReference(reference)
+        if type(groupIndex) ~= "number" then
+            groupIndex = reference:getIndexInParent()
+        end
+    end, function()
+        if track:getNumGroups() ~= groupCountBefore + 1 then
+            raiseUndoRequiredPostconditionError(
+                "add_group_reference",
+                "SynthV did not add exactly one Group Reference",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        local observedReference = track:getGroupReference(groupIndex)
+        if not observedReference
+            or observedReference:isInstrumental()
+            or not observedReference:getTarget()
+            or observedReference:getTarget():getUUID() ~= targetUuid
+            or makeReferenceFingerprint(observedReference)
+                ~= expectedReferenceFingerprint then
+            raiseUndoRequiredPostconditionError(
+                "add_group_reference",
+                "SynthV did not retain the requested Group Reference",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        verify(observedReference)
+        if writes.countReferences(project, targetUuid) ~= referenceCountBefore + 1 then
+            raiseUndoRequiredPostconditionError(
+                "add_group_reference",
+                "SynthV did not update the shared Note Group reference count",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        return {
+            trackIndex = trackIndex,
+            group = serializeGroup(observedReference, groupIndex, 0, 0),
+            track = serializeTrackSummary(track, trackIndex)
+        }
+    end)
 end
 
 function handlers.clone_group_reference(payload)
@@ -5225,6 +5542,8 @@ function handlers.get_group_voice(payload)
     return result
 end
 
+-- Keep the read helpers scoped to their handlers. Lua limits active chunk locals.
+do
 local function requestedRangeMatch(payload)
     local rangeMatch =
         optionalString(payload.rangeMatch, "rangeMatch", false) or "overlap"
@@ -5237,28 +5556,66 @@ local function requestedRangeMatch(payload)
     return rangeMatch
 end
 
-local function findFirstNoteOnsetAtLeast(
-    group,
-    timeOffset,
-    targetPosition
-)
-    local left = 1
-    local right = group:getNumNotes() + 1
+-- Both the Group and a sorted subset of its indices are ordered by onset.
+-- Use two bounds for a closed window, including ties at either endpoint.
+local function findOnsetRange(group, timeOffset, startBlick, endBlick, count, indices)
     local inspectedCount = 0
-    while left < right do
-        local middle = math.floor((left + right) / 2)
-        local note = group:getNote(middle)
-        inspectedCount = inspectedCount + 1
-        if note:getOnset() + timeOffset < targetPosition then
-            left = middle + 1
-        else
-            right = middle
+    local function findFirstNoteOnsetAtLeast(left, position, excludeEqual)
+        local right = count + 1
+        while left < right do
+            local middle = math.floor((left + right) / 2)
+            local note = group:getNote(indices and indices[middle] or middle)
+            local onset = note:getOnset() + timeOffset
+            inspectedCount = inspectedCount + 1
+            if onset < position or (excludeEqual and onset == position) then
+                left = middle + 1
+            else
+                right = middle
+            end
         end
+        return left
     end
-    return left, inspectedCount
+    local first = findFirstNoteOnsetAtLeast(1, startBlick, false)
+    local last = findFirstNoteOnsetAtLeast(first, endBlick, true) - 1
+    return first, last, inspectedCount
 end
 
-function handlers.get_note_phoneme_data(payload)
+local function computationCoverage(requested, received, valid)
+    local state = requested == 0 and "notRequested"
+        or received == nil and "unavailable"
+        or received == 0 and "pending"
+        or received < requested and "partial"
+        or "ready"
+    return {
+        state = state,
+        requestedCount = requested,
+        receivedCount = received or 0,
+        validCount = valid
+    }
+end
+
+-- The host can return one empty string per note. Array length alone only
+-- describes delivery, not whether any usable pronunciation was computed.
+local function phonemeCoverageForPage(requested, received, valid)
+    local coverage = computationCoverage(requested, received, valid)
+    if coverage.state == "ready" and valid == 0 then coverage.state = "empty" end
+    return coverage
+end
+
+local function hasPronunciation(value)
+    return type(value) == "string" and value:find("%S") ~= nil
+end
+
+local function serializeComputedAttributes(attributes)
+    local value = sanitizeForJson(attributes)
+    if type(value) == "table" and type(value.phonemes) == "table"
+        and next(value.phonemes) == nil then
+        value.phonemes = json.array()
+    end
+    return value
+end
+
+local function readNotePhonemeData(payload, selectionContext, selectedNoteIndices)
     payload = requireObject(payload, "payload")
     local mode = responseMode(payload)
     local project, _track, trackIndex, reference, group, groupIndex = resolveGroup(payload)
@@ -5333,16 +5690,18 @@ function handlers.get_note_phoneme_data(payload)
         table.sort(requestedNoteIndices)
     end
 
-    local computedPhonemes = json.array()
+    local computedPhonemes
     if includeComputedPhonemes then
-        computedPhonemes = SV:getPhonemesForGroup(reference)
+        computedPhonemes = safeCall(function() return SV:getPhonemesForGroup(reference) end)
     end
+    local receivedPhonemes, validPhonemes = 0, 0
     local computedAttributes = json.array()
     if includeComputedAttributes then
         computedAttributes = SV:getComputedAttributesForGroup(reference)
     end
-    local selectionContext, selectedNoteIndices =
-        getTargetSelectionContext(reference, group)
+    if not selectionContext then
+        selectionContext, selectedNoteIndices = getTargetSelectionContext(reference, group)
+    end
     local notes = json.array()
     local matchedNoteCount = 0
     local scannedNoteCount = 0
@@ -5400,15 +5759,17 @@ function handlers.get_note_phoneme_data(payload)
             phonemeAttributes = phonemeAttributes
         }
         if includeComputedPhonemes then
-            serialized.computedPhonemes =
-                valueOrNull(computedPhonemes[noteIndex])
+            local value = computedPhonemes and computedPhonemes[noteIndex]
+            serialized.computedPhonemes = valueOrNull(value)
+            if value ~= nil then receivedPhonemes = receivedPhonemes + 1 end
+            if hasPronunciation(value) then validPhonemes = validPhonemes + 1 end
         end
         if includeRawAttributes then
             serialized.attributes = sanitizedAttributes
         end
         if includeComputedAttributes then
             serialized.computedAttributes =
-                valueOrNull(sanitizeForJson(computedAttributes[noteIndex]))
+                serializeComputedAttributes(computedAttributes[noteIndex])
         end
         if mode == "compact" then
             if timeAxis == nil then
@@ -5435,65 +5796,53 @@ function handlers.get_note_phoneme_data(payload)
         notes[#notes + 1] = serialized
     end
 
-    if not hasStartSeconds then
-        local sourceCount = requestedNoteIndices ~= nil
-            and #requestedNoteIndices
-            or noteCount
-        matchedNoteCount = sourceCount
-        local firstResult = math.min(offset + 1, sourceCount + 1)
-        local lastResult = math.min(offset + limit, sourceCount)
-        for sourceIndex = firstResult, lastResult do
-            local noteIndex = requestedNoteIndices ~= nil
-                and requestedNoteIndices[sourceIndex]
-                or sourceIndex
-            local note = group:getNote(noteIndex)
-            scannedNoteCount = scannedNoteCount + 1
-            serializeMatchedNote(
-                noteIndex,
-                note,
-                note:getOnset() + timeOffset,
-                note:getEnd() + timeOffset
+    local sourceCount = requestedNoteIndices and #requestedNoteIndices or noteCount
+    -- Ends need not be sorted. Scan just the prefix which can contain earlier
+    -- sustains, then count in-window starts from the two inclusive bounds.
+    -- If one page covers the entire overlap source a direct sweep costs less.
+    local first, last = 1, sourceCount
+    if hasStartSeconds then
+        if rangeMatch == "overlap" and sourceCount <= limit then
+            first = sourceCount + 1
+        else
+            if requestedNoteIndices and rangeMatch == "onset" then scanMode = "index_onset_range" end
+            first, last, scannedNoteCount = findOnsetRange(
+                group, timeOffset, startBlick, endBlick, sourceCount, requestedNoteIndices
             )
         end
-    else
-        local sourceCount = requestedNoteIndices ~= nil
-            and #requestedNoteIndices
-            or noteCount
-        local firstSourceIndex = 1
-        if rangeMatch == "onset" and requestedNoteIndices == nil then
-            firstSourceIndex, scannedNoteCount =
-                findFirstNoteOnsetAtLeast(group, timeOffset, startBlick)
-        elseif rangeMatch == "onset" then
-            scanMode = "index_onset_range"
-        end
-        for sourceIndex = firstSourceIndex, sourceCount do
-            local noteIndex = requestedNoteIndices ~= nil
-                and requestedNoteIndices[sourceIndex]
-                or sourceIndex
-            local note = group:getNote(noteIndex)
-            scannedNoteCount = scannedNoteCount + 1
-            local absoluteOnset = note:getOnset() + timeOffset
-            if absoluteOnset > endBlick then
-                break
-            end
-            local absoluteEnd = note:getEnd() + timeOffset
-            local matchesRange = rangeMatch == "onset"
-                and absoluteOnset >= startBlick
-                or absoluteEnd >= startBlick
-            if matchesRange then
+    end
+    local function sourceNote(index)
+        local noteIndex = requestedNoteIndices and requestedNoteIndices[index] or index
+        scannedNoteCount = scannedNoteCount + 1
+        return noteIndex, group:getNote(noteIndex)
+    end
+    if hasStartSeconds and rangeMatch == "overlap" then
+        for sourceIndex = 1, first - 1 do
+            local noteIndex, note = sourceNote(sourceIndex)
+            local onset = note:getOnset() + timeOffset
+            if onset > endBlick then break end
+            local ending = note:getEnd() + timeOffset
+            if ending >= startBlick then
                 matchedNoteCount = matchedNoteCount + 1
                 if matchedNoteCount > offset and #notes < limit then
-                    serializeMatchedNote(
-                        noteIndex,
-                        note,
-                        absoluteOnset,
-                        absoluteEnd
-                    )
+                    serializeMatchedNote(noteIndex, note, onset, ending)
                 end
             end
         end
     end
+    local firstResult = first + math.max(0, offset - matchedNoteCount)
+    local lastResult = math.min(last, firstResult + limit - #notes - 1)
+    matchedNoteCount = matchedNoteCount + last - first + 1
+    for sourceIndex = firstResult, lastResult do
+        local noteIndex, note = sourceNote(sourceIndex)
+        serializeMatchedNote(noteIndex, note, note:getOnset() + timeOffset, note:getEnd() + timeOffset)
+    end
 
+    local coverage = phonemeCoverageForPage(
+        includeComputedPhonemes and #notes or 0,
+        computedPhonemes and receivedPhonemes,
+        validPhonemes
+    )
     return {
         trackIndex = trackIndex,
         groupIndex = groupIndex,
@@ -5505,9 +5854,7 @@ function handlers.get_note_phoneme_data(payload)
         returnedNoteCount = #notes,
         hasMore = matchedNoteCount > offset + #notes,
         computedPhonemesIncluded = includeComputedPhonemes,
-        phonemesPending = includeComputedPhonemes
-            and noteCount > 0
-            and #computedPhonemes == 0,
+        phonemesPending = coverage.state == "pending" or coverage.state == "partial",
         attributesPending = includeComputedAttributes
             and noteCount > 0
             and #computedAttributes == 0,
@@ -5521,7 +5868,18 @@ function handlers.get_note_phoneme_data(payload)
             hasStartSeconds and rangeMatch == "onset" or false,
         responseMode = mode,
         notes = notes
-    }
+    }, coverage, hasStartSeconds and {
+        startPosition = startBlick,
+        endPosition = endBlick,
+        startSeconds = startSeconds,
+        endSeconds = endSeconds
+    } or nil
+end
+
+function handlers.get_note_phoneme_data(payload)
+    local data, coverage = readNotePhonemeData(payload)
+    data.phonemeCoverage = coverage
+    return data
 end
 
 local function roundedMetric(value)
@@ -5534,15 +5892,16 @@ local function roundedMetric(value)
     return math.ceil(value * 10000 - 0.5) / 10000
 end
 
-local function compactPhraseNoteDefaults(notes)
+local function compactPhraseNoteDefaults(notes, keepCoordinates)
     for index = 1, #notes do
         local note = notes[index]
-        note.absoluteOnsetSeconds =
-            roundedMetric(note.absoluteOnsetSeconds)
-        note.absoluteEndSeconds =
-            roundedMetric(note.absoluteEndSeconds)
-        note.absoluteDurationSeconds =
-            roundedMetric(note.absoluteDurationSeconds)
+        if keepCoordinates then
+            note.absoluteEnd = note.absoluteOnset + note.duration
+        else
+            note.absoluteOnsetSeconds = roundedMetric(note.absoluteOnsetSeconds)
+            note.absoluteEndSeconds = roundedMetric(note.absoluteEndSeconds)
+            note.absoluteDurationSeconds = roundedMetric(note.absoluteDurationSeconds)
+        end
         if note.selected == false then
             note.selected = nil
         end
@@ -5745,12 +6104,9 @@ local function serializePhraseVoice(reference, trackIndex, groupIndex)
     }
 end
 
-local function summarizePhraseAutomationRange(
-    automation,
-    serialized,
-    beginPosition,
-    endPosition
-)
+local function summarizePhraseAutomationRange(automation, window)
+    if not window then return { included = false } end
+    local beginPosition, endPosition = window.beginGroupPosition, window.endGroupPosition
     local rawPoints = automation:getPoints(beginPosition, endPosition)
     local middlePosition = math.floor((beginPosition + endPosition) / 2)
     local startValue = automation:get(beginPosition)
@@ -5763,10 +6119,6 @@ local function summarizePhraseAutomationRange(
         maximumValue = math.max(maximumValue, rawPoints[index][2])
     end
     return {
-        parameter = serialized.parameter,
-        interpolation = serialized.interpolation,
-        fingerprint = serialized.fingerprint,
-        totalPointCount = serialized.pointCount,
         pointCountInRange = #rawPoints,
         samples = {
             start = roundedMetric(startValue),
@@ -5779,74 +6131,124 @@ local function summarizePhraseAutomationRange(
     }
 end
 
-local function summarizePhraseAutomation(
-    group,
-    parameterName,
-    beginPosition,
-    endPosition
-)
-    local automation, serialized = serializeAutomation(group, parameterName)
-    return summarizePhraseAutomationRange(
-        automation,
-        serialized,
-        beginPosition,
-        endPosition
-    )
-end
-
-local function summarizeComputedPitch(
-    reference,
-    startPosition,
-    endPosition,
-    frames
-)
-    if frames <= 0 or startPosition == JSON_NULL or endPosition == JSON_NULL then
-        return {
-            included = false
-        }
-    end
-    local interval = frames == 1
-        and math.max(1, endPosition - startPosition)
-        or math.max(1, math.floor((endPosition - startPosition) / (frames - 1)))
-    local rawPitch = SV:getComputedPitchForGroup(
-        reference,
-        startPosition,
-        interval,
-        frames
-    )
-    local minimumPitch = nil
-    local maximumPitch = nil
-    local pitchTotal = 0
-    local voicedFrames = 0
-    for index = 1, frames do
-        local value = rawPitch[index]
-        if type(value) == "number" then
-            minimumPitch = minimumPitch == nil
-                and value
-                or math.min(minimumPitch, value)
-            maximumPitch = maximumPitch == nil
-                and value
-                or math.max(maximumPitch, value)
-            pitchTotal = pitchTotal + value
-            voicedFrames = voicedFrames + 1
+local function readPhraseAutomation(group, parameters, includes, windows, multiRange)
+    local summaries = json.array()
+    local definitions = includes.automationDefinitions and json.array() or nil
+    local seen = {}
+    for index, name in ipairs(parameters) do
+        local parameter = requireString(name, "automationParameters[" .. index .. "]", false)
+        if seen[parameter] then
+            raiseBridgeError("INVALID_ARGUMENT", "automationParameters contains a duplicate", {
+                parameter = parameter
+            })
+        end
+        seen[parameter] = true
+        local definition
+        if includes.automation and windows then
+            local curve, serialized = serializeAutomation(group, parameter)
+            definition = serialized.definition
+            local summary
+            if multiRange then
+                summary = { ranges = json.array() }
+                for rangeIndex, window in ipairs(windows) do
+                    local range = summarizePhraseAutomationRange(curve, window)
+                    range.rangeIndex = rangeIndex
+                    summary.ranges[rangeIndex] = range
+                end
+            else
+                summary = summarizePhraseAutomationRange(curve, windows[1])
+            end
+            summary.parameter = serialized.parameter
+            summary.interpolation = serialized.interpolation
+            summary.fingerprint = serialized.fingerprint
+            summary.totalPointCount = serialized.pointCount
+            summaries[index] = summary
+        elseif definitions then
+            -- Definitions alone need neither the full curve nor a write guard.
+            local curve = safeCall(function() return group:getParameter(parameter) end)
+            if not curve then
+                raiseBridgeError("PARAMETER_NOT_FOUND", "SynthV does not expose this automation parameter", {
+                    parameter = parameter
+                })
+            end
+            definition = curve:getDefinition()
+        end
+        if definitions then
+            definitions[index] = { parameter = parameter, definition = definition }
         end
     end
+    return summaries, definitions
+end
+
+-- Host arrays can be short while computation is in progress. A returned
+-- unvoiced frame is present even though it has no finite pitch value.
+local function readComputedPitch(reference, startPosition, interval, frames)
+    local raw = safeCall(function()
+        return SV:getComputedPitchForGroup(reference, startPosition, interval, frames)
+    end)
+    local values = json.array()
+    local received, valid = 0, 0
+    if type(raw) == "table" then
+        local last = 0
+        for index, value in pairs(raw) do
+            if type(index) == "number" and index >= 1 and index <= frames then
+                received = received + 1
+                last = math.max(last, index)
+                local pitch = type(value) == "number" and sanitizeForJson(value)
+                if type(pitch) == "number" then
+                    values[index] = pitch
+                    valid = valid + 1
+                end
+            end
+        end
+        for index = 1, last do
+            if values[index] == nil then values[index] = JSON_NULL end
+        end
+    else
+        received = nil
+    end
+    local coverage = computationCoverage(frames, received, valid)
     return {
-        included = true,
-        requestedFrames = frames,
-        returnedFrames = #rawPitch,
-        voicedFrames = voicedFrames,
-        pending = #rawPitch == 0,
         interval = interval,
-        minimumPitch = roundedMetric(minimumPitch),
-        maximumPitch = roundedMetric(maximumPitch),
-        pitchRangeSemitones = minimumPitch ~= nil
-            and roundedMetric(maximumPitch - minimumPitch)
-            or JSON_NULL,
-        meanPitch = voicedFrames > 0
-            and roundedMetric(pitchTotal / voicedFrames)
-            or JSON_NULL
-    }
+        requestedFrames = frames,
+        returnedFrames = coverage.receivedCount,
+        validFrames = valid,
+        state = coverage.state,
+        pending = coverage.state == "pending" or coverage.state == "partial",
+        values = values
+    }, coverage
+end
+
+local function summarizeComputedPitch(reference, window, frames)
+    if frames == 0 or not window then
+        return { included = false }, computationCoverage(0, 0, 0)
+    end
+    local span = window.endPosition - window.startPosition
+    frames = math.min(frames, span + 1)
+    local interval = frames == 1 and math.max(1, span)
+        or math.floor(span / (frames - 1))
+    local result, coverage = readComputedPitch(
+        reference, window.startPosition, interval, frames
+    )
+    local minimumPitch, maximumPitch
+    local pitchTotal = 0
+    for _, value in ipairs(result.values) do
+        if value ~= JSON_NULL then
+            minimumPitch = math.min(minimumPitch or value, value)
+            maximumPitch = math.max(maximumPitch or value, value)
+            pitchTotal = pitchTotal + value
+        end
+    end
+    result.values = nil
+    result.included = true
+    result.voicedFrames = coverage.validCount
+    result.minimumPitch = roundedMetric(minimumPitch)
+    result.maximumPitch = roundedMetric(maximumPitch)
+    result.pitchRangeSemitones = minimumPitch ~= nil
+        and roundedMetric(maximumPitch - minimumPitch) or JSON_NULL
+    result.meanPitch = coverage.validCount > 0
+        and roundedMetric(pitchTotal / coverage.validCount) or JSON_NULL
+    return result, coverage
 end
 
 local function applyPhrasePageCursor(payload, group)
@@ -5982,8 +6384,6 @@ local function collectPhraseRanges(
             endSeconds = endSeconds,
             startPosition = startPosition,
             endPosition = endPosition,
-            beginGroupPosition = math.max(0, startPosition - timeOffset),
-            endGroupPosition = math.max(0, endPosition - timeOffset),
             noteIndices = json.array()
         }
         if isProvided(value.label) then
@@ -6008,41 +6408,45 @@ local function collectPhraseRanges(
             or math.max(maximumEndSeconds, endSeconds)
     end
 
-    local firstNoteIndex = 1
     local scannedNoteCount = 0
-    if rangeMatch == "onset" then
-        firstNoteIndex, scannedNoteCount = findFirstNoteOnsetAtLeast(
-            group,
-            timeOffset,
-            minimumStart
-        )
-    end
     local matched = {}
     local noteIndices = json.array()
-    for noteIndex = firstNoteIndex, group:getNumNotes() do
-        local note = group:getNote(noteIndex)
-        scannedNoteCount = scannedNoteCount + 1
-        local absoluteOnset = note:getOnset() + timeOffset
-        if absoluteOnset > maximumEnd then
-            break
+    local function addMatch(range, noteIndex)
+        range.noteIndices[#range.noteIndices + 1] = noteIndex
+        if matched[noteIndex] then return end
+        matched[noteIndex] = true
+        noteIndices[#noteIndices + 1] = noteIndex
+        if #noteIndices > 256 then
+            raiseBridgeError(
+                "RANGE_RESULT_LIMIT_EXCEEDED",
+                "The combined ranges match more than 256 notes; split the request into smaller batches."
+            )
         end
-        local absoluteEnd = note:getEnd() + timeOffset
-        for rangeIndex = 1, #ranges do
-            local range = ranges[rangeIndex]
-            local matches = rangeMatch == "onset"
-                and absoluteOnset >= range.startPosition
-                or absoluteEnd >= range.startPosition
-            if matches and absoluteOnset <= range.endPosition then
-                range.noteIndices[#range.noteIndices + 1] = noteIndex
-                if not matched[noteIndex] then
-                    matched[noteIndex] = true
-                    noteIndices[#noteIndices + 1] = noteIndex
-                    if #noteIndices > 256 then
-                        raiseBridgeError(
-                            "RANGE_RESULT_LIMIT_EXCEEDED",
-                            "The combined ranges match more than 256 notes; split the request into smaller batches."
-                        )
-                    end
+    end
+    local noteCount = group:getNumNotes()
+    if rangeMatch == "onset" then
+        -- Skip the gaps between sparse ranges. Each note is serialized once
+        -- even when multiple windows include the same onset.
+        for _, range in ipairs(ranges) do
+            local first, last, inspected = findOnsetRange(
+                group, timeOffset, range.startPosition, range.endPosition, noteCount
+            )
+            scannedNoteCount = scannedNoteCount + inspected
+            for noteIndex = first, last do
+                addMatch(range, noteIndex)
+            end
+        end
+        table.sort(noteIndices)
+    else
+        for noteIndex = 1, noteCount do
+            local note = group:getNote(noteIndex)
+            scannedNoteCount = scannedNoteCount + 1
+            local absoluteOnset = note:getOnset() + timeOffset
+            if absoluteOnset > maximumEnd then break end
+            local absoluteEnd = note:getEnd() + timeOffset
+            for _, range in ipairs(ranges) do
+                if absoluteEnd >= range.startPosition and absoluteOnset <= range.endPosition then
+                    addMatch(range, noteIndex)
                 end
             end
         end
@@ -6060,6 +6464,10 @@ local function collectPhraseRanges(
 end
 
 local PHRASE_INCLUDE_KEYS = {
+    coordinates = true,
+    pitchControls = true,
+    automationDefinitions = true,
+    computationState = true,
     notes = true,
     voice = true,
     automation = true,
@@ -6083,7 +6491,7 @@ local function phraseIncludes(payload)
             diagnostics = true
         }
     end
-    local requested = requireArray(payload.include, "include", 0, 8)
+    local requested = requireArray(payload.include, "include")
     local result = {}
     for index = 1, #requested do
         local name = requireString(
@@ -6139,6 +6547,73 @@ local function phraseBounds(notes)
     return result
 end
 
+-- All consumers use the same closed windows. Keep matching sustains separate
+-- from the requested interval, and never sample before this reference starts.
+local function phraseWindow(requested, matched, timeOffset)
+    local bounds = requested or matched
+    if not bounds or bounds.endPosition == JSON_NULL or bounds.endPosition < timeOffset then
+        return nil
+    end
+    local start = math.max(bounds.startPosition, timeOffset)
+    return {
+        startPosition = start,
+        endPosition = bounds.endPosition,
+        beginGroupPosition = start - timeOffset,
+        endGroupPosition = bounds.endPosition - timeOffset
+    }
+end
+
+local function phraseCoordinates(timeAxis, timeOffset, requested, matched, sampled, marks)
+    local function coordinates(bounds)
+        if not bounds or bounds.startPosition == JSON_NULL then return JSON_NULL end
+        return {
+            startPosition = bounds.startPosition,
+            endPosition = bounds.endPosition,
+            beginGroupPosition = bounds.startPosition - timeOffset,
+            endGroupPosition = bounds.endPosition - timeOffset,
+            startSeconds = bounds.startSeconds or timeAxis:getSecondsFromBlick(bounds.startPosition),
+            endSeconds = bounds.endSeconds or timeAxis:getSecondsFromBlick(bounds.endPosition)
+        }
+    end
+    local tempos = json.array()
+    local bounds = requested or matched
+    if bounds.startPosition ~= JSON_NULL then
+        tempos[1] = timeAxis:getTempoMarkAt(bounds.startPosition)
+        for _, mark in ipairs(marks) do
+            if mark.position > bounds.startPosition and mark.position <= bounds.endPosition then
+                tempos[#tempos + 1] = mark
+            end
+        end
+    end
+    return {
+        requestedRange = coordinates(requested),
+        matchedNoteSpan = coordinates(matched),
+        sampledRange = coordinates(sampled),
+        tempoMarks = tempos
+    }
+end
+
+local function phrasePitchControls(group, windows)
+    local controls = json.array()
+    local pointCount = 0
+    for index = 1, group:getNumPitchControls() do
+        local control = group:getPitchControl(index)
+        local position = control:getPosition()
+        for _, window in ipairs(windows) do
+            if window and position >= window.beginGroupPosition and position <= window.endGroupPosition then
+                local serialized = serializePitchControl(group, control, index)
+                pointCount = pointCount + (serialized.points and #serialized.points or 0)
+                if #controls >= 512 or pointCount > 10000 then
+                    raiseBridgeError("INVALID_ARGUMENT", "Too many pitch controls or points. Narrow the phrase window.")
+                end
+                controls[#controls + 1] = serialized
+                break
+            end
+        end
+    end
+    return controls
+end
+
 function handlers.get_phrase_context(payload)
     payload = requireObject(payload, "payload")
     local phrasePayload = {}
@@ -6148,7 +6623,26 @@ function handlers.get_phrase_context(payload)
     local includes = phraseIncludes(phrasePayload)
 
     local locatorSource = "explicit"
-    if not isProvided(phrasePayload.trackIndex) then
+    if optionalBoolean(phrasePayload.useArrangementSelection, "useArrangementSelection") then
+        if isProvided(phrasePayload.trackIndex) or isProvided(phrasePayload.groupIndex)
+            or isProvided(phrasePayload.groupUuid) or isProvided(phrasePayload.pageCursor) then
+            raiseBridgeError("INVALID_ARGUMENT", "Use arrangement selection without explicit locators or a cursor")
+        end
+        local selection = safeCall(function() return SV:getArrangement():getSelection() end)
+        if not selection or safeCall(function() return selection:hasUnfinishedEdits() end) == true then
+            raiseBridgeError("SELECTION_UNAVAILABLE", "Wait for the arrangement edit to finish")
+        end
+        local groups = safeCall(function() return selection:getSelectedGroups() end, {})
+        local selected = #groups == 1 and locateReference(groups[1])
+        if not selected or selected.instrumental then
+            raiseBridgeError("SELECTION_UNAVAILABLE", "Select exactly one vocal Group in the arrangement")
+        end
+        phrasePayload.trackIndex = selected.trackIndex
+        phrasePayload.groupIndex = selected.groupIndex
+        phrasePayload.groupUuid = selected.groupUuid
+        if phrasePayload.preferSelectedNotes == nil then phrasePayload.preferSelectedNotes = false end
+        locatorSource = "arrangement_selection"
+    elseif not isProvided(phrasePayload.trackIndex) then
         if isProvided(phrasePayload.groupIndex)
             or isProvided(phrasePayload.groupUuid) then
             raiseBridgeError(
@@ -6233,13 +6727,36 @@ function handlers.get_phrase_context(payload)
         256,
         64
     )
-    if hasMultipleRanges then
+    local selectedPage
+    if scopeSource == "selected_notes" then
+        local selected = phrasePayload.noteIndices
+        local offset, limit = phrasePayload.offset, phrasePayload.limit
+        local page, count, more = pageArray(selected, offset, limit)
+        phrasePayload.noteIndices = page
+        phrasePayload.offset = 0
+        selectedPage = {
+            offset = offset,
+            limit = limit,
+            totalCount = #selected,
+            returnedCount = count,
+            nextOffset = more and offset + count or JSON_NULL,
+            selectionRevision = runtimeState.selectionRevision
+        }
+    elseif hasMultipleRanges then
         phrasePayload.noteIndices = multiRange.noteIndices
         phrasePayload.ranges = nil
         phrasePayload.offset = 0
         phrasePayload.limit = 256
     end
-    local noteData = handlers.get_note_phoneme_data(phrasePayload)
+    local noteData, phonemeCoverage, requestedRange = readNotePhonemeData(
+        phrasePayload, selectionContext, selectedNoteIndices
+    )
+    if selectedPage then
+        noteData.page = selectedPage
+        noteData.matchedNoteCount = selectedPage.totalCount
+        noteData.returnedNoteOffset = selectedPage.offset
+        noteData.hasMore = selectedPage.nextOffset ~= JSON_NULL
+    end
     if hasMultipleRanges then
         noteData.scanMode = multiRange.rangeMatch == "onset"
             and "multi_range_onset_sweep"
@@ -6256,9 +6773,9 @@ function handlers.get_phrase_context(payload)
             multiRange.rangeMatch == "onset"
         noteData.multiRange = true
     end
-    compactPhraseNoteDefaults(noteData.notes)
+    compactPhraseNoteDefaults(noteData.notes, includes.coordinates)
     noteData.noteDefaultsOmitted = true
-    noteData.secondsPrecision = 0.0001
+    if not includes.coordinates then noteData.secondsPrecision = 0.0001 end
     local breathGapSeconds = optionalNumber(
         phrasePayload.breathGapSeconds,
         "breathGapSeconds",
@@ -6272,9 +6789,27 @@ function handlers.get_phrase_context(payload)
         32,
         12
     )
+    local timeOffset = reference:getTimeOffset()
+    local windows = {}
+    local timeAxis = includes.coordinates and project:getTimeAxis()
+    local tempoMarks = timeAxis and timeAxis:getAllTempoMarks()
     local analysis = phraseBounds(noteData.notes)
+    if not hasMultipleRanges then
+        windows[1] = phraseWindow(requestedRange, analysis, timeOffset) or false
+        if includes.coordinates then
+            noteData.coordinates = phraseCoordinates(
+                timeAxis, timeOffset, requestedRange, analysis, windows[1], tempoMarks
+            )
+        end
+    elseif includes.coordinates then
+        noteData.coordinates = { ranges = json.array() }
+    end
+    if includes.coordinates then
+        noteData.coordinates.timeOffset = timeOffset
+        noteData.coordinates.pitchOffset = reference:getPitchOffset()
+    end
     local recommendations = json.array()
-    if includes.analysis or includes.recommendations then
+    if not hasMultipleRanges and (includes.analysis or includes.recommendations) then
         analysis, recommendations = analyzePhraseNotes(
             noteData.notes,
             breathGapSeconds,
@@ -6295,6 +6830,14 @@ function handlers.get_phrase_context(payload)
                 if note ~= nil then
                     rangeNotes[#rangeNotes + 1] = note
                 end
+            end
+            windows[rangeIndex] = phraseWindow(range, nil, timeOffset) or false
+            if includes.coordinates then
+                local coordinates = phraseCoordinates(
+                    timeAxis, timeOffset, range, phraseBounds(rangeNotes), windows[rangeIndex], tempoMarks
+                )
+                coordinates.rangeIndex = rangeIndex
+                noteData.coordinates.ranges[rangeIndex] = coordinates
             end
             if includes.analysis or includes.recommendations then
                 range.analysis, range.recommendations = analyzePhraseNotes(
@@ -6326,97 +6869,24 @@ function handlers.get_phrase_context(payload)
         recommendations = json.array()
     end
 
-    local beginPosition = 0
-    local endPosition = 0
-    if hasMultipleRanges then
-        beginPosition = math.max(
-            0,
-            multiRange.minimumStart - reference:getTimeOffset()
-        )
-        endPosition = math.max(
-            beginPosition,
-            multiRange.maximumEnd - reference:getTimeOffset()
-        )
-    elseif analysis.startPosition ~= JSON_NULL then
-        beginPosition =
-            math.max(0, analysis.startPosition - reference:getTimeOffset())
-        endPosition =
-            math.max(beginPosition, analysis.endPosition - reference:getTimeOffset())
-    elseif isProvided(phrasePayload.startSeconds)
-        and isProvided(phrasePayload.endSeconds) then
-        local timeAxis = getProject():getTimeAxis()
-        beginPosition = math.max(
-            0,
-            timeAxis:getBlickFromSeconds(phrasePayload.startSeconds)
-                - reference:getTimeOffset()
-        )
-        endPosition = math.max(
-            beginPosition,
-            timeAxis:getBlickFromSeconds(phrasePayload.endSeconds)
-                - reference:getTimeOffset()
-        )
+    local beginPosition, endPosition
+    for _, window in ipairs(windows) do
+        if window then
+            beginPosition = math.min(beginPosition or window.beginGroupPosition, window.beginGroupPosition)
+            endPosition = math.max(endPosition or window.endGroupPosition, window.endGroupPosition)
+        end
     end
-
-    local requestedAutomation = includes.automation
-        and isProvided(phrasePayload.automationParameters)
-        and requireArray(
-            phrasePayload.automationParameters,
-            "automationParameters",
-            0,
-            8
+    if includes.pitchControls then
+        noteData.pitchControls = beginPosition and phrasePitchControls(group, windows) or json.array()
+    end
+    noteData.automation = json.array()
+    if includes.automation or includes.automationDefinitions then
+        local parameters = isProvided(phrasePayload.automationParameters)
+            and requireArray(phrasePayload.automationParameters, "automationParameters", 0, 8)
+            or { "loudness", "tension", "breathiness" }
+        noteData.automation, noteData.automationDefinitions = readPhraseAutomation(
+            group, parameters, includes, beginPosition and windows, hasMultipleRanges
         )
-        or (includes.automation
-            and json.array({ "loudness", "tension", "breathiness" })
-            or json.array())
-    local automation = json.array()
-    local seenParameters = {}
-    for index = 1, #requestedAutomation do
-        local parameter = requireString(
-            requestedAutomation[index],
-            "automationParameters[" .. index .. "]",
-            false
-        )
-        if seenParameters[parameter] then
-            raiseBridgeError(
-                "INVALID_ARGUMENT",
-                "automationParameters contains a duplicate",
-                { parameter = parameter }
-            )
-        end
-        seenParameters[parameter] = true
-        if hasMultipleRanges then
-            local curve, serialized = serializeAutomation(group, parameter)
-            local rangeSummaries = json.array()
-            for rangeIndex = 1, #multiRange.ranges do
-                local range = multiRange.ranges[rangeIndex]
-                local summary = summarizePhraseAutomationRange(
-                    curve,
-                    serialized,
-                    range.beginGroupPosition,
-                    range.endGroupPosition
-                )
-                summary.rangeIndex = rangeIndex
-                summary.parameter = nil
-                summary.interpolation = nil
-                summary.fingerprint = nil
-                summary.totalPointCount = nil
-                rangeSummaries[#rangeSummaries + 1] = summary
-            end
-            automation[#automation + 1] = {
-                parameter = serialized.parameter,
-                interpolation = serialized.interpolation,
-                fingerprint = serialized.fingerprint,
-                totalPointCount = serialized.pointCount,
-                ranges = rangeSummaries
-            }
-        else
-            automation[#automation + 1] = summarizePhraseAutomation(
-                group,
-                parameter,
-                beginPosition,
-                endPosition
-            )
-        end
     end
 
     local pitchAnalysisFrames = includes.pitchAnalysis
@@ -6438,8 +6908,8 @@ function handlers.get_phrase_context(payload)
     noteData.scope = {
         locatorSource = locatorSource,
         source = scopeSource,
-        beginPosition = beginPosition,
-        endPosition = endPosition
+        beginPosition = valueOrNull(beginPosition),
+        endPosition = valueOrNull(endPosition)
     }
     if includes.voice then
         noteData.voice = serializePhraseVoice(reference, trackIndex, groupIndex)
@@ -6450,39 +6920,38 @@ function handlers.get_phrase_context(payload)
     if includes.recommendations then
         noteData.recommendations = recommendations
     end
-    noteData.automation = automation
-    if hasMultipleRanges then
-        noteData.ranges = multiRange.ranges
-        local pitchRanges = json.array()
-        for rangeIndex = 1, #multiRange.ranges do
-            local range = multiRange.ranges[rangeIndex]
-            local pitchSummary = summarizeComputedPitch(
-                reference,
-                range.startPosition,
-                range.endPosition,
-                pitchAnalysisFrames
-            )
-            pitchSummary.rangeIndex = rangeIndex
-            pitchRanges[#pitchRanges + 1] = pitchSummary
-            range.beginGroupPosition = nil
-            range.endGroupPosition = nil
-        end
-        if includes.pitchAnalysis then
+    if hasMultipleRanges then noteData.ranges = multiRange.ranges end
+    local pitchCoverage = computationCoverage(0, 0, 0)
+    if includes.pitchAnalysis then
+        if hasMultipleRanges then
+            local summaries, coverage = json.array(), json.array()
+            local included = false
+            for rangeIndex, window in ipairs(windows) do
+                local summary, state = summarizeComputedPitch(reference, window, pitchAnalysisFrames)
+                summary.rangeIndex = rangeIndex
+                state.rangeIndex = rangeIndex
+                summaries[rangeIndex] = summary
+                coverage[rangeIndex] = state
+                included = included or summary.included
+            end
+            pitchCoverage = { ranges = coverage }
             noteData.pitchAnalysis = {
-                included = pitchAnalysisFrames > 0,
+                included = included,
                 framesPerRange = pitchAnalysisFrames,
-                ranges = pitchRanges
+                ranges = summaries
             }
-        end
-    else
-        if includes.pitchAnalysis then
-            noteData.pitchAnalysis = summarizeComputedPitch(
-                reference,
-                analysis.startPosition,
-                analysis.endPosition,
-                pitchAnalysisFrames
+        else
+            noteData.pitchAnalysis, pitchCoverage = summarizeComputedPitch(
+                reference, windows[1], pitchAnalysisFrames
             )
         end
+    end
+    if includes.computationState then
+        noteData.computationState = {
+            phonemes = phonemeCoverage,
+            attributes = computationCoverage(0, 0, 0),
+            pitch = pitchCoverage
+        }
     end
     if scopeSource == "page" or scopeSource == "cursor_page" then
         local firstNote = noteData.notes[1]
@@ -6506,6 +6975,7 @@ function handlers.get_phrase_context(payload)
             }
         end
     end
+    if not includes.notes then noteData.notes = json.array() end
     if not includes.selection then
         noteData.selectionContext = nil
     end
@@ -6526,100 +6996,107 @@ function handlers.get_phrase_context(payload)
     return noteData
 end
 
+local function unfinishedEdits(selection)
+    local value = safeCall(function() return selection:hasUnfinishedEdits() end)
+    if type(value) == "boolean" then return value end
+    return JSON_NULL
+end
+
 function handlers.get_selection(payload)
     payload = requireObject(payload or {}, "payload")
+    local summary = optionalBoolean(payload.summary, "summary")
+    local since = optionalInteger(payload.sinceRevision, "sinceRevision", 0)
     local mainEditor = SV:getMainEditor()
-    local track = mainEditor:getCurrentTrack()
     local reference = mainEditor:getCurrentGroup()
-    if not track or not reference then
+    if not mainEditor:getCurrentTrack() or not reference then
         raiseBridgeError("SELECTION_UNAVAILABLE", "The piano roll has no current track or group")
     end
-
-    local group = reference:isInstrumental() and nil or reference:getTarget()
     local selection = mainEditor:getSelection()
-    local selectedNotes = selection:getSelectedNotes()
-    local serializedNotes = json.array()
-    if group then
-        for index = 1, #selectedNotes do
-            local note = selectedNotes[index]
-            local noteIndex = note:getIndexInParent()
-            serializedNotes[#serializedNotes + 1] = serializeNote(group, reference, note, noteIndex)
+    local arrangement = safeCall(function() return SV:getArrangement():getSelection() end)
+    local playback = SV:getPlayback()
+    local revision = runtimeState.selectionRevision
+    local result = {
+        current = locateReference(reference),
+        selectionRevision = revision,
+        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
+        selectionObserversActive = runtimeState.selectionObserversActive == true,
+        pianoRollHasUnfinishedEdits = unfinishedEdits(selection),
+        arrangementHasUnfinishedEdits = unfinishedEdits(arrangement),
+        playback = { status = playback:getStatus(), playheadSeconds = playback:getPlayhead() }
+    }
+    if since ~= nil then
+        -- Events can coalesce. This flag describes callbacks, never project freshness.
+        local reliable = result.selectionObserversActive and since <= revision
+        result.eventGap = not reliable or revision - since > 1
+        result.selectionChanged = JSON_NULL
+        if reliable then
+            result.selectionChanged = since ~= revision
+            if since == revision then return result end
         end
     end
 
+    local group = not reference:isInstrumental() and reference:getTarget()
+    local notes = group and selection:getSelectedNotes() or {}
+    local controls = group and safeCall(function()
+        return selection:getSelectedPitchControls()
+    end, {}) or {}
+    local pianoGroups = selection:getSelectedGroups()
+    local arrangementGroups = arrangement and arrangement:getSelectedGroups() or {}
+    result.selectedNoteCount = #notes
+    result.selectedPitchControlCount = #controls
+    result.selectedGroupCount = #pianoGroups + #arrangementGroups
+
+    local parameters = isProvided(payload.automationParameters)
+        and requireArray(payload.automationParameters, "automationParameters", 0, 64) or {}
+    local selectedAutomation = {}
+    for index = 1, #parameters do
+        local parameter = requireString(parameters[index], "automationParameters[" .. index .. "]", false)
+        local positions = group and safeCall(function()
+            return selection:getSelectedPoints(parameter)
+        end)
+        if not positions then
+            selectedAutomation[parameter] = JSON_NULL
+        elseif summary then
+            selectedAutomation[parameter] = #positions
+        else
+            local automation = safeCall(function() return group:getParameter(parameter) end)
+            local points = json.array()
+            for i, position in ipairs(positions) do
+                local value = safeCall(function() return automation:get(position) end)
+                points[i] = { position = position, value = sanitizeForJson(value) }
+            end
+            selectedAutomation[parameter] = points
+        end
+    end
+    if summary then
+        result.selectedAutomationCounts = selectedAutomation
+        return result
+    end
+    result.selectedAutomation = selectedAutomation
+    result.selectedNotes = json.array()
+    for i, note in ipairs(notes) do
+        result.selectedNotes[i] = serializeNote(group, reference, note, note:getIndexInParent())
+    end
+    result.selectedPitchControls = json.array()
+    for i, control in ipairs(controls) do
+        result.selectedPitchControls[i] =
+            serializePitchControl(group, control, control:getIndexInParent())
+    end
     local selectedGroups = json.array()
-    local function appendSelectedGroups(groupReferences, source)
-        for index = 1, #groupReferences do
-            local locator = locateReference(groupReferences[index])
+    local function appendSelectedGroups(references, source)
+        for _, selected in ipairs(references) do
+            local locator = locateReference(selected)
             if locator then
                 locator.source = source
                 selectedGroups[#selectedGroups + 1] = locator
             end
         end
     end
-    appendSelectedGroups(selection:getSelectedGroups(), "pianoRoll")
-    local arrangementSelection = safeCall(function()
-        return SV:getArrangement():getSelection()
-    end, nil)
-    if arrangementSelection then
-        appendSelectedGroups(arrangementSelection:getSelectedGroups(), "arrangement")
-    end
-
-    local serializedPitchControls = json.array()
-    if group then
-        local selectedPitchControls = safeCall(function()
-            return selection:getSelectedPitchControls()
-        end, {})
-        for index = 1, #selectedPitchControls do
-            local control = selectedPitchControls[index]
-            serializedPitchControls[#serializedPitchControls + 1] =
-                serializePitchControl(group, control, control:getIndexInParent())
-        end
-    end
-
-    local selectedAutomation = {}
-    local automationParameters = isProvided(payload.automationParameters)
-        and requireArray(payload.automationParameters, "automationParameters", 0, 64) or json.array()
-    if group then
-        for index = 1, #automationParameters do
-            local parameter = requireString(
-                automationParameters[index],
-                "automationParameters[" .. index .. "]",
-                false
-            )
-            local positions = safeCall(function()
-                return selection:getSelectedPoints(parameter)
-            end, {})
-            local automation = group:getParameter(parameter)
-            local points = json.array()
-            for pointIndex = 1, #positions do
-                points[#points + 1] = {
-                    position = positions[pointIndex],
-                    value = automation:get(positions[pointIndex])
-                }
-            end
-            selectedAutomation[parameter] = points
-        end
-    end
-
-    return {
-        current = locateReference(reference),
-        selectionRevision = runtimeState.selectionRevision,
-        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
-        pianoRollHasUnfinishedEdits = safeCall(function()
-            return selection:hasUnfinishedEdits()
-        end, false),
-        arrangementHasUnfinishedEdits = arrangementSelection and safeCall(function()
-            return arrangementSelection:hasUnfinishedEdits()
-        end, false) or false,
-        selectedNoteCount = #serializedNotes,
-        selectedNotes = serializedNotes,
-        selectedPitchControlCount = #serializedPitchControls,
-        selectedPitchControls = serializedPitchControls,
-        selectedAutomation = selectedAutomation,
-        selectedGroupCount = #selectedGroups,
-        selectedGroups = selectedGroups
-    }
+    appendSelectedGroups(pianoGroups, "pianoRoll")
+    appendSelectedGroups(arrangementGroups, "arrangement")
+    result.selectedGroups = selectedGroups
+    result.selectedGroupCount = #selectedGroups
+    return result
 end
 
 function handlers.set_selection(payload)
@@ -6844,13 +7321,18 @@ function handlers.get_computed_group_data(payload)
     if includeAttributes then
         local rawPhonemes = SV:getPhonemesForGroup(reference)
         local computedPhonemes = json.array()
+        local validPhonemes = 0
         for index = firstIndex, math.min(lastIndex, #rawPhonemes) do
             computedPhonemes[#computedPhonemes + 1] = rawPhonemes[index]
+            if hasPronunciation(rawPhonemes[index]) then validPhonemes = validPhonemes + 1 end
         end
+        result.computationState = {
+            phonemes = phonemeCoverageForPage(requestedNoteCount, #computedPhonemes, validPhonemes)
+        }
         local rawAttributes = SV:getComputedAttributesForGroup(reference)
         local computedAttributes = json.array()
         for index = firstIndex, math.min(lastIndex, #rawAttributes) do
-            computedAttributes[#computedAttributes + 1] = sanitizeForJson(rawAttributes[index])
+            computedAttributes[#computedAttributes + 1] = serializeComputedAttributes(rawAttributes[index])
         end
         result.computedPhonemes = computedPhonemes
         result.phonemesPending =
@@ -6892,25 +7374,14 @@ function handlers.get_computed_group_data(payload)
         local absoluteStart = requireInteger(sample.absoluteStart, "pitchSample.absoluteStart", 0)
         local interval = requireInteger(sample.interval, "pitchSample.interval", 1)
         local frames = requireInteger(sample.frames, "pitchSample.frames", 1, 10000)
-        local rawPitch = SV:getComputedPitchForGroup(reference, absoluteStart, interval, frames)
-        local computedPitch = json.array()
-        if #rawPitch > 0 then
-            for index = 1, frames do
-                computedPitch[index] = rawPitch[index] == nil and JSON_NULL or rawPitch[index]
-            end
-        end
-        result.pitchSample = {
-            absoluteStart = absoluteStart,
-            interval = interval,
-            requestedFrames = frames,
-            returnedFrames = #computedPitch,
-            pending = #rawPitch == 0,
-            values = computedPitch
-        }
+        result.pitchSample = readComputedPitch(reference, absoluteStart, interval, frames)
+        result.pitchSample.absoluteStart = absoluteStart
     end
 
     return result
 end
+
+end -- phrase, selection and computed reads
 
 function handlers.add_track(payload)
     payload = requireObject(payload, "payload")
@@ -6927,14 +7398,26 @@ function handlers.add_track(payload)
         setDisplayColorVerified(track, displayColor, "displayColor")
     end
 
-    createUndoRecord(project)
-    local trackIndex = project:addTrack(track)
-    if type(trackIndex) ~= "number" then
-        trackIndex = project:getNumTracks()
-    end
-    local result = serializeTrackSummary(track, trackIndex)
-    result.mainGroup = serializeMainGroupLocator(track, trackIndex)
-    return result
+    local count = project:getNumTracks()
+    local expectedMain = writes.mainGroupUuid(track)
+    local trackIndex
+    return writes.commit("add_track", project, 1, function()
+        trackIndex = project:addTrack(track)
+        if type(trackIndex) ~= "number" then trackIndex = project:getNumTracks() end
+    end, function()
+        if project:getNumTracks() ~= count + 1 then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not add exactly one Track")
+        end
+        local inserted = project:getTrack(trackIndex)
+        if not inserted or not expectedMain or writes.mainGroupUuid(inserted) ~= expectedMain
+            or inserted:getName() ~= name
+            or (displayColor and describeDisplayColor(inserted:getDisplayColor()).displayColorArgb ~= displayColor) then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the requested Track")
+        end
+        local result = serializeTrackSummary(inserted, trackIndex)
+        result.mainGroup = serializeMainGroupLocator(inserted, trackIndex)
+        return result
+    end)
 end
 
 function handlers.update_track(payload)
@@ -6980,53 +7463,25 @@ function handlers.update_track(payload)
         })
     end
 
-    local before = serializeTrackSummary(track, trackIndex)
-    local changedCount = 0
-    if name ~= nil and before.name ~= name then
-        changedCount = changedCount + 1
-    end
-    if displayColor ~= nil and before.displayColorArgb ~= displayColor then
-        changedCount = changedCount + 1
-    end
-    if bounced ~= nil and before.bounced ~= bounced then
-        changedCount = changedCount + 1
-    end
-    if changedCount == 0 then
-        before.changedCount = 0
-        before.alreadySatisfied = true
-        before.undoRecordCount = 0
-        before.verified = true
-        return before
+    local function differences(target)
+        local count = 0
+        if name and target:getName() ~= name then count = count + 1 end
+        if displayColor and describeDisplayColor(target:getDisplayColor()).displayColorArgb ~= displayColor then
+            count = count + 1
+        end
+        if bounced ~= nil and target:isBounced() ~= bounced then count = count + 1 end
+        return count
     end
 
-    createUndoRecord(project)
-    applyUpdates(track)
-    local result = serializeTrackSummary(track, trackIndex)
-    if name ~= nil and result.name ~= name then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested track name",
-            { field = "name" }
-        )
-    end
-    if displayColor ~= nil and result.displayColorArgb ~= displayColor then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested track display color",
-            { field = "displayColor" }
-        )
-    end
-    if bounced ~= nil and result.bounced ~= bounced then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested bounced state",
-            { field = "bounced" }
-        )
-    end
-    result.changedCount = changedCount
-    result.undoRecordCount = 1
-    result.verified = true
-    return result
+    return writes.commit("update_track", project, differences(track), function()
+        applyUpdates(track)
+    end, function()
+        local current = project:getTrack(trackIndex)
+        if differences(current) > 0 then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the requested Track fields")
+        end
+        return serializeTrackSummary(current, trackIndex)
+    end)
 end
 
 local function copyReferenceScriptData(sourceReference, targetReference)
@@ -7845,7 +8300,7 @@ function handlers.delete_track(payload)
     local project, track, trackIndex = resolveTrack(payload)
     validateTrackFingerprint(
         track,
-        optionalString(payload.trackFingerprint, "trackFingerprint", false),
+        requireString(payload.trackFingerprint, "trackFingerprint", false),
         trackIndex
     )
     if project:getNumTracks() <= 1 then
@@ -7860,41 +8315,40 @@ function handlers.delete_track(payload)
         and makeTrackFingerprint(project:getTrack(trackIndex + 1))
         or nil
     local deletedTrack = serializeTrackSummary(track, trackIndex)
-    createUndoRecord(project)
-    project:removeTrack(trackIndex)
-    local trackCountAfter = project:getNumTracks()
-    if trackCountAfter ~= trackCountBefore - 1 then
-        raiseUndoRequiredPostconditionError(
-            "delete_track",
-            "SynthV did not remove exactly one Track",
-            { trackIndex = trackIndex }
-        )
-    end
-    if previousFingerprint ~= nil
-        and makeTrackFingerprint(project:getTrack(trackIndex - 1))
-            ~= previousFingerprint then
-        raiseUndoRequiredPostconditionError(
-            "delete_track",
-            "SynthV changed the Track preceding the deleted Track",
-            { trackIndex = trackIndex }
-        )
-    end
-    if nextFingerprint ~= nil
-        and makeTrackFingerprint(project:getTrack(trackIndex))
-            ~= nextFingerprint then
-        raiseUndoRequiredPostconditionError(
-            "delete_track",
-            "SynthV did not preserve Track order after deletion",
-            { trackIndex = trackIndex }
-        )
-    end
-    return {
-        deletedTrack = deletedTrack,
-        trackCount = trackCountAfter,
-        changedCount = 1,
-        undoRecordCount = 1,
-        verified = true
-    }
+    return writes.commit("delete_track", project, 1, function()
+        project:removeTrack(trackIndex)
+    end, function()
+        local trackCountAfter = project:getNumTracks()
+        if trackCountAfter ~= trackCountBefore - 1 then
+            raiseUndoRequiredPostconditionError(
+                "delete_track",
+                "SynthV did not remove exactly one Track",
+                { trackIndex = trackIndex }
+            )
+        end
+        if previousFingerprint ~= nil
+            and makeTrackFingerprint(project:getTrack(trackIndex - 1))
+                ~= previousFingerprint then
+            raiseUndoRequiredPostconditionError(
+                "delete_track",
+                "SynthV changed the Track preceding the deleted Track",
+                { trackIndex = trackIndex }
+            )
+        end
+        if nextFingerprint ~= nil
+            and makeTrackFingerprint(project:getTrack(trackIndex))
+                ~= nextFingerprint then
+            raiseUndoRequiredPostconditionError(
+                "delete_track",
+                "SynthV did not preserve Track order after deletion",
+                { trackIndex = trackIndex }
+            )
+        end
+        return {
+            deletedTrack = deletedTrack,
+            trackCount = trackCountAfter
+        }
+    end)
 end
 
 function handlers.update_group(payload)
@@ -7907,156 +8361,55 @@ function handlers.update_group(payload)
         groupIndex
     )
     local name = optionalString(payload.name, "name", false)
-    local muted = optionalBoolean(payload.muted, "muted")
-    local timeOffset = optionalInteger(payload.timeOffset, "timeOffset", 0)
-    local pitchOffset = optionalInteger(payload.pitchOffset, "pitchOffset", -127, 127)
-    local voice = isProvided(payload.voice) and requireObject(payload.voice, "voice") or nil
-    local timeRange = nil
-    if isProvided(payload.timeRange) then
-        local rawRange = requireObject(payload.timeRange, "timeRange")
-        timeRange = {
-            onset = requireInteger(rawRange.onset, "timeRange.onset", 0),
-            duration = requireInteger(rawRange.duration, "timeRange.duration", 1)
-        }
-    end
     local scaleRequested = isProvided(payload.scale)
-    if name == nil and muted == nil and timeOffset == nil and pitchOffset == nil and voice == nil and timeRange == nil and not scaleRequested then
-        raiseBridgeError("INVALID_ARGUMENT", "At least one group field must be supplied")
-    end
-    if reference:isInstrumental() and name ~= nil then
-        raiseBridgeError("INVALID_ARGUMENT", "Instrumental references do not expose a note-group name")
-    end
-    if reference:isInstrumental() and scaleRequested then
-        raiseBridgeError("INVALID_ARGUMENT", "Instrumental references do not expose a note-group scale")
+    if reference:isInstrumental() and (name or scaleRequested) then
+        raiseBridgeError("INVALID_ARGUMENT", "Instrumental references do not expose a note-group name or scale")
     end
     local scale = scaleRequested and HOST_2_3.prepareGroupScale(payload.scale, group) or nil
-    if reference:isInstrumental() and voice ~= nil then
-        raiseBridgeError("INVALID_ARGUMENT", "Instrumental references do not expose vocal voice properties")
+    local apply, verify, changedCount = writes.prepareReference(reference, payload)
+    if name == nil and not scaleRequested and not isProvided(payload.muted)
+        and not isProvided(payload.timeOffset) and not isProvided(payload.pitchOffset)
+        and not isProvided(payload.timeRange) and not isProvided(payload.voice) then
+        raiseBridgeError("INVALID_ARGUMENT", "At least one group field must be supplied")
     end
-
-    local function applyReferenceUpdates(target)
-        if muted ~= nil then
-            target:setMuted(muted)
-        end
-        if timeOffset ~= nil then
-            target:setTimeOffset(timeOffset)
-        end
-        if pitchOffset ~= nil then
-            target:setPitchOffset(pitchOffset)
-        end
-        if timeRange ~= nil then
-            target:setTimeRange(timeRange.onset, timeRange.duration)
-        end
-        if voice ~= nil then
-            target:setVoice(voice)
+    local function scaleMatches(target)
+        if not scale then return true end
+        local observed = HOST_2_3.readGroupScale(target)
+        return observed and observed.root == scale.root and observed.type == scale.type
+    end
+    local changeName = name ~= nil and group:getName() ~= name
+    local changeScale = not scaleMatches(group)
+    local function applyGroup(target)
+        if changeName then target:setName(name) end
+        if changeScale then target:setScale({ root = scale.root, type = scale.type }) end
+    end
+    if changedCount > 0 or changeName then
+        local valid, reason = pcall(function()
+            if changedCount > 0 then apply(reference:clone()) end
+            if changeName then group:clone():setName(name) end
+        end)
+        if not valid then
+            raiseBridgeError("INVALID_ARGUMENT", "SynthV rejected the requested group changes", {
+                cause = tostring(reason)
+            })
         end
     end
-
-    local referenceCandidate = reference:clone()
-    local groupCandidate = group and group:clone() or nil
-    local valid, validationError = pcall(function()
-        applyReferenceUpdates(referenceCandidate)
-        if name ~= nil and groupCandidate then
-            groupCandidate:setName(name)
+    if changeName then changedCount = changedCount + 1 end
+    if changeScale then changedCount = changedCount + 1 end
+    local uuid = group and group:getUUID()
+    return writes.commit("update_group", project, changedCount, function()
+        apply(reference)
+        applyGroup(group)
+    end, function()
+        local current = project:getTrack(trackIndex):getGroupReference(groupIndex)
+        local target = not current:isInstrumental() and current:getTarget() or nil
+        if (target and target:getUUID()) ~= uuid
+            or (name and target:getName() ~= name) or not scaleMatches(target) then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the requested Group properties")
         end
+        verify(current)
+        return { trackIndex = trackIndex, group = serializeGroup(current, groupIndex, 0, 0) }
     end)
-    if not valid then
-        raiseBridgeError("INVALID_ARGUMENT", "SynthV rejected the requested group changes", {
-            cause = tostring(validationError)
-        })
-    end
-
-    local before = serializeGroup(reference, groupIndex, 0, 0)
-    local changedCount = 0
-    if name ~= nil and before.name ~= name then
-        changedCount = changedCount + 1
-    end
-    if muted ~= nil and before.muted ~= muted then
-        changedCount = changedCount + 1
-    end
-    if timeOffset ~= nil and timeRange == nil and before.timeOffset ~= timeOffset then
-        changedCount = changedCount + 1
-    end
-    if pitchOffset ~= nil and before.pitchOffset ~= pitchOffset then
-        changedCount = changedCount + 1
-    end
-    if timeRange ~= nil then
-        changedCount = changedCount + 1
-    end
-    if voice ~= nil then
-        changedCount = changedCount + 1
-    end
-    if scale ~= nil
-        and (before.scale == nil
-            or before.scale.root ~= scale.root
-            or before.scale.type ~= scale.type) then
-        changedCount = changedCount + 1
-    end
-    if changedCount == 0 then
-        return {
-            trackIndex = trackIndex,
-            group = before,
-            changedCount = 0,
-            alreadySatisfied = true,
-            undoRecordCount = 0,
-            verified = true
-        }
-    end
-
-    createUndoRecord(project)
-    applyReferenceUpdates(reference)
-    if name ~= nil and group then
-        group:setName(name)
-    end
-    if scale ~= nil then
-        group:setScale({ root = scale.root, type = scale.type })
-    end
-    local observed = serializeGroup(reference, groupIndex, 0, 0)
-    if name ~= nil and observed.name ~= name then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested Group name",
-            { field = "name" }
-        )
-    end
-    if scale ~= nil
-        and (observed.scale == nil
-            or observed.scale.root ~= scale.root
-            or observed.scale.type ~= scale.type) then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested Group scale",
-            { field = "scale" }
-        )
-    end
-    if muted ~= nil and observed.muted ~= muted then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested Group mute state",
-            { field = "muted" }
-        )
-    end
-    if timeOffset ~= nil and timeRange == nil and observed.timeOffset ~= timeOffset then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested Group time offset",
-            { field = "timeOffset" }
-        )
-    end
-    if pitchOffset ~= nil and observed.pitchOffset ~= pitchOffset then
-        raiseBridgeError(
-            "HOST_POSTCONDITION_FAILED",
-            "SynthV did not retain the requested Group pitch offset",
-            { field = "pitchOffset" }
-        )
-    end
-    return {
-        trackIndex = trackIndex,
-        group = observed,
-        changedCount = changedCount,
-        undoRecordCount = 1,
-        verified = true
-    }
 end
 
 function handlers.set_group_voice(payload)
@@ -8072,28 +8425,29 @@ function handlers.set_group_voice(payload)
     local voiceUpdate, checks, expectedVocalModes, allowAdditionalVocalModes =
         prepareGroupVoiceUpdate(reference, payload)
 
-    createUndoRecord(project)
-    local applied, applyError = pcall(function()
-        reference:setVoice(voiceUpdate)
-    end)
-    if not applied then
-        raiseBridgeError("HOST_WRITE_FAILED", "SynthV rejected a prevalidated group voice update", {
-            cause = tostring(applyError)
-        })
-    end
-    local updatedVoice = safeCall(function()
-        return reference:getVoice()
-    end, nil)
-    verifyGroupVoiceChecks(updatedVoice, checks, "HOST_POSTCONDITION_FAILED")
-    verifyVocalModeSnapshot(
-        updatedVoice,
-        expectedVocalModes,
-        "HOST_POSTCONDITION_FAILED",
-        allowAdditionalVocalModes
+    local satisfied = runtimeState.groupVoiceChecksSatisfied(
+        reference:getVoice(), checks, expectedVocalModes, allowAdditionalVocalModes
     )
-    local result = serializeGroupVoice(reference, trackIndex, groupIndex)
-    result.selectionContext = getTargetSelectionContext(reference, reference:getTarget())
-    return result
+    return writes.commit("set_group_voice", project, satisfied and 0 or 1, function()
+        local applied, applyError = pcall(function()
+            reference:setVoice(voiceUpdate)
+        end)
+        if not applied then
+            raiseBridgeError("HOST_WRITE_FAILED", "SynthV rejected a prevalidated group voice update", {
+                cause = tostring(applyError)
+            })
+        end
+    end, function()
+        local current = project:getTrack(trackIndex):getGroupReference(groupIndex)
+        local updatedVoice = current:getVoice()
+        verifyGroupVoiceChecks(updatedVoice, checks, "HOST_POSTCONDITION_FAILED")
+        verifyVocalModeSnapshot(
+            updatedVoice, expectedVocalModes, "HOST_POSTCONDITION_FAILED", allowAdditionalVocalModes
+        )
+        local result = serializeGroupVoice(current, trackIndex, groupIndex)
+        result.selectionContext = getTargetSelectionContext(current, current:getTarget())
+        return result
+    end)
 end
 
 function handlers.copy_group_voice(payload)
@@ -8128,6 +8482,12 @@ function handlers.copy_group_voice(payload)
             groupIndex = payload.groupIndex,
             groupUuid = payload.groupUuid
         })
+    validateReferenceFingerprint(
+        sourceReference,
+        optionalString(payload.sourceReferenceFingerprint, "sourceReferenceFingerprint", false),
+        sourceTrackIndex,
+        sourceGroupIndex
+    )
     local sourceVoice = CLONE_STATE.requireState(function()
         return sourceReference:getVoice()
     end, "NoteGroupReference.getVoice")
@@ -8230,7 +8590,7 @@ function handlers.delete_group_reference(payload)
     local project, track, trackIndex, reference, _group, groupIndex = resolveReference(payload)
     validateReferenceFingerprint(
         reference,
-        optionalString(payload.referenceFingerprint, "referenceFingerprint", false),
+        requireString(payload.referenceFingerprint, "referenceFingerprint", false),
         trackIndex,
         groupIndex
     )
@@ -8245,42 +8605,41 @@ function handlers.delete_group_reference(payload)
         and makeReferenceFingerprint(track:getGroupReference(groupIndex + 1))
         or nil
     local deletedGroup = serializeGroup(reference, groupIndex, 0, 0)
-    createUndoRecord(project)
-    track:removeGroupReference(groupIndex)
-    local groupCountAfter = track:getNumGroups()
-    if groupCountAfter ~= groupCountBefore - 1 then
-        raiseUndoRequiredPostconditionError(
-            "delete_group_reference",
-            "SynthV did not remove exactly one Group Reference",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    if previousFingerprint ~= nil
-        and makeReferenceFingerprint(track:getGroupReference(groupIndex - 1))
-            ~= previousFingerprint then
-        raiseUndoRequiredPostconditionError(
-            "delete_group_reference",
-            "SynthV changed the Group Reference preceding the deletion",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    if nextFingerprint ~= nil
-        and makeReferenceFingerprint(track:getGroupReference(groupIndex))
-            ~= nextFingerprint then
-        raiseUndoRequiredPostconditionError(
-            "delete_group_reference",
-            "SynthV did not preserve Group Reference order after deletion",
-            { trackIndex = trackIndex, groupIndex = groupIndex }
-        )
-    end
-    return {
-        trackIndex = trackIndex,
-        deletedGroup = deletedGroup,
-        track = serializeTrackSummary(track, trackIndex),
-        changedCount = 1,
-        undoRecordCount = 1,
-        verified = true
-    }
+    return writes.commit("delete_group_reference", project, 1, function()
+        track:removeGroupReference(groupIndex)
+    end, function()
+        local groupCountAfter = track:getNumGroups()
+        if groupCountAfter ~= groupCountBefore - 1 then
+            raiseUndoRequiredPostconditionError(
+                "delete_group_reference",
+                "SynthV did not remove exactly one Group Reference",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        if previousFingerprint ~= nil
+            and makeReferenceFingerprint(track:getGroupReference(groupIndex - 1))
+                ~= previousFingerprint then
+            raiseUndoRequiredPostconditionError(
+                "delete_group_reference",
+                "SynthV changed the Group Reference preceding the deletion",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        if nextFingerprint ~= nil
+            and makeReferenceFingerprint(track:getGroupReference(groupIndex))
+                ~= nextFingerprint then
+            raiseUndoRequiredPostconditionError(
+                "delete_group_reference",
+                "SynthV did not preserve Group Reference order after deletion",
+                { trackIndex = trackIndex, groupIndex = groupIndex }
+            )
+        end
+        return {
+            trackIndex = trackIndex,
+            deletedGroup = deletedGroup,
+            track = serializeTrackSummary(track, trackIndex)
+        }
+    end)
 end
 
 function handlers.add_notes(payload)
@@ -8318,80 +8677,108 @@ function handlers.add_notes(payload)
             }
         )
     end
-    local prepared = {}
-
-    for index = 1, #noteInputs do
-        prepared[#prepared + 1] = createNoteFromInput(noteInputs[index], "notes[" .. index .. "]")
+    local createGroup = grouping == "ensureNonMain" and reference:isMain()
+    local target = createGroup and SV:create("NoteGroup") or group
+    local prepared, expected = writes.prepareNotes(target, noteInputs)
+    local targetUuid = target:getUUID()
+    local detached, libraryIndex, libraryCount, groupCount, original, expectedReference
+    local originalIndex = groupIndex
+    if createGroup then
+        original = runtimeState.snapshotNoteContent(group)
+        libraryCount = project:getNumNoteGroupsInLibrary()
+        groupCount = track:getNumGroups()
+        target:setName(groupName or "Inserted Notes")
+        for _, note in ipairs(prepared) do target:addNote(note) end
+        writes.verifyNotes(target, expected)
+        detached = SV:create("NoteGroupReference")
+        detached:setTarget(target)
+        detached:setTimeOffset(reference:getTimeOffset())
+        detached:setPitchOffset(reference:getPitchOffset())
+        detached:setMuted(reference:isMuted())
+        detached:setVoice(reference:getVoice())
+        expectedReference = makeReferenceFingerprint(detached)
     end
-
-    local createdGroup = false
-    local libraryIndex = nil
-    if grouping == "ensureNonMain" and reference:isMain() then
-        local detachedGroup = SV:create("NoteGroup")
-        detachedGroup:setName(groupName or "Inserted Notes")
-        for index = 1, #prepared do
-            detachedGroup:addNote(prepared[index])
+    return writes.commit("add_notes", project, #prepared, function()
+        if createGroup then
+            libraryIndex = project:addNoteGroup(target)
+            if type(libraryIndex) ~= "number" then libraryIndex = target:getIndexInParent() end
+            groupIndex = project:getTrack(trackIndex):addGroupReference(detached)
+            if type(groupIndex) ~= "number" then groupIndex = detached:getIndexInParent() end
+        else
+            for _, note in ipairs(prepared) do target:addNote(note) end
         end
-
-        local detachedReference = SV:create("NoteGroupReference")
-        detachedReference:setTarget(detachedGroup)
-        detachedReference:setTimeOffset(reference:getTimeOffset())
-        detachedReference:setPitchOffset(reference:getPitchOffset())
-        detachedReference:setMuted(reference:isMuted())
-        detachedReference:setVoice(reference:getVoice())
-
-        createUndoRecord(project)
-        libraryIndex = project:addNoteGroup(detachedGroup)
-        if type(libraryIndex) ~= "number" then
-            libraryIndex = detachedGroup:getIndexInParent()
+    end, function()
+        local currentTrack = project:getTrack(trackIndex)
+        local current = currentTrack:getGroupReference(groupIndex)
+        local currentGroup = current and not current:isInstrumental() and current:getTarget()
+        if not currentGroup or currentGroup:getUUID() ~= targetUuid then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the target reference")
         end
-        groupIndex = track:addGroupReference(detachedReference)
-        if type(groupIndex) ~= "number" then
-            groupIndex = detachedReference:getIndexInParent()
+        if createGroup then
+            if current:isMain() or currentTrack:getNumGroups() ~= groupCount + 1
+                or project:getNumNoteGroupsInLibrary() ~= libraryCount + 1
+                or project:getNoteGroup(libraryIndex):getUUID() ~= targetUuid
+                or makeReferenceFingerprint(current) ~= expectedReference
+                or currentGroup:getName() ~= (groupName or "Inserted Notes") then
+                raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the new Group and reference")
+            end
+            writes.verifyNotes(currentTrack:getGroupReference(originalIndex):getTarget(), original)
         end
-        group = detachedGroup
-        reference = detachedReference
-        createdGroup = true
-    else
-        createUndoRecord(project)
-        for index = 1, #prepared do
-            group:addNote(prepared[index])
+        writes.verifyNotes(currentGroup, expected)
+        local notes = json.array()
+        for index, note in ipairs(prepared) do
+            local noteIndex = note:getIndexInParent()
+            notes[index] = serializeNote(currentGroup, current, currentGroup:getNote(noteIndex), noteIndex)
         end
-    end
-
-    local notes = json.array()
-    for index = 1, #prepared do
-        local note = prepared[index]
-        notes[#notes + 1] = serializeNote(group, reference, note, note:getIndexInParent())
-    end
-    return {
-        trackIndex = trackIndex,
-        groupIndex = groupIndex,
-        groupUuid = group:getUUID(),
-        referenceFingerprint = makeReferenceFingerprint(reference),
-        grouping = createdGroup and "createdNonMain" or "target",
-        createdGroup = createdGroup,
-        libraryIndex = libraryIndex or JSON_NULL,
-        addedCount = #notes,
-        notes = notes
-    }
+        return {
+            trackIndex = trackIndex,
+            groupIndex = groupIndex,
+            groupUuid = targetUuid,
+            referenceFingerprint = makeReferenceFingerprint(current),
+            grouping = createGroup and "createdNonMain" or "target",
+            createdGroup = createGroup,
+            libraryIndex = libraryIndex or JSON_NULL,
+            addedCount = #notes,
+            notes = notes
+        }
+    end)
 end
 
 function handlers.edit_notes(payload)
     payload = requireObject(payload, "payload")
+
+    -- Substitute by original index, then compare complete content as a
+    -- multiset. Onset changes can reorder notes and duplicates matter.
+    local function snapshotNoteContentCounts(state, afterByIndex)
+        local counts = {}
+        for noteIndex = 1, state.noteCount do
+            local content = afterByIndex[noteIndex]
+                or runtimeState.makeNoteContentFingerprint(
+                    state.groupUuid, state.group:getNote(noteIndex)
+                )
+            counts[content] = (counts[content] or 0) + 1
+        end
+        return counts
+    end
+
     return executeCommandPipeline({
         action = "edit_notes",
         freshRead = function()
-            local project, _track, trackIndex, reference, group, groupIndex =
+            local project, _track, trackIndex, _reference, group, groupIndex =
                 resolveGroup(payload)
+            return {
+                project = project,
+                trackIndex = trackIndex,
+                groupIndex = groupIndex,
+                groupUuid = group:getUUID(),
+                group = group,
+                noteCount = group:getNumNotes()
+            }
+        end,
+        guard = function(state)
             local edits = requireArray(payload.edits, "edits", 1, 512)
-            local groupUuid = group:getUUID()
-            local expectedContent =
-                runtimeState.snapshotNoteContent(group)
-            local prepared = {}
             local seen = {}
-            local changedCount = 0
-
+            state.targets = {}
             for index = 1, #edits do
                 local path = "edits[" .. index .. "]"
                 local edit = requireObject(edits[index], path)
@@ -8399,7 +8786,7 @@ function handlers.edit_notes(payload)
                     edit.noteIndex,
                     path .. ".noteIndex",
                     1,
-                    group:getNumNotes()
+                    state.noteCount
                 )
                 if seen[noteIndex] then
                     raiseBridgeError(
@@ -8414,56 +8801,40 @@ function handlers.edit_notes(payload)
                     path .. ".fingerprint",
                     false
                 )
-                local note = validateFingerprint(group, noteIndex, fingerprint)
-                local changesPath = path .. ".changes"
-                local changes =
-                    prepareNoteChanges(note, edit.changes, changesPath)
-                local candidate = note:clone()
-                applyPreparedNoteChanges(candidate, changes, changesPath)
-                local beforeContent =
-                    runtimeState.makeNoteContentFingerprint(groupUuid, note)
-                local expectedAfter =
-                    runtimeState.makeNoteContentFingerprint(
-                        groupUuid,
-                        candidate
-                    )
-                local effective = beforeContent ~= expectedAfter
-                if effective then
-                    changedCount = changedCount + 1
-                    -- The snapshot is sorted below after replacing the original
-                    -- note-owned content at its pre-write index.
-                    for contentIndex = 1, #expectedContent do
-                        if expectedContent[contentIndex] == beforeContent then
-                            expectedContent[contentIndex] = expectedAfter
-                            break
-                        end
-                    end
-                end
-                prepared[#prepared + 1] = {
-                    note = note,
+                state.targets[index] = {
+                    note = validateFingerprint(state.group, noteIndex, fingerprint),
                     noteIndex = noteIndex,
-                    changes = changes,
-                    path = changesPath,
-                    effective = effective,
-                    expectedAfter = expectedAfter
+                    changes = edit.changes,
+                    path = path .. ".changes"
                 }
             end
-            table.sort(expectedContent)
-            return {
-                project = project,
-                trackIndex = trackIndex,
-                groupIndex = groupIndex,
-                groupUuid = groupUuid,
-                reference = reference,
-                group = group,
-                prepared = prepared,
-                changedCount = changedCount,
-                expectedContent = expectedContent
-            }
         end,
         preflight = function(state)
+            local afterByIndex, wanted = {}, {}
+            state.prepared = {}
+            for _, target in ipairs(state.targets) do
+                local changes, candidate =
+                    prepareNoteChanges(target.note, target.changes, target.path)
+                local before =
+                    runtimeState.makeNoteContentFingerprint(state.groupUuid, target.note)
+                local after =
+                    runtimeState.makeNoteContentFingerprint(state.groupUuid, candidate)
+                afterByIndex[target.noteIndex] = after
+                if after ~= before then
+                    wanted[after] = (wanted[after] or 0) + 1
+                    state.prepared[#state.prepared + 1] = {
+                        note = target.note,
+                        changes = changes,
+                        path = target.path
+                    }
+                end
+            end
+            if #state.prepared == 0 then return { changedCount = 0 } end
+
             return {
-                changedCount = state.changedCount
+                changedCount = #state.prepared,
+                expected = snapshotNoteContentCounts(state, afterByIndex),
+                wanted = wanted
             }
         end,
         alreadySatisfied = function(state, _plan)
@@ -8471,6 +8842,7 @@ function handlers.edit_notes(payload)
                 trackIndex = state.trackIndex,
                 groupIndex = state.groupIndex,
                 groupUuid = state.groupUuid,
+                changedCount = 0,
                 editedCount = 0,
                 notes = json.array(),
                 verified = true,
@@ -8478,64 +8850,48 @@ function handlers.edit_notes(payload)
             }
         end,
         mutate = function(state, _plan)
-            for index = 1, #state.prepared do
-                local edit = state.prepared[index]
-                if edit.effective then
-                    applyPreparedNoteChanges(
-                        edit.note,
-                        edit.changes,
-                        edit.path
-                    )
-                end
+            for _, edit in ipairs(state.prepared) do
+                applyPreparedNoteChanges(edit.note, edit.changes, edit.path)
             end
         end,
-        verify = function(state, _plan)
+        verify = function(state, plan)
             local _project, _track, trackIndex, reference, group, groupIndex =
                 resolveGroup(payload)
-            local actualContent =
-                runtimeState.snapshotNoteContent(group)
-            if not runtimeState.noteContentSnapshotsEqual(
-                actualContent,
-                state.expectedContent
-            ) then
+            local actualCount = group:getNumNotes()
+            local function contentMismatch()
                 raiseBridgeError(
                     "HOST_POSTCONDITION_FAILED",
                     "SynthV did not retain the complete requested note edit",
                     {
                         trackIndex = trackIndex,
                         groupIndex = groupIndex,
-                        expectedNoteCount = #state.expectedContent,
-                        actualNoteCount = #actualContent
+                        expectedNoteCount = state.noteCount,
+                        actualNoteCount = actualCount
                     }
                 )
             end
-
-            local wanted = {}
-            for index = 1, #state.prepared do
-                local edit = state.prepared[index]
-                if edit.effective then
-                    wanted[edit.expectedAfter] =
-                        (wanted[edit.expectedAfter] or 0) + 1
-                end
-            end
+            if actualCount ~= state.noteCount then contentMismatch() end
             local notes = json.array()
             local groupUuid = group:getUUID()
-            for noteIndex = 1, group:getNumNotes() do
+            for noteIndex = 1, actualCount do
                 local note = group:getNote(noteIndex)
                 local content =
                     runtimeState.makeNoteContentFingerprint(groupUuid, note)
-                if (wanted[content] or 0) > 0 then
+                local remaining = plan.expected[content] or 0
+                if remaining == 0 then contentMismatch() end
+                plan.expected[content] = remaining - 1
+                if (plan.wanted[content] or 0) > 0 then
                     notes[#notes + 1] =
                         serializeNote(group, reference, note, noteIndex)
-                    wanted[content] = wanted[content] - 1
+                    plan.wanted[content] = plan.wanted[content] - 1
                 end
             end
-            if #notes ~= state.changedCount then
+            if #notes ~= plan.changedCount then
                 raiseBridgeError(
                     "HOST_POSTCONDITION_FAILED",
                     "SynthV retained the Group snapshot but not every edited-note identity",
                     {
-                        expectedEditedCount = state.changedCount,
+                        expectedEditedCount = plan.changedCount,
                         actualEditedCount = #notes
                     }
                 )
@@ -8544,6 +8900,7 @@ function handlers.edit_notes(payload)
                 trackIndex = trackIndex,
                 groupIndex = groupIndex,
                 groupUuid = groupUuid,
+                changedCount = plan.changedCount,
                 editedCount = #notes,
                 notes = notes,
                 verified = true,
@@ -9129,8 +9486,8 @@ end
 function handlers.apply_expression_preset(payload)
     payload = requireObject(payload, "payload")
     local preset = requireString(payload.preset, "preset", false)
-    local strength = optionalNumber(payload.strength, "strength", 0, 2) or 1
     if preset == "vibrato" then
+        local strength = requireFiniteNumber(payload.strength, "strength", 0, 2)
         local targets = requireArray(payload.notes, "notes", 1, 512)
         local edits = json.array()
         for index = 1, #targets do
@@ -9166,65 +9523,18 @@ function handlers.apply_expression_preset(payload)
         "expectedAutomationFingerprint",
         false
     )
-    local parameter
-    local points = json.array()
-    if preset == "scoop" then
-        parameter = "pitchDelta"
-        points[#points + 1] = {
-            position = beginPosition,
-            value = -math.min(1200, 150 * strength)
-        }
-        points[#points + 1] = {
-            position = beginPosition + math.floor((endPosition - beginPosition) * 0.2),
-            value = 0
-        }
-    elseif preset == "falloff" then
-        parameter = "pitchDelta"
-        points[#points + 1] = {
-            position = endPosition - math.floor((endPosition - beginPosition) * 0.2),
-            value = 0
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = -math.min(1200, 150 * strength)
-        }
-    elseif preset == "crescendo" then
-        parameter = "loudness"
-        local startValue =
-            optionalNumber(payload.startValue, "startValue", -48, 12)
-                or (-3 * strength)
-        local endValue =
-            optionalNumber(payload.endValue, "endValue", -48, 12) or 0
-        points[#points + 1] = {
-            position = beginPosition,
-            value = startValue
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = endValue
-        }
-    elseif preset == "breathiness" then
-        parameter = "breathiness"
-        local startValue =
-            optionalNumber(payload.startValue, "startValue", -1, 1) or 0
-        local endValue =
-            optionalNumber(payload.endValue, "endValue", -1, 1)
-                or math.min(1, 0.3 * strength)
-        points[#points + 1] = {
-            position = beginPosition,
-            value = startValue
-        }
-        points[#points + 1] = {
-            position = endPosition,
-            value = endValue
-        }
-    else
-        raiseBridgeError(
-            "INVALID_ARGUMENT",
-            "preset must be scoop, falloff, vibrato, crescendo, or breathiness"
-        )
-    end
-
+    local parameters = {
+        scoop = "pitchDelta", falloff = "pitchDelta",
+        crescendo = "loudness", breathiness = "breathiness"
+    }
+    local parameter = parameters[preset]
+    if not parameter then raiseBridgeError("INVALID_ARGUMENT", "Unknown expression preset") end
+    -- The caller specifies both endpoints. The underlying Automation action
+    -- validates against this host's fresh definition before clearing the range.
+    local points = json.array({
+        { position = beginPosition, value = requireFiniteNumber(payload.startValue, "startValue") },
+        { position = endPosition, value = requireFiniteNumber(payload.endValue, "endValue") }
+    })
     local result = handlers.set_automation_points({
         trackIndex = payload.trackIndex,
         groupIndex = payload.groupIndex,
@@ -9238,7 +9548,6 @@ function handlers.apply_expression_preset(payload)
     })
     result.semanticAction = "apply_expression_preset"
     result.preset = preset
-    result.strength = strength
     return result
 end
 
@@ -9247,7 +9556,8 @@ function handlers.set_note_phoneme_properties(payload)
     local mode = responseMode(payload)
     local project, _track, trackIndex, reference, group, groupIndex = resolveGroup(payload)
     local edits = requireArray(payload.edits, "edits", 1, 512)
-    local prepared = {}
+    local prepared, changedCount = {}, 0
+    local uuid = group:getUUID()
     local seen = {}
     local _selectionContext, selectedNoteIndices =
         validateCurrentEditorGroupGuard(payload, reference, group)
@@ -9285,45 +9595,44 @@ function handlers.set_note_phoneme_properties(payload)
             requireString(edit.fingerprint, path .. ".fingerprint", false)
         )
         local changesPath = path .. ".changes"
+        local changes, candidate = preparePhonemePropertyChanges(note, edit.changes, changesPath)
+        local expected = runtimeState.makeNoteContentFingerprint(uuid, candidate)
+        local changed = expected ~= runtimeState.makeNoteContentFingerprint(uuid, note)
+        if changed then changedCount = changedCount + 1 end
         prepared[#prepared + 1] = {
-            note = note,
-            changes = preparePhonemePropertyChanges(note, edit.changes, changesPath),
-            path = changesPath
+            note = note, noteIndex = noteIndex, changes = changes,
+            path = changesPath, expected = expected, changed = changed
         }
     end
 
-    createUndoRecord(project)
-    for index = 1, #prepared do
-        applyPreparedNoteChanges(prepared[index].note, prepared[index].changes, prepared[index].path)
-        verifyPhonemePostconditions(
-            prepared[index].note,
-            prepared[index].changes,
-            prepared[index].path,
-            "project_write"
-        )
-    end
-
-    local notes = json.array()
-    for index = 1, #prepared do
-        local note = prepared[index].note
-        local noteIndex = note:getIndexInParent()
-        if mode == "compact" then
-            notes[#notes + 1] = {
-                noteIndex = noteIndex,
-                fingerprint = makeNoteFingerprint(group:getUUID(), noteIndex, note)
-            }
-        else
-            notes[#notes + 1] = serializeNote(group, reference, note, noteIndex)
+    return writes.commit("set_note_phoneme_properties", project, changedCount, function()
+        for _, item in ipairs(prepared) do
+            if item.changed then applyPreparedNoteChanges(item.note, item.changes, item.path) end
         end
-    end
-    return {
-        trackIndex = trackIndex,
-        groupIndex = groupIndex,
-        groupUuid = group:getUUID(),
-        editedCount = #notes,
-        responseMode = mode,
-        notes = notes
-    }
+    end, function()
+        local notes = json.array()
+        for _, item in ipairs(prepared) do
+            local note = group:getNote(item.noteIndex)
+            verifyPhonemePostconditions(note, item.changes, item.path, "project_write")
+            if runtimeState.makeNoteContentFingerprint(uuid, note) ~= item.expected then
+                raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV changed unexpected note properties", {
+                    noteIndex = item.noteIndex
+                })
+            end
+            if mode == "compact" then
+                notes[#notes + 1] = {
+                    noteIndex = item.noteIndex,
+                    fingerprint = makeNoteFingerprint(uuid, item.noteIndex, note)
+                }
+            else
+                notes[#notes + 1] = serializeNote(group, reference, note, item.noteIndex)
+            end
+        end
+        return {
+            trackIndex = trackIndex, groupIndex = groupIndex, groupUuid = uuid,
+            editedCount = changedCount, responseMode = mode, notes = notes
+        }
+    end)
 end
 
 function handlers.delete_notes(payload)
@@ -9471,9 +9780,41 @@ function handlers.get_note_retakes(payload)
     return result
 end
 
+function writes.checkTakeCount(retakes, expected)
+    local actual = retakes:getNumTakes()
+    if actual ~= expected then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "Unexpected Retake count after write", {
+            expectedCount = expected, actualCount = actual
+        })
+    end
+end
+
+function writes.readRetakes(group, noteIndex, trackIndex, groupIndex, expectedCount, expectedIds, activation)
+    local note = group:getNote(noteIndex)
+    local retakes = note:getRetakes()
+    writes.checkTakeCount(retakes, expectedCount)
+    local result = serializeRetakes(group, note, noteIndex, retakes)
+    if not runtimeState.noteContentSnapshotsEqual(result.trackedTakeIds, expectedIds) then
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not retain the tracked Retake IDs")
+    end
+    result.trackIndex = trackIndex
+    result.groupIndex = groupIndex
+    result.groupUuid = group:getUUID()
+    if activation ~= nil then
+        -- RetakeList exposes no active ID getter. Only the API call, take
+        -- count and tracking metadata are observable.
+        result.activationRequested = true
+        result.activationVerified = false
+        result.verificationScope = "takeCountAndTrackedIds"
+        result.requestedTakeId = activation
+        result.warnings = json.array({ "SynthV does not expose the active Retake ID" })
+    end
+    return result
+end
+
 function handlers.generate_note_retake(payload)
     payload = requireObject(payload, "payload")
-    local project, _track, trackIndex, _reference, group, groupIndex, note, noteIndex, retakes =
+    local project, _track, trackIndex, _reference, group, groupIndex, _note, noteIndex, retakes =
         resolveRetakeNote(payload, true)
     local newDuration = optionalBoolean(payload.newDuration, "newDuration")
     local newPitch = optionalBoolean(payload.newPitch, "newPitch")
@@ -9487,26 +9828,31 @@ function handlers.generate_note_retake(payload)
         raiseBridgeError("INVALID_ARGUMENT", "At least one retake variation must be enabled")
     end
 
-    createUndoRecord(project)
-    local takeId = retakes:generateTake(newDuration, newPitch, newTimbre)
     local tracked = getTrackedRetakeIds(retakes)
-    tracked[#tracked + 1] = takeId
-    retakes:setScriptData(RETAKE_IDS_KEY, tracked)
-    if activate then
-        retakes:setActiveTake(takeId)
-    end
-    local result = serializeRetakes(group, note, noteIndex, retakes)
-    result.trackIndex = trackIndex
-    result.groupIndex = groupIndex
-    result.groupUuid = group:getUUID()
-    result.generatedTakeId = takeId
-    result.activated = activate
-    return result
+    local expectedCount = retakes:getNumTakes() + 1
+    local takeId
+    return writes.commit("generate_note_retake", project, 1, function()
+        takeId = retakes:generateTake(newDuration, newPitch, newTimbre)
+        if type(takeId) ~= "number" or takeId < 1 or takeId % 1 ~= 0 or hasTrackedRetakeId(tracked, takeId) then
+            raiseBridgeError("HOST_POSTCONDITION_FAILED", "SynthV did not return a new Retake ID")
+        end
+        writes.checkTakeCount(retakes, expectedCount)
+        tracked[#tracked + 1] = takeId
+        retakes:setScriptData(RETAKE_IDS_KEY, tracked)
+        if activate then retakes:setActiveTake(takeId) end
+    end, function()
+        local result = writes.readRetakes(
+            group, noteIndex, trackIndex, groupIndex, expectedCount, tracked, activate and takeId or nil
+        )
+        result.generatedTakeId = takeId
+        result.activationRequested = activate
+        return result
+    end)
 end
 
 function handlers.activate_note_retake(payload)
     payload = requireObject(payload, "payload")
-    local project, _track, trackIndex, _reference, group, groupIndex, note, noteIndex, retakes =
+    local project, _track, trackIndex, _reference, group, groupIndex, _note, noteIndex, retakes =
         resolveRetakeNote(payload, true)
     local takeId = requireInteger(payload.takeId, "takeId", 0)
     local tracked = getTrackedRetakeIds(retakes)
@@ -9517,19 +9863,17 @@ function handlers.activate_note_retake(payload)
             { takeId = takeId, trackedTakeIds = tracked }
         )
     end
-    createUndoRecord(project)
-    retakes:setActiveTake(takeId)
-    local result = serializeRetakes(group, note, noteIndex, retakes)
-    result.trackIndex = trackIndex
-    result.groupIndex = groupIndex
-    result.groupUuid = group:getUUID()
-    result.activatedTakeId = takeId
-    return result
+    local count = retakes:getNumTakes()
+    return writes.commit("activate_note_retake", project, 1, function()
+        retakes:setActiveTake(takeId)
+    end, function()
+        return writes.readRetakes(group, noteIndex, trackIndex, groupIndex, count, tracked, takeId)
+    end)
 end
 
 function handlers.delete_note_retake(payload)
     payload = requireObject(payload, "payload")
-    local project, _track, trackIndex, _reference, group, groupIndex, note, noteIndex, retakes =
+    local project, _track, trackIndex, _reference, group, groupIndex, _note, noteIndex, retakes =
         resolveRetakeNote(payload, true)
     local takeId = requireInteger(payload.takeId, "takeId", 1)
     local tracked = getTrackedRetakeIds(retakes)
@@ -9546,15 +9890,16 @@ function handlers.delete_note_retake(payload)
             remaining[#remaining + 1] = tracked[index]
         end
     end
-    createUndoRecord(project)
-    retakes:deleteTake(takeId)
-    retakes:setScriptData(RETAKE_IDS_KEY, remaining)
-    local result = serializeRetakes(group, note, noteIndex, retakes)
-    result.trackIndex = trackIndex
-    result.groupIndex = groupIndex
-    result.groupUuid = group:getUUID()
-    result.deletedTakeId = takeId
-    return result
+    local expectedCount = retakes:getNumTakes() - 1
+    return writes.commit("delete_note_retake", project, 1, function()
+        retakes:deleteTake(takeId)
+        writes.checkTakeCount(retakes, expectedCount)
+        retakes:setScriptData(RETAKE_IDS_KEY, remaining)
+    end, function()
+        local result = writes.readRetakes(group, noteIndex, trackIndex, groupIndex, expectedCount, remaining)
+        result.deletedTakeId = takeId
+        return result
+    end)
 end
 
 function handlers.get_pitch_controls(payload)
@@ -9736,6 +10081,44 @@ function handlers.add_pitch_controls(payload)
     })
 end
 
+-- Positions can reorder controls immediately. Bind live handles before any
+-- mutation and model edits/deletes against the original index order.
+function writes.preparePitchEdits(group, inputs, path, seen, expected)
+    local prepared = {}
+    for index = 1, #inputs do
+        local itemPath = path .. "[" .. index .. "]"
+        local edit = requireObject(inputs[index], itemPath)
+        local controlIndex = requireInteger(
+            edit.pitchControlIndex, itemPath .. ".pitchControlIndex", 1, #expected
+        )
+        if seen[controlIndex] then
+            raiseBridgeError("INVALID_ARGUMENT", "A Smart Pitch control appears in more than one operation", {
+                pitchControlIndex = controlIndex
+            })
+        end
+        seen[controlIndex] = true
+        local control = group:getPitchControl(controlIndex)
+        local before = serializePitchControl(group, control, controlIndex)
+        validateExpectedFingerprint(
+            before.fingerprint,
+            requireString(edit.fingerprint, itemPath .. ".fingerprint", false),
+            "STALE_PITCH_CONTROL",
+            "The pitch control changed after it was read"
+        )
+        local apply, candidate = applyPitchControlChanges(
+            control, edit.changes, before.kind, itemPath .. ".changes"
+        )
+        local after = runtimeState.pitchControlContentValue(
+            serializePitchControl(group, candidate, controlIndex)
+        )
+        if after ~= expected[controlIndex] then
+            expected[controlIndex] = after
+            prepared[#prepared + 1] = { control = control, apply = apply }
+        end
+    end
+    return prepared
+end
+
 function handlers.edit_pitch_controls(payload)
     payload = requireObject(payload, "payload")
     return executeCommandPipeline({
@@ -9744,85 +10127,9 @@ function handlers.edit_pitch_controls(payload)
             local project, _track, trackIndex, _reference, group, groupIndex =
                 resolveGroup(payload)
             local edits = requireArray(payload.edits, "edits", 1, 512)
-            local candidateOk, candidateOrError = pcall(function()
-                return group:clone()
-            end)
-            if not candidateOk then
-                raiseBridgeError(
-                    "UNSUPPORTED_HOST_CAPABILITY",
-                    "SynthV could not clone the Group for Smart Pitch preflight",
-                    {
-                        capability = "NoteGroup.clone",
-                        cause = tostring(candidateOrError)
-                    }
-                )
-            end
-            local candidate = candidateOrError
-            local prepared = {}
-            local seen = {}
-            local effectiveCount = 0
-            for index = 1, #edits do
-                local path = "edits[" .. index .. "]"
-                local edit = requireObject(edits[index], path)
-                local controlIndex = requireInteger(
-                    edit.pitchControlIndex,
-                    path .. ".pitchControlIndex",
-                    1,
-                    group:getNumPitchControls()
-                )
-                if seen[controlIndex] then
-                    raiseBridgeError(
-                        "INVALID_ARGUMENT",
-                        "The same pitchControlIndex appears more than once",
-                        { pitchControlIndex = controlIndex }
-                    )
-                end
-                seen[controlIndex] = true
-                local control = group:getPitchControl(controlIndex)
-                local before =
-                    serializePitchControl(group, control, controlIndex)
-                validateExpectedFingerprint(
-                    before.fingerprint,
-                    requireString(
-                        edit.fingerprint,
-                        path .. ".fingerprint",
-                        false
-                    ),
-                    "STALE_PITCH_CONTROL",
-                    "The pitch control changed after it was read"
-                )
-                local apply = applyPitchControlChanges(
-                    control,
-                    edit.changes,
-                    before.kind,
-                    path .. ".changes"
-                )
-                local candidateControl =
-                    candidate:getPitchControl(controlIndex)
-                local candidateApply = applyPitchControlChanges(
-                    candidateControl,
-                    edit.changes,
-                    before.kind,
-                    path .. ".changes"
-                )
-                candidateApply(candidateControl)
-                local after = serializePitchControl(
-                    candidate,
-                    candidateControl,
-                    controlIndex
-                )
-                local effective =
-                    runtimeState.pitchControlContentValue(before)
-                    ~= runtimeState.pitchControlContentValue(after)
-                if effective then
-                    effectiveCount = effectiveCount + 1
-                end
-                prepared[#prepared + 1] = {
-                    control = control,
-                    apply = apply,
-                    effective = effective
-                }
-            end
+            local expected = runtimeState.snapshotPitchControlContent(group, true)
+            local prepared = writes.preparePitchEdits(group, edits, "edits", {}, expected)
+            table.sort(expected)
             return {
                 project = project,
                 trackIndex = trackIndex,
@@ -9830,9 +10137,8 @@ function handlers.edit_pitch_controls(payload)
                 groupUuid = group:getUUID(),
                 group = group,
                 prepared = prepared,
-                effectiveCount = effectiveCount,
-                expectedContent =
-                    runtimeState.snapshotPitchControlContent(candidate)
+                effectiveCount = #prepared,
+                expectedContent = expected
             }
         end,
         preflight = function(state)
@@ -9853,9 +10159,7 @@ function handlers.edit_pitch_controls(payload)
         mutate = function(state, _plan)
             for index = 1, #state.prepared do
                 local prepared = state.prepared[index]
-                if prepared.effective then
-                    prepared.apply(prepared.control)
-                end
+                prepared.apply(prepared.control)
             end
         end,
         verify = function(state, plan)
@@ -10120,7 +10424,7 @@ function handlers.simplify_automation(payload)
                 serializeAutomation(group, parameterName)
             validateExpectedFingerprint(
                 before.fingerprint,
-                optionalString(
+                requireString(
                     payload.expectedFingerprint,
                     "expectedFingerprint",
                     false
@@ -10159,8 +10463,8 @@ function handlers.simplify_automation(payload)
             local expectedPoints =
                 runtimeState.serializeAutomationPoints(candidate)
             local changed = not runtimeState.automationPointsEqual(
-                before.points,
-                expectedPoints
+                expectedPoints,
+                before.points
             )
             local removedPointCount =
                 before.pointCount - #expectedPoints
@@ -10272,7 +10576,7 @@ function handlers.set_automation_points(payload)
                 serializeAutomation(group, parameterName)
             validateExpectedFingerprint(
                 before.fingerprint,
-                optionalString(
+                requireString(
                     payload.expectedFingerprint,
                     "expectedFingerprint",
                     false
@@ -10374,8 +10678,8 @@ function handlers.set_automation_points(payload)
                 interpolationChanged = interpolationChanged,
                 changed = interpolationChanged
                     or not runtimeState.automationPointsEqual(
-                        before.points,
-                        expectedPoints
+                        expectedPoints,
+                        before.points
                     )
             }
         end,
@@ -10490,7 +10794,7 @@ function handlers.clear_automation(payload)
                 serializeAutomation(group, parameterName)
             validateExpectedFingerprint(
                 before.fingerprint,
-                optionalString(
+                requireString(
                     payload.expectedFingerprint,
                     "expectedFingerprint",
                     false
@@ -10661,7 +10965,7 @@ runtimeState.serializeAutomationPoints = function(automation)
     return points
 end
 
-runtimeState.snapshotPitchControlContent = function(group)
+runtimeState.snapshotPitchControlContent = function(group, inOrder)
     local result = {}
     for controlIndex = 1, group:getNumPitchControls() do
         local serialized = serializePitchControl(
@@ -10672,7 +10976,7 @@ runtimeState.snapshotPitchControlContent = function(group)
         result[#result + 1] =
             runtimeState.pitchControlContentValue(serialized)
     end
-    table.sort(result)
+    if not inOrder then table.sort(result) end
     return result
 end
 
@@ -10889,16 +11193,15 @@ function handlers.apply_group_tuning(payload)
             local input = requireObject(automations[index], path)
             local parameterName =
                 requireString(input.parameter, path .. ".parameter", false)
-            if seenParameters[parameterName] then
+            local automation, before = serializeAutomation(group, parameterName)
+            if seenParameters[before.parameter] then
                 raiseBridgeError(
                     "INVALID_ARGUMENT",
                     "The same automation parameter appears more than once",
                     { parameter = parameterName }
                 )
             end
-            seenParameters[parameterName] = true
-
-            local automation, before = serializeAutomation(group, parameterName)
+            seenParameters[before.parameter] = true
             validateExpectedFingerprint(
                 before.fingerprint,
                 requireString(
@@ -10989,8 +11292,8 @@ function handlers.apply_group_tuning(payload)
                     points
                 )
             prepared.effective = not runtimeState.automationPointsEqual(
-                before.points,
-                prepared.expectedPoints
+                prepared.expectedPoints,
+                before.points
             )
             if prepared.effective then
                 effectiveAutomationCount =
@@ -11014,22 +11317,10 @@ function handlers.apply_group_tuning(payload)
             end
         end
 
-        local candidateOk, candidateGroupOrError = pcall(function()
-            return group:clone()
-        end)
-        if not candidateOk then
-            raiseBridgeError(
-                "UNSUPPORTED_HOST_CAPABILITY",
-                "SynthV could not clone the Group for Smart Pitch preflight",
-                {
-                    capability = "NoteGroup.clone",
-                    cause = tostring(candidateGroupOrError)
-                }
-            )
-        end
-        local candidateGroup = candidateGroupOrError
-        local beforeContent =
-            runtimeState.snapshotPitchControlContent(group)
+        local expectedContent = runtimeState.snapshotPitchControlContent(group, true)
+        local beforeContent = {}
+        for index, value in ipairs(expectedContent) do beforeContent[index] = value end
+        table.sort(beforeContent)
         local edits = {}
         local deletes = {}
         local adds = {}
@@ -11044,68 +11335,11 @@ function handlers.apply_group_tuning(payload)
                 1,
                 512
             )
-            for index = 1, #inputs do
-                local path = "pitchControls.edits[" .. index .. "]"
-                local edit = requireObject(inputs[index], path)
-                local controlIndex = requireInteger(
-                    edit.pitchControlIndex,
-                    path .. ".pitchControlIndex",
-                    1,
-                    group:getNumPitchControls()
-                )
-                if seen[controlIndex] then
-                    raiseBridgeError(
-                        "INVALID_ARGUMENT",
-                        "A Smart Pitch control appears in more than one operation",
-                        { pitchControlIndex = controlIndex }
-                    )
-                end
-                seen[controlIndex] = true
-                local control = group:getPitchControl(controlIndex)
-                local serialized =
-                    serializePitchControl(group, control, controlIndex)
-                validateExpectedFingerprint(
-                    serialized.fingerprint,
-                    requireString(
-                        edit.fingerprint,
-                        path .. ".fingerprint",
-                        false
-                    ),
-                    "STALE_PITCH_CONTROL",
-                    "The pitch control changed after it was read"
-                )
-                local apply = applyPitchControlChanges(
-                    control,
-                    edit.changes,
-                    serialized.kind,
-                    path .. ".changes"
-                )
-                local candidateControl =
-                    candidateGroup:getPitchControl(controlIndex)
-                local candidateApply = applyPitchControlChanges(
-                    candidateControl,
-                    edit.changes,
-                    serialized.kind,
-                    path .. ".changes"
-                )
-                candidateApply(candidateControl)
-                requestedOperationCount = requestedOperationCount + 1
-                local candidateSerialized = serializePitchControl(
-                    candidateGroup,
-                    candidateControl,
-                    controlIndex
-                )
-                if runtimeState.pitchControlContentValue(serialized)
-                    ~= runtimeState.pitchControlContentValue(
-                        candidateSerialized
-                    ) then
-                    edits[#edits + 1] = {
-                        control = control,
-                        apply = apply
-                    }
-                    operationCount = operationCount + 1
-                end
-            end
+            edits = writes.preparePitchEdits(
+                group, inputs, "pitchControls.edits", seen, expectedContent
+            )
+            requestedOperationCount = #inputs
+            operationCount = #edits
         end
 
         if isProvided(pitchInput.deletes) then
@@ -11159,9 +11393,7 @@ function handlers.apply_group_tuning(payload)
                     > right.pitchControlIndex
             end)
             for index = 1, #deletes do
-                candidateGroup:removePitchControl(
-                    deletes[index].pitchControlIndex
-                )
+                table.remove(expectedContent, deletes[index].pitchControlIndex)
             end
         end
 
@@ -11179,27 +11411,16 @@ function handlers.apply_group_tuning(payload)
                 local actualOk, actualOrError = pcall(function()
                     return createPitchControl(definition)
                 end)
-                local candidateControlOk, candidateControlOrError =
-                    pcall(function()
-                        return createPitchControl(definition)
-                    end)
-                if not actualOk or not candidateControlOk then
+                if not actualOk then
                     raiseBridgeError(
                         "INVALID_ARGUMENT",
                         "SynthV rejected a Smart Pitch definition",
-                        {
-                            index = index,
-                            cause = tostring(
-                                actualOk
-                                    and candidateControlOrError
-                                    or actualOrError
-                            )
-                        }
+                        { index = index, cause = tostring(actualOrError) }
                     )
                 end
                 adds[#adds + 1] = actualOrError
-                candidateGroup:addPitchControl(
-                    candidateControlOrError
+                expectedContent[#expectedContent + 1] = runtimeState.pitchControlContentValue(
+                    serializePitchControl(group, actualOrError, #expectedContent + 1)
                 )
                 requestedOperationCount = requestedOperationCount + 1
                 operationCount = operationCount + 1
@@ -11212,8 +11433,7 @@ function handlers.apply_group_tuning(payload)
                 "pitchControls must add, edit, or delete at least one control"
             )
         end
-        local expectedContent =
-            runtimeState.snapshotPitchControlContent(candidateGroup)
+        table.sort(expectedContent)
         preparedPitchControls = {
             edits = edits,
             deletes = deletes,
@@ -11372,16 +11592,16 @@ function handlers.apply_group_tuning(payload)
 
             if state.preparedPitchControls ~= nil
                 and state.preparedPitchControls.effective then
-                for index = 1, #state.preparedPitchControls.edits do
-                    local prepared =
-                        state.preparedPitchControls.edits[index]
-                    prepared.apply(prepared.control)
-                end
                 for index = 1, #state.preparedPitchControls.deletes do
                     state.group:removePitchControl(
                         state.preparedPitchControls.deletes[index]
                             .pitchControlIndex
                     )
+                end
+                for index = 1, #state.preparedPitchControls.edits do
+                    local prepared =
+                        state.preparedPitchControls.edits[index]
+                    prepared.apply(prepared.control)
                 end
                 for index = 1, #state.preparedPitchControls.adds do
                     state.group:addPitchControl(
@@ -11583,39 +11803,73 @@ function handlers.convert_editor_coordinates(payload)
     return result
 end
 
+function runtimeState.publicMetadataKey(key)
+    return key ~= RETAKE_IDS_KEY and key:sub(1, #SCRIPT_DATA_PREFIX) == SCRIPT_DATA_PREFIX
+end
+
+function runtimeState.metadataKey(payload)
+    local key = requireString(payload.key, "key", false)
+    if not runtimeState.publicMetadataKey(key) then
+        raiseBridgeError("INVALID_ARGUMENT", "Use a non-reserved key beginning with " .. SCRIPT_DATA_PREFIX)
+    end
+    return key
+end
+
+runtimeState.metadataBytes = 16 * 1024
+
+function handlers.get_script_data(payload)
+    payload = requireObject(payload, "payload")
+    local operation = requireString(payload.operation, "operation", false)
+    if operation ~= "list" and operation ~= "get" then
+        raiseBridgeError("INVALID_ARGUMENT", "Use list or get for a metadata read")
+    end
+    local _, object, locator = resolveScriptDataObject(payload)
+    locator.groupUuid = nil
+    local result = { operation = operation, objectType = payload.objectType, locator = locator }
+    if operation == "get" then
+        local key = runtimeState.metadataKey(payload)
+        result.exists = object:hasScriptData(key)
+        if result.exists then
+            result.value = sanitizeForJson(object:getScriptData(key))
+            result.byteCount = #json.encode(result.value)
+            if result.byteCount > runtimeState.metadataBytes then
+                raiseBridgeError("METADATA_TOO_LARGE", "Stored metadata exceeds the value budget")
+            end
+        end
+        return result
+    end
+    local offset = optionalInteger(payload.offset, "offset", 0, nil, 0)
+    local limit = optionalInteger(payload.limit, "limit", 1, 128, 64)
+    local keys = {}
+    for _, key in ipairs(object:getScriptDataKeys()) do
+        if runtimeState.publicMetadataKey(key) then keys[#keys + 1] = key end
+    end
+    table.sort(keys)
+    result.keys = json.array()
+    local bytes = 2
+    for i = offset + 1, math.min(#keys, offset + limit) do
+        bytes = bytes + #json.encode(keys[i]) + 1
+        if bytes > runtimeState.metadataBytes then
+            if #result.keys == 0 then
+                raiseBridgeError("METADATA_TOO_LARGE", "Stored metadata key exceeds the page budget")
+            end
+            break
+        end
+        result.keys[#result.keys + 1] = keys[i]
+    end
+    local nextOffset = offset + #result.keys
+    result.page = { offset = offset, returnedCount = #result.keys, totalCount = #keys,
+        hasMore = nextOffset < #keys, nextOffset = nextOffset < #keys and nextOffset or JSON_NULL }
+    return result
+end
+
 function handlers.script_data(payload)
     payload = requireObject(payload, "payload")
     local operation = requireString(payload.operation, "operation", false)
+    local key = runtimeState.metadataKey(payload)
     local project, object, locator = resolveScriptDataObject(payload)
-    local result = {
-        operation = operation,
-        objectType = payload.objectType,
-        locator = locator
-    }
-    if operation == "list" then
-        local keys = object:getScriptDataKeys()
-        local bridgeKeys = json.array()
-        for index = 1, #keys do
-            if keys[index]:sub(1, #SCRIPT_DATA_PREFIX) == SCRIPT_DATA_PREFIX then
-                bridgeKeys[#bridgeKeys + 1] = keys[index]
-            end
-        end
-        result.keys = bridgeKeys
-        return result
-    end
-
-    local key = requireString(payload.key, "key", false)
-    if key:sub(1, #SCRIPT_DATA_PREFIX) ~= SCRIPT_DATA_PREFIX then
-        raiseBridgeError(
-            "INVALID_ARGUMENT",
-            "Script-data keys must begin with " .. SCRIPT_DATA_PREFIX
-        )
-    end
-    if operation == "get" then
-        result.exists = object:hasScriptData(key)
-        result.value = sanitizeForJson(object:getScriptData(key))
-        return result
-    elseif operation == "set" then
+    local result = { operation = operation, objectType = payload.objectType, locator = locator }
+    if operation == "set" then
         if not isProvided(payload.value) then
             raiseBridgeError("INVALID_ARGUMENT", "value is required for operation=set")
         end
@@ -11627,6 +11881,9 @@ function handlers.script_data(payload)
             raiseBridgeError("INVALID_ARGUMENT", "value must be JSON-serializable", {
                 cause = tostring(encodeError)
             })
+        end
+        if #expectedEncoded > runtimeState.metadataBytes or #json.encode(key) + 3 > runtimeState.metadataBytes then
+            raiseBridgeError("METADATA_TOO_LARGE", "Metadata exceeds the JSON budget")
         end
         if object:hasScriptData(key) then
             local currentEncoded = nil
@@ -11689,7 +11946,7 @@ function handlers.script_data(payload)
         result.verified = true
         return result
     end
-    raiseBridgeError("INVALID_ARGUMENT", "operation must be list, get, set, or remove")
+    raiseBridgeError("INVALID_ARGUMENT", "operation must be set or remove")
 end
 
 function handlers.get_track_mixer(payload)
@@ -11751,6 +12008,18 @@ function handlers.set_track_mixer(payload)
                 before = serializeMixer(state.track),
                 changedCount = 0
             }
+            if isProvided(payload.expectedMixer) then
+                local expected = requireObject(payload.expectedMixer, "expectedMixer")
+                for field, actual in pairs(plan.before) do
+                    local matches = actual == expected[field]
+                    if type(actual) == "number" and type(expected[field]) == "number" then
+                        matches = numbersMatch(actual, expected[field])
+                    end
+                    if not matches then
+                        raiseBridgeError("STALE_MIXER", "The Track mixer changed after it was read", { field = field })
+                    end
+                end
+            end
             if plan.gain == nil and plan.pan == nil
                 and plan.muted == nil and plan.solo == nil then
                 raiseBridgeError(
@@ -11779,6 +12048,7 @@ function handlers.set_track_mixer(payload)
         end,
         alreadySatisfied = function(state, plan)
             local result = plan.before
+            result.trackFingerprint = makeTrackFingerprint(state.track)
             result.trackIndex = state.trackIndex
             result.trackName = state.track:getName()
             result.changedCount = 0
@@ -11823,6 +12093,7 @@ function handlers.set_track_mixer(payload)
                     { field = verificationError }
                 )
             end
+            result.trackFingerprint = makeTrackFingerprint(state.track)
             result.trackIndex = state.trackIndex
             result.trackName = state.track:getName()
             result.changedCount = plan.changedCount
@@ -11833,36 +12104,133 @@ function handlers.set_track_mixer(payload)
     })
 end
 
-function handlers.playback(payload)
-    payload = requireObject(payload, "payload")
-    local operation = requireString(payload.operation, "operation", false)
-    local playback = SV:getPlayback()
+do
+-- Local to this executor load. A reload must never restore an earlier session.
+local audition, auditionRevision = nil, 0
 
-    if operation == "play" then
-        playback:play()
-    elseif operation == "pause" then
-        playback:pause()
-    elseif operation == "stop" then
-        playback:stop()
-    elseif operation == "seek" then
-        playback:seek(requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0))
-    elseif operation == "loop" then
-        local beginSeconds = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
-        local endSeconds = requireFiniteNumber(payload.endSeconds, "endSeconds", 0)
-        if endSeconds <= beginSeconds then
-            raiseBridgeError("INVALID_ARGUMENT", "endSeconds must be greater than timeSeconds")
-        end
-        playback:loop(beginSeconds, endSeconds)
-    elseif operation ~= "status" then
-        raiseBridgeError("INVALID_ARGUMENT", "Unsupported playback operation", { operation = operation })
+local function playbackWindow(payload)
+    local first = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
+    local last = requireFiniteNumber(payload.endSeconds, "endSeconds", 0)
+    if last <= first then
+        raiseBridgeError("INVALID_ARGUMENT", "endSeconds must be greater than timeSeconds")
     end
+    return first, last
+end
 
+local function readPlayback(playback, operation)
     return {
         operation = operation,
         status = playback:getStatus(),
         playheadSeconds = playback:getPlayhead()
     }
 end
+
+local function observablePlayhead(seconds)
+    return type(seconds) == "number" and seconds >= 0 and seconds < math.huge
+end
+
+-- The host exposes neither loop endpoints nor a seek event. This is an
+-- interference check, not proof that the original loop is still in effect.
+local function inAuditionWindow(state, window)
+    return state.status == "looping" and observablePlayhead(state.playheadSeconds)
+        and state.playheadSeconds >= window.timeSeconds
+        and state.playheadSeconds < window.endSeconds
+end
+
+local function restorePlayback(playback, payload)
+    local id = requireString(payload.auditionId, "auditionId", false)
+    if not audition or id ~= audition.auditionId then
+        raiseBridgeError("STALE_AUDITION", "This audition is no longer active in this session")
+    end
+    if isProvided(payload.timeSeconds) or isProvided(payload.endSeconds) then
+        local first, last = playbackWindow(payload)
+        if first ~= audition.timeSeconds or last ~= audition.endSeconds then
+            raiseBridgeError("INVALID_ARGUMENT", "The supplied window does not match this audition")
+        end
+    end
+    -- Consume before reading or mutating the host, including on failure.
+    local saved = audition
+    audition = nil
+    if not inAuditionWindow(readPlayback(playback, "status"), saved) then
+        raiseBridgeError("AUDITION_INTERRUPTED", "Playback changed or could not be confirmed. Restore cancelled.")
+    end
+    playback:pause()
+    if playback:getStatus() ~= "stopped" then
+        raiseBridgeError("RESTORE_FAILED", "The host did not pause the audition")
+    end
+    playback:seek(saved.previous.playheadSeconds)
+    local result = readPlayback(playback, "restore")
+    if result.status ~= "stopped" or result.playheadSeconds ~= saved.previous.playheadSeconds then
+        raiseBridgeError("RESTORE_FAILED", "The host did not restore the saved playhead")
+    end
+    if saved.previous.status == "playing" then
+        playback:play()
+        result = readPlayback(playback, "restore")
+        if result.status ~= "playing" or not observablePlayhead(result.playheadSeconds) then
+            raiseBridgeError("RESTORE_FAILED", "The host did not confirm resumed playback")
+        end
+    end
+    return result
+end
+
+function handlers.playback(payload)
+    payload = requireObject(payload, "payload")
+    local operation = requireString(payload.operation, "operation", false)
+    local playback = SV:getPlayback()
+
+    if operation == "audition" or operation == "restore" then
+        if not ownsSession() then
+            audition = nil
+            raiseBridgeError("SYNTHV_SESSION_CHANGED", "The playback session has changed")
+        end
+        if operation == "restore" then return restorePlayback(playback, payload) end
+        local first, last = playbackWindow(payload)
+        local before = readPlayback(playback, "status")
+        if audition and not inAuditionWindow(before, audition) then audition = nil end
+        if (before.status ~= "playing" and before.status ~= "stopped")
+            or not observablePlayhead(before.playheadSeconds) then
+            raiseBridgeError("AUDITION_UNAVAILABLE", "Audition needs a known playhead and stopped or playing status. Existing loops cannot be restored.")
+        end
+        auditionRevision = auditionRevision + 1
+        local id = table.concat({
+            SESSION_TOKEN, "aud", runtimeState.currentRequestTraceId, auditionRevision
+        }, "-")
+        playback:loop(first, last)
+        local result = readPlayback(playback, "audition")
+        if not inAuditionWindow(result, payload) then
+            raiseBridgeError("AUDITION_UNCONFIRMED", "The host did not confirm looping inside the requested window. Check playback manually.")
+        end
+        result.timeSeconds, result.endSeconds = first, last
+        result.auditionId = id
+        result.previous = { status = before.status, playheadSeconds = before.playheadSeconds }
+        audition = result
+        return result
+    elseif operation == "play" then
+        audition = nil
+        playback:play()
+    elseif operation == "pause" then
+        audition = nil
+        playback:pause()
+    elseif operation == "stop" then
+        audition = nil
+        playback:stop()
+    elseif operation == "seek" then
+        local seconds = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
+        audition = nil
+        playback:seek(seconds)
+    elseif operation == "loop" then
+        local beginSeconds, endSeconds = playbackWindow(payload)
+        audition = nil
+        playback:loop(beginSeconds, endSeconds)
+    elseif operation ~= "status" then
+        raiseBridgeError("INVALID_ARGUMENT", "Unsupported playback operation", { operation = operation })
+    end
+
+    local result = readPlayback(playback, operation)
+    if audition and not inAuditionWindow(result, audition) then audition = nil end
+    return result
+end
+end -- playback session
 
 local function invokeActionHandler(action, payload)
     validateSharedGroupWriteSafety(action, payload)
@@ -12066,6 +12434,45 @@ local function validateTransactionStepAtUndoBoundary(step, stepIndex)
         error(resultOrError, 0)
     end
     return true
+end
+
+-- Use exactly the command preflight used by independent transaction steps.
+-- The sentinel interrupts execution at the first Undo boundary. Always clear
+-- request state, including on validation errors and already-satisfied writes.
+function runtimeState.previewCommand(action, payload)
+    if not (PROJECT_WRITE_ACTIONS[action]
+            or (action == "script_data" and (payload.operation == "set" or payload.operation == "remove")))
+        or action == "apply_transaction" or action == "rollback_transaction" then
+        raiseBridgeError("INVALID_ACTION", "Only ordinary writes support preview")
+    end
+    local result = {
+        preview = true,
+        undoRecordCount = 0,
+        target = {
+            trackIndex = payload.trackIndex,
+            groupIndex = payload.groupIndex,
+            libraryIndex = payload.libraryIndex,
+            sourceTrackIndex = payload.sourceTrackIndex,
+            targetTrackIndex = payload.targetTrackIndex,
+            noteIndex = payload.noteIndex,
+            parameter = payload.parameter,
+            beginPosition = payload.rangeBegin or payload.beginPosition,
+            endPosition = payload.rangeEnd or payload.endPosition
+        },
+        impact = {}
+    }
+    local noteTargets = payload.noteEdits or payload.edits or payload.notes
+    if type(noteTargets) == "table" then result.impact.requestedItems = #noteTargets end
+    if type(payload.points) == "table" then result.impact.requestedPoints = #payload.points end
+    result.impact.clearMode = payload.clearMode
+    runtimeState.preview = result
+    local ok, change = pcall(validateTransactionStepAtUndoBoundary,
+        {action = action, payload = payload}, 1)
+    runtimeState.preview = nil
+    if not ok then error(change, 0) end
+    result.wouldChange = change
+    if not change then result.plannedChanges = 0 end
+    return result
 end
 
 local function preflightTransaction(steps)
@@ -12483,6 +12890,16 @@ local function validateRequest(request)
     end
     local action = requireString(request.a, "a", false)
     local payload = requireObject(request.p, "p")
+    -- A v3 transport precondition, never an action argument. A request can
+    -- outlive its publisher's last heartbeat check, even on an identical build.
+    local expectedSession = payload._expectedSessionToken
+    payload._expectedSessionToken = nil
+    if (expectedSession ~= nil and expectedSession ~= SESSION_TOKEN) or not ownsSession() then
+        raiseBridgeError("SYNTHV_SESSION_CHANGED", "The SynthV Bridge session changed", {
+            requiredAction = "read_target_again",
+            undoRequired = false
+        })
+    end
     local handler = handlers[action]
     if not handler then
         raiseBridgeError("UNKNOWN_ACTION", "Unsupported bridge action", { action = action })
@@ -12549,7 +12966,7 @@ local function processRequestFile()
     if not fileExists(REQUEST_FILE) then
         return false
     end
-    if fileExists(PROCESSING_FILE) then
+    if fileExists(PROCESSING_FILE) or not ownsSession() then
         return false
     end
 
@@ -12564,7 +12981,6 @@ local function processRequestFile()
     local requestId = "invalid-request"
     local traceId = "invalid-trace"
     local processedAction = nil
-    local processedPayload = nil
     beginRequestTelemetry()
     local ok, resultOrError = xpcall(function()
         local raw, readError = readFile(PROCESSING_FILE)
@@ -12593,7 +13009,10 @@ local function processRequestFile()
         traceId = validatedTraceId
         runtimeState.currentRequestTraceId = validatedTraceId
         processedAction = action
-        processedPayload = payload
+        if optionalBoolean(payload._preview, "_preview") then
+            payload._preview = nil
+            return runtimeState.previewCommand(action, payload)
+        end
         validateSharedGroupWriteSafety(action, payload)
         local result = handler(payload)
         local isScriptDataWrite = action == "script_data"
@@ -12611,21 +13030,23 @@ local function processRequestFile()
     end, normalizeError)
 
     if not ok then
+        if currentRequestTelemetry and currentRequestTelemetry.seen.undoOpened then
+            local details = resultOrError.details
+            if type(details) ~= "table" or details == JSON_NULL then details = {} end
+            details.undoRequired = true
+            details.partialWritePossible = true
+            resultOrError.details = details
+        end
         recordLuaStage("failed")
     end
     local telemetry = finishRequestTelemetry()
-    if ok then
-        if not (processedPayload and processedPayload._sidebarPlanId)
-            and (PROJECT_WRITE_ACTIONS[processedAction]
-            or (processedAction == "script_data"
-                and processedPayload
-                and (processedPayload.operation == "set" or processedPayload.operation == "remove")))
-        then
-        end
-        writeResponse(requestId, traceId, true, resultOrError, telemetry)
-    else
-        writeResponse(requestId, traceId, false, resultOrError, telemetry)
+    if not ownsSession() then
+        -- The replacement executor owns the shared channel now.
+        runtimeState.currentRequestTraceId = nil
+        currentRequestTelemetry = nil
+        return false
     end
+    writeResponse(requestId, traceId, ok, resultOrError, telemetry)
     if processedAction == "clone_group_reference"
         or processedAction == "apply_transaction"
         or processedAction == "rollback_transaction" then
@@ -12639,6 +13060,7 @@ end
 
 local pollCount = 0
 local stopped = false
+local lastHeartbeat = os.time()
 
 local function performHotReload()
     local request = reloadRequested
@@ -12680,8 +13102,8 @@ local function stopBridge(message)
         return
     end
     stopped = true
-    writeStatus("stopped", message)
     if ownsSession() then
+        writeStatus("stopped", message)
         removeFile(SESSION_FILE)
     end
     SV:finish()
@@ -12714,12 +13136,17 @@ local function poll()
     if reloadRequested ~= nil and performHotReload() then
         return
     end
-    if pollCount % HEARTBEAT_EVERY_POLLS == 0 then
+    if (os.time() - lastHeartbeat) * 1000 >= HEARTBEAT_EVERY_POLLS * POLL_INTERVAL_MS then
+        if not ownsSession() then
+            stopBridge("A newer SynthV Agent Bridge session replaced this one.")
+            return
+        end
         local wrote, statusError = writeStatus("running")
         if not wrote then
             stopBridge("Unable to write heartbeat: " .. tostring(statusError))
             return
         end
+        lastHeartbeat = os.time()
     end
     SV:setTimeout(POLL_INTERVAL_MS, poll)
 end
@@ -12729,7 +13156,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 6,
+        versionNumber = 7,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end
@@ -12738,16 +13165,13 @@ function getTranslations(_languageCode)
     return {}
 end
 
-function main(options)
-    local hotReload = type(options) == "table" and options.hotReload == true
+function main()
     removeFile(STOP_FILE)
     removeFile(RELOAD_FILE)
     -- Never execute a command left by an older bridge session.
     removeFile(REQUEST_FILE)
     removeFile(PROCESSING_FILE)
-    if not hotReload then
-        removeFile(RESPONSE_FILE)
-    end
+    -- The next publisher reconciles any late response under its channel lock.
 
     local sessionOk, sessionError = writeSessionFile()
     if not sessionOk then

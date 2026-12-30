@@ -1,10 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { BridgeError } from "./errors.js";
-import {
-  V3_PERFORMANCE_BUDGETS,
-  serializedUtf8ByteCount,
-} from "./v3-performance.js";
+import { V3_PERFORMANCE_BUDGETS } from "./v3-performance.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -17,6 +14,7 @@ const TRACE_ID_PLACEHOLDER = "tr_0000000000000000";
 const QUERY_ENVELOPE_FIELDS = [
   "contextId",
   "page",
+  "referencePage",
   "hasMore",
   "sessionReset",
 ] as const;
@@ -37,12 +35,7 @@ const DIAGNOSTIC_FIELDS = new Set([
 ]);
 
 const DEFAULT_READ_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  get_group_voice: [
-    "trackIndex",
-    "groupIndex",
-    "parameters",
-    "vocalModes",
-  ],
+  get_group_voice: ["trackIndex", "groupIndex", "parameters", "vocalModes"],
 };
 
 export type QueryProjectionStrategy =
@@ -75,6 +68,21 @@ const QUERY_PROJECTION_POLICIES: Readonly<
 > = {
   convert_pitch: queryPolicy("fixed"),
   get_project_info: queryPolicy("fixed"),
+  analyze_audio_window: queryPolicy("explicitBounded", [
+    "startSeconds",
+    "endSeconds",
+  ]),
+  detect_vocal_pitch: queryPolicy("explicitBounded", [
+    "startSeconds",
+    "endSeconds",
+  ]),
+  compare_vocal_performance: queryPolicy("explicitBounded", [
+    "reference",
+    "candidate",
+  ]),
+  analyze_correlations: queryPolicy("explicitBounded", ["series"]),
+  plan_vocal_iteration: queryPolicy("explicitBounded", ["trials"]),
+  analyze_parameter_sensitivity: queryPolicy("explicitBounded", ["experiment"]),
   inspect_score_file: queryPolicy("explicitBounded", [
     "previewNoteLimit",
     "partIndex",
@@ -91,7 +99,17 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   ),
   convert_time: queryPolicy("fixed"),
   list_tracks: queryPolicy("offsetPage", ["offset", "limit"], 128),
-  list_note_groups: queryPolicy("offsetPage", ["offset", "limit"], 128),
+  list_note_groups: queryPolicy(
+    "offsetPage",
+    [
+      "offset",
+      "limit",
+      "includeReferences",
+      "referenceOffset",
+      "referenceLimit",
+    ],
+    128,
+  ),
   get_track_notes: queryPolicy(
     "offsetPage",
     ["groupIndex", "groupOffset", "groupLimit", "offset", "limit"],
@@ -100,13 +118,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   get_group_voice: queryPolicy("fixed"),
   get_note_phoneme_data: queryPolicy(
     "offsetPage",
-    [
-      "offset",
-      "limit",
-      "noteIndices",
-      "startSeconds",
-      "endSeconds",
-    ],
+    ["offset", "limit", "noteIndices", "startSeconds", "endSeconds"],
     64,
   ),
   get_phrase_context: queryPolicy(
@@ -133,11 +145,9 @@ const QUERY_PROJECTION_POLICIES: Readonly<
     ["offset", "limit", "sampleOffsets"],
     64,
   ),
-  get_automation: queryPolicy("rangeSummary", [
-    "rangeBegin",
-    "rangeEnd",
-  ]),
+  get_automation: queryPolicy("rangeSummary", ["rangeBegin", "rangeEnd"]),
   sample_automation: queryPolicy("explicitBounded", ["positions"]),
+  get_script_data: queryPolicy("offsetPage", ["offset", "limit"], 64),
   get_track_mixer: queryPolicy("fixed"),
 };
 
@@ -207,6 +217,10 @@ function projectIncludes(
     ["recommendations", "recommendations"],
     ["pitchAnalysis", "pitchAnalysis"],
     ["selection", "selectionContext"],
+    ["coordinates", "coordinates"],
+    ["pitchControls", "pitchControls"],
+    ["automationDefinitions", "automationDefinitions"],
+    ["computationState", "computationState"],
   ];
   for (const [option, field] of fields) {
     if (!selected.has(option)) {
@@ -215,7 +229,7 @@ function projectIncludes(
   }
 }
 
-function compactPhraseNotes(root: JsonRecord): void {
+function compactPhraseNotes(root: JsonRecord, keepCoordinates = false): void {
   if (!Array.isArray(root.notes)) {
     return;
   }
@@ -225,13 +239,16 @@ function compactPhraseNotes(root: JsonRecord): void {
     if (note === undefined) {
       continue;
     }
-    delete note.absoluteEnd;
-    delete note.absoluteEndSeconds;
-    delete note.absoluteOnset;
+    if (!keepCoordinates) {
+      delete note.absoluteEnd;
+      delete note.absoluteEndSeconds;
+      delete note.absoluteOnset;
+    }
     delete note.durationQuarters;
     delete note.endPosition;
     delete note.onsetQuarters;
     if (
+      !keepCoordinates &&
       typeof note.absolutePitch === "number" &&
       note.absolutePitch === note.pitch
     ) {
@@ -244,6 +261,41 @@ function compactPhraseNotes(root: JsonRecord): void {
       ...(optionalRecord(root.noteDefaults) ?? {}),
       absolutePitch: "pitch",
     };
+  }
+}
+
+/** Project after private guards are captured and before row encoding. */
+function selectNoteFields(root: JsonRecord, fields: readonly string[]): void {
+  const requested = new Set(["noteIndex", ...fields]);
+  const available = new Set<string>();
+  let matched = false;
+  const groups = Array.isArray(root.groups)
+    ? root.groups.map(optionalRecord)
+    : [];
+  for (const owner of [root, ...groups]) {
+    if (!owner || !Array.isArray(owner.notes)) continue;
+    owner.notes = owner.notes.map((value) => {
+      const note = optionalRecord(value);
+      if (!note) return value;
+      const selected: JsonRecord = {};
+      for (const key of Object.keys(note)) {
+        available.add(key);
+        if (requested.has(key)) {
+          selected[key] = note[key];
+          matched ||= key !== "noteIndex" || fields.includes(key);
+        }
+      }
+      return selected;
+    });
+  }
+  if (available.size && !matched) {
+    throw new BridgeError(
+      "No requested note column exists on this page.",
+      "INVALID_ARGUMENT",
+      {
+        availableNoteFields: [...available],
+      },
+    );
   }
 }
 
@@ -264,7 +316,10 @@ function compactTrackNoteGroups(
   }
 }
 
-function stripDiagnostics(root: JsonRecord, preserveComputedPending = false): void {
+export function stripDiagnostics(
+  root: JsonRecord,
+  preserveComputedPending = false,
+): void {
   for (const field of DIAGNOSTIC_FIELDS) {
     if (
       preserveComputedPending &&
@@ -283,14 +338,14 @@ function shouldStripDiagnostics(
 ): boolean {
   return (
     !debug &&
-    !(action === "get_phrase_context" && include?.includes("diagnostics") === true)
+    !(
+      action === "get_phrase_context" &&
+      include?.includes("diagnostics") === true
+    )
   );
 }
 
-function denseNotes(
-  root: JsonRecord,
-  mode: "auto" | "never" | "always",
-): void {
+function denseNotes(root: JsonRecord, mode: "auto" | "never" | "always"): void {
   if (!Array.isArray(root.notes)) {
     return;
   }
@@ -323,7 +378,10 @@ function denseNotes(
   root.noteFormat = "rows";
 }
 
-function projectFields(root: JsonRecord, fields: readonly string[]): JsonRecord {
+function projectFields(
+  root: JsonRecord,
+  fields: readonly string[],
+): JsonRecord {
   const projected: JsonRecord = {};
   for (const field of fields) {
     if (owns(root, field)) {
@@ -352,7 +410,7 @@ function fieldProjectionWarning(
     .slice(0, PROJECTION_WARNING_FIELD_SAMPLE);
   return {
     projectionWarning:
-      "No requested field exists on the result root, so only envelope fields remain. fields filters top-level keys only; nested collections such as groups[].notes are not column-filtered. Drop fields, or request one of availableFields.",
+      "No requested field exists on the result root, so only envelope fields remain. fields filters top-level keys only; use noteFields for notes. Drop fields, or request one of availableFields.",
     requestedFields: [...requested],
     availableFields: available,
   };
@@ -361,6 +419,7 @@ function fieldProjectionWarning(
 export interface QueryProjectionOptions {
   readonly include?: readonly string[];
   readonly fields?: readonly string[];
+  readonly noteFields?: readonly string[];
   readonly dense: "auto" | "never" | "always";
   readonly debug: boolean;
   readonly explicitlyScoped: boolean;
@@ -385,9 +444,18 @@ export function projectQueryResult(
   const policy = queryProjectionPolicy(action);
   if (action === "get_phrase_context") {
     projectIncludes(root, options.include);
-    compactPhraseNotes(root);
+    if (!options.noteFields)
+      compactPhraseNotes(root, options.include?.includes("coordinates"));
   }
-  if (action === "get_track_notes") {
+  if (options.noteFields) {
+    selectNoteFields(root, options.noteFields);
+    if (Array.isArray(root.groups)) {
+      for (const group of root.groups) {
+        const record = optionalRecord(group);
+        if (record) denseNotes(record, options.dense);
+      }
+    }
+  } else if (action === "get_track_notes") {
     compactTrackNoteGroups(root, options.dense);
   }
   if (shouldStripDiagnostics(action, options.include, options.debug)) {
@@ -397,14 +465,19 @@ export function projectQueryResult(
   const fields = options.fields ?? DEFAULT_READ_FIELDS[action];
   const publicProjection =
     fields === undefined ? root : projectFields(root, fields);
+  if (options.fields !== undefined) {
+    const warning = fieldProjectionWarning(root, options.fields);
+    if (warning !== undefined) {
+      Object.assign(publicProjection, warning);
+    }
+  }
   const budgetProjection = owns(publicProjection, "traceId")
     ? publicProjection
     : { traceId: TRACE_ID_PLACEHOLDER, ...publicProjection };
-  const responseCharacters = JSON.stringify(budgetProjection).length;
-  const responseBytes = serializedUtf8ByteCount(budgetProjection);
-  const budgetClass = options.explicitlyScoped
-    ? "explicitScope"
-    : "ordinary";
+  const json = JSON.stringify(budgetProjection);
+  const responseCharacters = json.length;
+  const responseBytes = Buffer.byteLength(json, "utf8");
+  const budgetClass = options.explicitlyScoped ? "explicitScope" : "ordinary";
   const budgetExceeded =
     responseCharacters > ORDINARY_QUERY_RESPONSE_BUDGET_CHARACTERS ||
     responseBytes > ORDINARY_QUERY_RESPONSE_BUDGET_BYTES;
@@ -414,12 +487,6 @@ export function projectQueryResult(
     publicProjection,
     fields,
   );
-  if (options.fields !== undefined) {
-    const warning = fieldProjectionWarning(root, options.fields);
-    if (warning !== undefined) {
-      Object.assign(publicProjection, warning);
-    }
-  }
   return {
     publicProjection,
     strategy: policy.strategy,
@@ -451,7 +518,12 @@ export function enforceQueryResponseBudget(
         requiredAction: "request_narrower_query_scope",
         ...(policy.defaultLimit === undefined
           ? {}
-          : { suggestedMaximumLimit: Math.max(1, Math.floor(policy.defaultLimit / 2)) }),
+          : {
+              suggestedMaximumLimit: Math.max(
+                1,
+                Math.floor(policy.defaultLimit / 2),
+              ),
+            }),
       },
     );
   }
@@ -535,24 +607,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
   Record<string, QueryProjectionDefinition>
 > = {
   get_track_mixer: flatProjectionDefinition(
-    [
-      "trackIndex",
-      "trackName",
-      "gainDecibel",
-      "pan",
-      "muted",
-      "solo",
-      "fx",
-    ],
-    [
-      "trackIndex",
-      "trackName",
-      "gainDecibel",
-      "pan",
-      "muted",
-      "solo",
-      "fx",
-    ],
+    ["trackIndex", "trackName", "gainDecibel", "pan", "muted", "solo", "fx"],
+    ["trackIndex", "trackName", "gainDecibel", "pan", "muted", "solo", "fx"],
     ["trackFingerprint", "fingerprint", "referenceFingerprint"],
   ),
   get_group_voice: flatProjectionDefinition(
@@ -571,18 +627,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
     ["groupUuid", "referenceFingerprint", "fingerprint"],
   ),
   list_tracks: collectionProjectionDefinition(
-    [
-      "trackCount",
-      "returnedTrackOffset",
-      "returnedTrackCount",
-      "tracks",
-    ],
-    [
-      "trackCount",
-      "returnedTrackOffset",
-      "returnedTrackCount",
-      "tracks",
-    ],
+    ["trackCount", "returnedTrackOffset", "returnedTrackCount", "tracks"],
+    ["trackCount", "returnedTrackOffset", "returnedTrackCount", "tracks"],
     [],
     "tracks",
     [
@@ -606,18 +652,8 @@ const QUERY_PROJECTION_DEFINITIONS: Readonly<
     ],
   ),
   list_note_groups: collectionProjectionDefinition(
-    [
-      "groupCount",
-      "returnedGroupOffset",
-      "returnedGroupCount",
-      "groups",
-    ],
-    [
-      "groupCount",
-      "returnedGroupOffset",
-      "returnedGroupCount",
-      "groups",
-    ],
+    ["groupCount", "returnedGroupOffset", "returnedGroupCount", "groups"],
+    ["groupCount", "returnedGroupOffset", "returnedGroupCount", "groups"],
     [],
     "groups",
     [
@@ -698,7 +734,9 @@ function projectCollection(
   const sourceItems = source[definition.collectionField];
   const publicItems = publicProjection[definition.collectionField];
   if (!Array.isArray(sourceItems)) {
-    if (Object.prototype.hasOwnProperty.call(source, definition.collectionField)) {
+    if (
+      Object.prototype.hasOwnProperty.call(source, definition.collectionField)
+    ) {
       candidate[definition.collectionField] = sourceItems;
     }
     return candidate;

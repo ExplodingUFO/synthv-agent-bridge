@@ -9,6 +9,22 @@ export class BridgeError extends Error {
   }
 }
 
+/** A native export has no project Undo or IPC write receipt. */
+export class UnverifiedRenderError extends BridgeError {
+  public constructor(cause: unknown, prefix: string) {
+    super(
+      "Export may have started. Check the files before retrying.",
+      cause instanceof BridgeError ? cause.code : "RENDER_UNVERIFIED",
+      {
+        partialWritePossible: true,
+        outcomeUnknown: true,
+        undoRequired: false,
+        prefix,
+      },
+    );
+  }
+}
+
 export class BridgeBusyError extends BridgeError {
   public constructor(message: string, details?: unknown) {
     super(message, "BRIDGE_BUSY", details);
@@ -19,6 +35,14 @@ export class BridgeTimeoutError extends BridgeError {
   public constructor(message: string, details?: unknown) {
     super(message, "BRIDGE_TIMEOUT", details);
   }
+}
+
+export function sessionChangedError(): BridgeError {
+  return new BridgeError(
+    "The SynthV session changed. Read the target again before writing.",
+    "SYNTHV_SESSION_CHANGED",
+    { requiredAction: "read_target_again" },
+  );
 }
 
 export class BridgeProtocolError extends BridgeError {

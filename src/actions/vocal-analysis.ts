@@ -1,0 +1,313 @@
+import type { VocalFeatureCache } from "../audio/vocal-analysis.js";
+import { pitchDefaults, pitchLimits } from "../audio/voice-types.js";
+import { z } from "zod";
+import { BridgeError } from "../errors.js";
+import type { ActionDependencies } from "./index.js";
+import { clipSource, rightsConfirmed } from "./audio-contract.js";
+
+const annotations = { readOnlyHint: true, openWorldHint: false };
+const band = z.strictObject({
+  minHz: z.number().min(1).max(15).default(3),
+  maxHz: z.number().min(1).max(15).default(9),
+});
+export const pitch = z
+  .strictObject({
+    minHz: z
+      .number()
+      .min(pitchLimits.minHz)
+      .max(pitchLimits.maxLowerHz)
+      .default(pitchDefaults.minHz),
+    maxHz: z
+      .number()
+      .positive()
+      .max(pitchLimits.maxHz)
+      .default(pitchDefaults.maxHz),
+    hopMs: z
+      .number()
+      .int()
+      .min(pitchLimits.minHopMs)
+      .max(pitchLimits.maxHopMs)
+      .default(pitchDefaults.hopMs),
+    minConfidence: z
+      .number()
+      .min(pitchLimits.minConfidence)
+      .max(1)
+      .default(pitchDefaults.minConfidence)
+      .describe("Minimum normalized periodicity score from autocorrelation."),
+    gateDbfs: z
+      .number()
+      .max(0)
+      .default(pitchDefaults.gateDbfs)
+      .describe("AC RMS threshold below which a frame has no F0."),
+    modulation: band
+      .prefault({})
+      .describe(
+        "Pitch modulation search band in cycles/s, below half the frame rate.",
+      ),
+  })
+  .prefault({})
+  .describe(
+    "F0 search range in Hz and frame spacing in ms. Use isolated vocals.",
+  );
+const page = z
+  .strictObject({
+    offset: z.number().int().nonnegative().default(0),
+    limit: z.number().int().positive().max(64).default(24),
+  })
+  .optional()
+  .describe(
+    "Omit for summary. Request {} for the first page. Pin every WAV fingerprint across pages.",
+  );
+
+function validatePitch(options: z.output<typeof pitch>) {
+  if (
+    options.minHz >= options.maxHz ||
+    options.modulation.minHz >= options.modulation.maxHz
+  ) {
+    throw new BridgeError(
+      "Each lower frequency must be below its upper frequency.",
+      "INVALID_ARGUMENT",
+    );
+  }
+}
+function detailPage<T>(items: readonly T[], request: z.output<typeof page>) {
+  if (!request) return undefined;
+  const { offset, limit } = request;
+  if (offset >= items.length && offset !== 0)
+    throw new BridgeError(
+      "Page offset is outside the available frames.",
+      "INVALID_ARGUMENT",
+    );
+  return {
+    offset,
+    total: items.length,
+    nextOffset: offset + limit < items.length ? offset + limit : null,
+    items: items.slice(offset, offset + limit),
+  };
+}
+
+const label = z.string().trim().min(1).max(64);
+const scalar = z.number().finite().nullable();
+const series = z.strictObject({
+  name: label,
+  values: z
+    .array(scalar)
+    .min(3)
+    .max(4096)
+    .describe(
+      "Uniformly spaced observations. Use null for missing/unvoiced frames, never a pitch of zero.",
+    ),
+});
+const measurement = z.strictObject({
+  value: z.number(),
+  metrics: z
+    .record(z.string().min(1).max(64), scalar)
+    .refine(
+      (m) => Object.keys(m).length > 0 && Object.keys(m).length <= 16,
+      "Supply 1 to 16 named metrics.",
+    ),
+});
+const render = z.strictObject({ value: z.number(), clip: clipSource });
+const experiment = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("measurements"),
+    baseline: measurement,
+    variants: z.array(measurement).min(1).max(16),
+  }),
+  z.strictObject({
+    kind: z.literal("renders"),
+    rightsConfirmed,
+    pitch,
+    baseline: render,
+    variants: z.array(render).min(1).max(5),
+  }),
+]);
+
+export function registerVocalAnalysis({ actions }: ActionDependencies) {
+  const cache: VocalFeatureCache = {};
+  actions.define(
+    "detect_vocal_pitch",
+    {
+      title: "Track vocal F0 and pitch modulation",
+      description:
+        "Estimate monophonic pitch from an authorized local vocal WAV, independent of its loudest harmonic. Returns voicing, dynamics, periodic pitch modulation and optional clip-relative frames. Null means no supported estimate. Does not identify singers, separate a mix or change notes.",
+      annotations,
+      inputSchema: clipSource.extend({ rightsConfirmed, pitch, page }),
+    },
+    async ({ pitch: options, page: request, ...clip }) => {
+      validatePitch(options);
+      const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
+      const { frames, descriptor } = await analyzeVocalClip(clip, options, cache);
+      return {
+        ...descriptor,
+        pitch: options,
+        frames: detailPage(frames, request),
+      };
+    },
+  );
+
+  actions.define(
+    "compare_vocal_performance",
+    {
+      title: "Compare the phrasing of two vocal renders",
+      description:
+        "Compare corresponding local vocal windows, even with different timbres, keys and gains. Differences are candidate minus reference. Inspect absolute and transposition-adjusted pitch, relative dynamics, voicing and timing. No overall artistic score. Times are relative to each clip start.",
+      annotations,
+      inputSchema: z.strictObject({
+        reference: clipSource,
+        candidate: clipSource,
+        rightsConfirmed,
+        pitch,
+        page,
+        alignment: z
+          .enum(["timeline", "lag", "elastic"])
+          .default("timeline")
+          .describe(
+            "Timeline compares matching offsets. Lag estimates one delay. Elastic permits bounded local timing changes.",
+          ),
+        maxShiftSeconds: z.number().nonnegative().max(3).default(0.5),
+      }),
+    },
+    async ({
+      reference,
+      candidate,
+      pitch: options,
+      page: request,
+      alignment,
+      maxShiftSeconds,
+    }) => {
+      validatePitch(options);
+      const { analyzeVocalClip } = await import("../audio/vocal-analysis.js");
+      const { comparePerformances } = await import("../audio/alignment.js");
+      const a = await analyzeVocalClip(reference, options, cache);
+      const b = await analyzeVocalClip(candidate, options);
+      const { summary, matches } = comparePerformances(a.frames, b.frames, {
+        alignment,
+        maxShiftSeconds,
+        hopMs: options.hopMs,
+      });
+      return {
+        reference: a.descriptor,
+        candidate: b.descriptor,
+        pitch: options,
+        alignment,
+        maxShiftSeconds,
+        summary: {
+          ...summary,
+          rmsDeltaDb:
+            a.descriptor.rmsDbfs !== null && b.descriptor.rmsDbfs !== null
+              ? b.descriptor.rmsDbfs - a.descriptor.rmsDbfs
+              : null,
+        },
+        matches: detailPage(matches, request),
+      };
+    },
+  );
+
+  actions.define(
+    "analyze_correlations",
+    {
+      title: "Measure correlation and time lag between sampled curves",
+      description:
+        "Pairwise Pearson or tied-rank Spearman correlation. Supply equally spaced numeric series such as aligned F0, level, or automation samples. Positive lag means the second series is later. Lag search is exploratory. A null estimate indicates insufficient data or variation.",
+      annotations,
+      inputSchema: z.strictObject({
+        series: z.array(series).min(2).max(8),
+        method: z.enum(["pearson", "spearman"]).default("pearson"),
+        maxLag: z
+          .number()
+          .int()
+          .min(0)
+          .max(64)
+          .default(0)
+          .describe("Maximum absolute shift in samples."),
+        minPairs: z.number().int().min(3).max(4096).default(3),
+      }),
+    },
+    async ({ series: inputs, ...options }) => {
+      const n = inputs[0]!.values.length;
+      if (
+        inputs.some((s) => s.values.length !== n) ||
+        new Set(inputs.map((s) => s.name)).size !== inputs.length
+      )
+        throw new BridgeError(
+          "Use unique series names and matching sample counts.",
+          "INVALID_ARGUMENT",
+        );
+      if (options.minPairs > n || options.maxLag > n - options.minPairs)
+        throw new BridgeError(
+          "Choose minPairs and maxLag that fit the series length.",
+          "INVALID_ARGUMENT",
+        );
+      const { analyzeCorrelations } = await import("../audio/statistics.js");
+      return {
+        ...options,
+        samples: n,
+        pairs: analyzeCorrelations(inputs, options),
+      };
+    },
+  );
+
+  actions.define(
+    "analyze_parameter_sensitivity",
+    {
+      title: "Measure the response to a parameter change",
+      description:
+        "Vary one parameter while keeping the phrase, singer, timing and other settings fixed. Use measured numeric metrics or separately rendered local WAVs. Returns per-unit finite differences and fit diagnostics. Descriptive estimates only. Does not change SynthV or render audio.",
+      annotations,
+      inputSchema: z.strictObject({
+        parameter: label.describe(
+          "Name or path of the single varied parameter.",
+        ),
+        experiment,
+      }),
+    },
+    async ({ parameter, experiment: input }) => {
+      const values = [input.baseline, ...input.variants].map((p) => p.value);
+      if (new Set(values).size !== values.length)
+        throw new BridgeError(
+          "Use distinct parameter values for the baseline and each variant.",
+          "INVALID_ARGUMENT",
+        );
+      const { parameterSensitivity } = await import("../audio/statistics.js");
+      if (input.kind === "measurements") {
+        const keys = Object.keys(input.baseline.metrics);
+        if (
+          input.variants.some(
+            (v) =>
+              Object.keys(v.metrics).length !== keys.length ||
+              keys.some((key) => !Object.hasOwn(v.metrics, key)),
+          )
+        )
+          throw new BridgeError(
+            "Use the same metric names in all trials. Use null for missing data.",
+            "INVALID_ARGUMENT",
+          );
+        return {
+          parameter,
+          kind: input.kind,
+          baselineValue: input.baseline.value,
+          metrics: parameterSensitivity(input.baseline, input.variants),
+        };
+      }
+      validatePitch(input.pitch);
+      const { measureRender } = await import("../audio/vocal-analysis.js");
+      const observations = [];
+      // Do not retain PCM or decode all trials concurrently.
+      for (const { value, clip } of [input.baseline, ...input.variants]) {
+        observations.push({
+          value,
+          ...(await measureRender(clip, input.pitch)),
+        });
+      }
+      const baseline = observations[0]!;
+      return {
+        parameter,
+        kind: input.kind,
+        baselineValue: baseline.value,
+        observations,
+        metrics: parameterSensitivity(baseline, observations.slice(1)),
+      };
+    },
+  );
+}

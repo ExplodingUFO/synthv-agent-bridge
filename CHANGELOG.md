@@ -2,9 +2,48 @@
 
 All notable changes will be documented in this file.
 
-## Unreleased
+## 0.5.0 (unreleased)
+
+Rebuild Node and reinstall and reload the matching Lua scripts together.
+Tested on macOS with Synthesizer V Studio 2 Pro 2.3.1. Long-run and cross-platform
+host verification remain open.
+
+### Changes
+
+- Automate silent WAV exports from the Render panel with macOS AX, an
+  experimental Windows UIA driver or a desktop handoff. Verify fresh outputs.
+- Run a bounded, single-control vocal tuning loop over stdio. Reuse reference
+  features after fresh SHA-256 checks and remeasure reapplied improvements.
+
+- Track vocal F0 and periodic modulation, compare aligned phrasing across
+  different timbres, estimate lagged correlations and measure single-parameter
+  sensitivity from local renders or numeric observations.
+
+- Run `Setup.command`, `Setup.cmd` or `npm run setup` to install and upgrade.
+  CI checks the runtime on Linux and setup on Windows and macOS.
+- Analyze local WAV windows and save fingerprint-checked aligned clips
+  without playback. Use SynthV's Render panel to produce source WAVs.
+- Resolve a phrase from a single arrangement selection, distinguish empty
+  phoneme slots from valid results and honor full phoneme detail requests.
+
+- Keep the six MCP tools and protocol v3. Discover action schemas, availability,
+  Context coverage and executor edit limits on demand. Register actions by domain.
+- Preview ordinary commands without opening Undo. Inspect late receipts by trace
+  ID, stop pending writes, and optionally scope each process with a launch policy.
+- Follow selection revisions, request phrase coordinates and tuning controls,
+  audition a loop, and restore the previous playhead and playback status once.
+- Select note columns, inspect Group references and read scoped metadata with
+  `get_script_data`. Reduce repeated scans and size automatic pages by UTF-8 bytes.
+- Recheck session, shared references, object identity, mixer state and host effects.
+  Reject ambiguous score lanes. Bind import to one hash-checked local snapshot.
+- Mark intentional note gaps with `restBefore`. Expression presets require explicit
+  strength or curve endpoints. Retake activation reports its verification limits.
+- Check the installed executor, compiled build and fresh reload results in
+  diagnostics and release validation.
 
 ### Security
+
+- Updated transitive `hono` to `4.13.28` for `GHSA-fchq-xxfc-3c5m`.
 
 - Refreshed `cross-spawn` from `7.0.6` to `7.1.2` in `package-lock.json` to
   clear advisory `GHSA-ghv9-86vm-4v8m` caught by CI `npm audit`.
@@ -15,7 +54,7 @@ All notable changes will be documented in this file.
   playback-tracking, and audio-rights invariants for audio-capable MCP hosts in
   `docs/responsibility-boundaries.md`, `docs/responsibility-boundaries_cn.md`,
   and `skill/synthv-bridge-skill/SKILL.md`, keeping the Runtime deterministic,
-  offline, audio-free, and client-neutral.
+  offline and client-neutral.
 
 ## 0.3.2 - 2026-11-03
 

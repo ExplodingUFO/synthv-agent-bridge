@@ -13,7 +13,8 @@ result, and the user makes the final listening decision.
 | Work | Owner | Reason |
 |---|---|---|
 | Understand user intent, lyric emotion, and singing style | Agent | Requires language and musical-semantic judgment |
-| Inspect user-authorized exported, captured, or recorded audio clips in audio-capable hosts to diagnose phrasing and pronunciation issues | Agent | Perceptual acoustic/musical diagnosis belongs to the Agent; the Bridge neither reads nor returns audio and never replaces final user judgment |
+| Inspect user-authorized exported, captured, or recorded audio clips in audio-capable hosts to diagnose phrasing and pronunciation issues | Agent | The user makes the final artistic judgment |
+| Measure and cut authorized local WAV exports | Bridge | Returns numeric measurements and verified file receipts. The host re-renders after edits via its Render panel, by helper or desktop operator |
 | Decide which words to strengthen, soften, lengthen, or connect with pitch transitions | Agent | This is an artistic decision |
 | Ask for the current Vocal and every Vocal Mode name | Agent + user | The official API cannot read Vocal identity or enumerate untouched default-only Vocal Modes |
 | Decide whether to tune a short phrase or a larger scope | Agent | Depends on the goal, review cost, and token budget |

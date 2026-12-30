@@ -8,6 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { discoverProjectProfiles } from "./project-profiles.mjs";
 import { readComponentBuildIdentity } from "./component-build-identity.mjs";
 
 const SERVER_NAME = "synthv-agent-bridge";
@@ -73,69 +74,6 @@ async function readJson(filePath) {
   }
 }
 
-const CANONICAL_ENTRY = "dist/src/cli.js";
-const SKIPPED_PROFILE_DIRECTORIES = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "coverage",
-]);
-
-// Project profiles are discovered, never enumerated by client brand: a new MCP
-// client is onboarded by adding its own config file, with no change here. Only
-// the launch contract is validated; every other key belongs to that client.
-async function discoverProjectProfiles() {
-  const profiles = [];
-  const addProfile = async (relativePath, format) => {
-    const absolutePath = path.join(repositoryRoot, relativePath);
-    const content =
-      format === "json"
-        ? await readJson(absolutePath)
-        : await readText(absolutePath);
-    if (content === null) return;
-    profiles.push({
-      id: relativePath.split(path.sep).join("/"),
-      format,
-      content,
-    });
-  };
-
-  await addProfile(".mcp.json", "json");
-
-  let rootEntries = [];
-  try {
-    rootEntries = await readdir(repositoryRoot, { withFileTypes: true });
-  } catch {
-    rootEntries = [];
-  }
-  for (const entry of rootEntries) {
-    if (!entry.isDirectory() || SKIPPED_PROFILE_DIRECTORIES.has(entry.name)) {
-      continue;
-    }
-    await addProfile(path.join(entry.name, "config.toml"), "toml");
-    await addProfile(path.join(entry.name, "mcp.json"), "json");
-  }
-
-  return profiles.sort((left, right) => left.id.localeCompare(right.id));
-}
-
-function profileLaunchesCanonicalEntry(profile) {
-  if (profile.format === "json") {
-    const servers = profile.content?.mcpServers;
-    const server = servers?.[SERVER_NAME];
-    return (
-      server?.command === "node" &&
-      Array.isArray(server.args) &&
-      server.args.includes(CANONICAL_ENTRY)
-    );
-  }
-  return (
-    typeof profile.content === "string" &&
-    profile.content.includes(SERVER_NAME) &&
-    profile.content.includes(CANONICAL_ENTRY)
-  );
-}
-
 function lineValue(text, key) {
   if (typeof text !== "string") return undefined;
   const prefixText = `${key}=`;
@@ -182,12 +120,6 @@ async function newestMtimeMs(files) {
   return mtimes.length === 0 ? null : Math.max(...mtimes);
 }
 
-record(
-  "package-version",
-  expectedVersion === "0.3.2" ? "ok" : "error",
-  `Package version is ${expectedVersion}; this release line must remain 0.3.2.`,
-);
-
 const componentBuildIdentity = await readComponentBuildIdentity(repositoryRoot);
 const sourceBridge = componentBuildIdentity.prepareExecutorSource();
 const sourceSidebar = componentBuildIdentity.prepareSidebarSource();
@@ -229,46 +161,44 @@ const buildInputs = [
   ...runtimeSourceFiles,
   path.join(repositoryRoot, "package.json"),
   path.join(repositoryRoot, "tsconfig.json"),
+  path.join(repositoryRoot, "synthv", "SynthVAgentBridge.lua"),
+  path.join(repositoryRoot, "synthv", "SynthVAgentSidebar.lua"),
 ];
 const buildInfoFile = path.join(repositoryRoot, "dist", "src", "build-info.js");
 const [newestBuildInputMtimeMs, buildInfoStat] = await Promise.all([
   newestMtimeMs(buildInputs),
   stat(buildInfoFile).catch(() => null),
 ]);
+const buildInfo = await import(pathToFileURL(buildInfoFile).href).catch(() => null);
+const expectedBuildFingerprint = buildInfo?.SERVER_BUILD_FINGERPRINT ?? null;
+const expectedCapabilityFingerprint = buildInfo?.SERVER_CAPABILITY_FINGERPRINT ?? null;
+record(
+  "package-version",
+  buildInfo?.BUILD_IDENTITY?.version === expectedVersion ? "ok" : "error",
+  `Package version is ${expectedVersion}. Compiled server version is ${buildInfo?.BUILD_IDENTITY?.version ?? "unknown"}.`,
+);
 const buildFresh =
   newestBuildInputMtimeMs !== null &&
   buildInfoStat !== null &&
-  buildInfoStat.mtimeMs + 1_000 >= newestBuildInputMtimeMs;
+  buildInfoStat.mtimeMs + 1_000 >= newestBuildInputMtimeMs &&
+  buildInfo?.EXECUTOR_BUILD_ID === sourceExecutorBuildId &&
+  buildInfo?.SIDEBAR_BUILD_ID === sourceSidebarBuildId &&
+  typeof expectedBuildFingerprint === "string" &&
+  typeof expectedCapabilityFingerprint === "string";
 record(
   "mcp-build",
   buildFresh ? "ok" : "error",
   buildFresh
-    ? "Compiled MCP build is present and newer than its runtime source inputs."
-    : "Compiled MCP build is missing or stale; run npm run build, then restart or reconnect the MCP host.",
+    ? "Compiled MCP build matches the current source and Lua components."
+    : "Compiled MCP build is missing, unreadable or stale. Run npm run build and reconnect the MCP host.",
   {
     buildInfoFile,
     buildMtimeMs: buildInfoStat?.mtimeMs ?? null,
     newestBuildInputMtimeMs,
+    compiledExecutorBuildId: buildInfo?.EXECUTOR_BUILD_ID ?? null,
+    compiledSidebarBuildId: buildInfo?.SIDEBAR_BUILD_ID ?? null,
   },
 );
-
-let expectedCapabilityFingerprint = null;
-let expectedBuildFingerprint = null;
-if (buildInfoStat !== null) {
-  try {
-    const buildInfo = await import(pathToFileURL(buildInfoFile).href);
-    expectedBuildFingerprint =
-      typeof buildInfo.SERVER_BUILD_FINGERPRINT === "string"
-        ? buildInfo.SERVER_BUILD_FINGERPRINT
-        : null;
-    expectedCapabilityFingerprint =
-      typeof buildInfo.SERVER_CAPABILITY_FINGERPRINT === "string"
-        ? buildInfo.SERVER_CAPABILITY_FINGERPRINT
-        : null;
-  } catch {
-    // The build check above already reports a missing or unreadable build.
-  }
-}
 
 const bridgeStatus = await readJson(`${prefix}.status.json`);
 const bridgeAgeMs =
@@ -458,18 +388,23 @@ if (suppliedTarget) {
     sourceSidebar !== null &&
     installedSidebar !== null &&
     sha256(installedSidebar) === sha256(sourceSidebar);
+  const stopFile = "StopSynthVAgentBridge.lua";
+  const sourceStop = await readText(path.join(repositoryRoot, "synthv", stopFile));
+  const stopContentMatches = sourceStop !== null &&
+    sourceStop === await readText(path.join(installedDirectory, stopFile));
   const installedCoreMatches =
     installedBridgeVersion === expectedVersion &&
-    bridgeContentMatches;
+    bridgeContentMatches && stopContentMatches;
   record(
     "installed-scripts",
     installedCoreMatches ? "ok" : "error",
     installedCoreMatches
       ? `Installed Bridge matches the ${expectedVersion} source file; the sidebar is optional.`
-      : `Installed Bridge ${installedBridgeVersion ?? "missing"} does not match the ${expectedVersion} source file.`,
+      : "Installed Bridge or Stop script differs from source. Reinstall the Bridge.",
     {
       installedDirectory,
       bridgeContentMatches,
+      stopContentMatches,
     },
   );
   const optionalSidebarMatches =
@@ -497,14 +432,13 @@ if (suppliedTarget) {
 }
 
 if (selectedHost === "profiles" || selectedHost === "all") {
-  for (const profile of await discoverProjectProfiles()) {
-    const launches = profileLaunchesCanonicalEntry(profile);
+  for (const { id, launches } of await discoverProjectProfiles(repositoryRoot, SERVER_NAME)) {
     record(
-      `project-profile:${profile.id}`,
+      `project-profile:${id}`,
       launches ? "ok" : "warning",
       launches
-        ? `Project profile ${profile.id} launches the canonical ${SERVER_NAME} entry point.`
-        : `No usable project-scoped ${SERVER_NAME} entry was found in ${profile.id}.`,
+        ? `Project profile ${id} launches the canonical ${SERVER_NAME} entry point.`
+        : `No usable project-scoped ${SERVER_NAME} entry was found in ${id}.`,
     );
   }
 }

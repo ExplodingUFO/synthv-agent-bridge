@@ -2,6 +2,12 @@ export const STAGE3_QUERY_ACTIONS = [
   "convert_pitch",
   "get_project_info",
   "inspect_score_file",
+  "analyze_audio_window",
+  "detect_vocal_pitch",
+  "compare_vocal_performance",
+  "analyze_correlations",
+  "analyze_parameter_sensitivity",
+  "plan_vocal_iteration",
   "get_time_axis",
   "convert_time",
   "list_tracks",
@@ -15,6 +21,7 @@ export const STAGE3_QUERY_ACTIONS = [
   "get_pitch_controls",
   "get_automation",
   "sample_automation",
+  "get_script_data",
   "get_track_mixer",
 ] as const;
 
@@ -55,6 +62,11 @@ export const STAGE3_VERIFIED_WRITE_ACTIONS = [
 export type Stage3QueryAction = (typeof STAGE3_QUERY_ACTIONS)[number];
 export type Stage3VerifiedWriteAction =
   (typeof STAGE3_VERIFIED_WRITE_ACTIONS)[number];
+
+export const STAGE3_METADATA_TARGET = {
+  objectType: "project",
+  key: "synthv-agent-bridge.stage3-write",
+} as const;
 
 export const STAGE3_ORDINARY_QUERY_BUDGET = 20_000;
 

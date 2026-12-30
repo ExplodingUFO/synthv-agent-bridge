@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 
 import process from "node:process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { openClient, readToolPayload, bridgeBaseline } from "./stdio-client.mjs";
 
 import {
+  STAGE3_METADATA_TARGET,
   STAGE3_QUERY_ACTIONS,
   createStage3ReadPlan,
   runStage3ReadValidation,
@@ -140,11 +140,30 @@ function summarizePlan(iterations) {
   };
 }
 
-function queryArguments(action, target, scoreFile) {
+function silentWave(frames = 800, rate = 8000) {
+  const dataSize = frames * 2;
+  const wav = Buffer.alloc(44 + dataSize);
+  wav.write("RIFF");
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(dataSize, 40);
+  return wav;
+}
+
+function queryArguments(action, target, scoreFile, waveFile) {
   const group = {
     groupIndex: target.groupIndex,
     trackIndex: target.trackIndex,
   };
+  const clip = { filePath: waveFile, startSeconds: 0, endSeconds: 0.1 };
   switch (action) {
     case "convert_pitch":
       return { pitch: 60 };
@@ -152,6 +171,34 @@ function queryArguments(action, target, scoreFile) {
       return {};
     case "inspect_score_file":
       return { filePath: scoreFile, previewNoteLimit: 1 };
+    case "analyze_audio_window":
+    case "detect_vocal_pitch":
+      return { ...clip, rightsConfirmed: true };
+    case "compare_vocal_performance":
+      return { reference: clip, candidate: clip, rightsConfirmed: true };
+    case "analyze_correlations":
+      return {
+        series: [
+          { name: "x", values: [1, 2, 3, 4] },
+          { name: "y", values: [0, 1, 2, 3] },
+        ],
+      };
+    case "plan_vocal_iteration":
+      return {
+        controls: { min: -2, max: 2, resolution: 1, maxStep: 1, probeStep: 1 },
+        maxTrials: 2,
+        goals: [{ metric: "error", tolerance: 1 }],
+        trials: [{ value: 0, metrics: { error: 2 } }],
+      };
+    case "analyze_parameter_sensitivity":
+      return {
+        parameter: "probe",
+        experiment: {
+          kind: "measurements",
+          baseline: { value: 0, metrics: { level: 0 } },
+          variants: [{ value: 1, metrics: { level: 1 } }],
+        },
+      };
     case "get_time_axis":
       return { measureLimit: 1, tempoLimit: 1 };
     case "convert_time":
@@ -205,65 +252,13 @@ function queryArguments(action, target, scoreFile) {
         positions: [0],
         responseMode: "compact",
       };
+    case "get_script_data":
+      return { ...STAGE3_METADATA_TARGET, operation: "get" };
     case "get_track_mixer":
       return { trackIndex: target.trackIndex };
     default:
       throw new Error(`No Stage 3 Query fixture for ${String(action)}.`);
   }
-}
-
-function readToolPayload(result, toolName) {
-  const text = result.content?.find(
-    (entry) => entry.type === "text" && typeof entry.text === "string",
-  );
-  if (text?.type !== "text") {
-    throw new Error(`${toolName} returned no JSON text.`);
-  }
-  let payload;
-  try {
-    payload = JSON.parse(text.text);
-  } catch {
-    throw new Error(`${toolName} returned invalid JSON.`);
-  }
-  if (
-    result.isError === true ||
-    payload?.outcome === "failed" ||
-    payload?.error !== undefined
-  ) {
-    const code = payload?.error?.code ?? "UNKNOWN";
-    throw new Error(`${toolName} failed with ${String(code)}.`);
-  }
-  return { payload, text: text.text };
-}
-
-function readBridgeBaseline(payload, expectedProjectFile) {
-  if (
-    payload?.connected !== true ||
-    payload?.fresh !== true ||
-    payload?.coherence?.state !== "matched" ||
-    payload?.coherence?.writesAllowed !== true
-  ) {
-    throw new Error("Bridge baseline is not connected, fresh, coherent, and write-enabled.");
-  }
-  const status = payload.status;
-  if (
-    typeof status?.projectFile !== "string" ||
-    typeof status?.sessionToken !== "string" ||
-    typeof status?.executorBuildId !== "string"
-  ) {
-    throw new Error("Bridge baseline is missing project, Session, or executor identity.");
-  }
-  if (
-    path.resolve(status.projectFile).toLocaleLowerCase("en-US") !==
-    path.resolve(expectedProjectFile).toLocaleLowerCase("en-US")
-  ) {
-    throw new Error("Active SynthV project does not match --project-file.");
-  }
-  return {
-    executorBuildId: status.executorBuildId,
-    projectFile: status.projectFile,
-    sessionToken: status.sessionToken,
-  };
 }
 
 function percentile(values, fraction) {
@@ -277,30 +272,14 @@ async function runLive(options) {
     path.join(os.tmpdir(), "synthv-agent-stage3-"),
   );
   const scoreFile = path.join(temporaryDirectory, "probe.musicxml");
-  await writeFile(scoreFile, SYNTHETIC_SCORE, "utf8");
-  const transport = new StdioClientTransport({
-    args: ["dist/src/cli.js"],
-    command: process.execPath,
-    cwd: process.cwd(),
-    stderr: "pipe",
-  });
-  const client = new Client(
-    { name: "synthv-agent-release-validation", version: "0.3.2" },
-    { capabilities: {} },
-  );
+  const waveFile = path.join(await realpath(temporaryDirectory), "silence.wav");
+  let client;
   const durations = [];
   try {
-    await client.connect(transport);
-    const probeBaseline = async () => {
-      const result = await client.callTool({
-        arguments: { operation: "bridge" },
-        name: "sv_status",
-      });
-      return readBridgeBaseline(
-        readToolPayload(result, "sv_status").payload,
-        options.projectFile,
-      );
-    };
+    await writeFile(scoreFile, SYNTHETIC_SCORE, "utf8");
+    await writeFile(waveFile, silentWave());
+    ({ client } = await openClient());
+    const probeBaseline = () => bridgeBaseline(client, options.projectFile);
     const baseline = await probeBaseline();
     const target = {
       groupIndex: options.groupIndex,
@@ -317,7 +296,7 @@ async function runLive(options) {
         const result = await client.callTool({
           arguments: {
             action: entry.action,
-            args: queryArguments(entry.action, target, scoreFile),
+            args: queryArguments(entry.action, target, scoreFile, waveFile),
             dense: "never",
           },
           name: "sv_query",
@@ -350,7 +329,7 @@ async function runLive(options) {
       },
     };
   } finally {
-    await client.close().catch(() => undefined);
+    await client?.close().catch(() => undefined);
     await rm(temporaryDirectory, { force: true, recursive: true });
   }
 }

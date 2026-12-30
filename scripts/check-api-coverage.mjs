@@ -8,7 +8,7 @@ import process from "node:process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { loadConfig } from "../dist/src/config.js";
+import { loadConfig, SERVER_VERSION } from "../dist/src/config.js";
 import { createServer } from "../dist/src/server.js";
 import {
   commandPolicyFor,
@@ -90,7 +90,7 @@ async function liveActionCatalog() {
   const server = createServer(loadConfig({}, directory));
   const client = new Client({
     name: "synthv-v3-api-coverage",
-    version: "0.3.2",
+    version: SERVER_VERSION,
   });
   try {
     await Promise.all([
@@ -407,8 +407,14 @@ if (!Array.isArray(actionGroups.writes)) {
   errors.push("actionGroups.writes must be an array");
 }
 
-const classifiedActions = [...verifiedReads, ...verifiedUi];
-for (const action of verifiedReads) {
+const pendingHostReads = asStringArray(
+  actionGroups.pendingHostReads,
+  "actionGroups.pendingHostReads",
+  errors,
+);
+const reads = [...verifiedReads, ...pendingHostReads];
+const classifiedActions = [...reads, ...verifiedUi];
+for (const action of reads) {
   if (!liveByCategory.read?.has(action)) {
     errors.push(`classified read is not live: ${action}`);
   }

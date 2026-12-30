@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { loadConfig } from "../dist/src/config.js";
+import { loadConfig, SERVER_VERSION } from "../dist/src/config.js";
 import { BUILD_IDENTITY } from "../dist/src/build-info.js";
 import { createServer } from "../dist/src/server.js";
 import {
@@ -34,7 +34,7 @@ async function measureToolCatalog() {
   const server = createServer(loadConfig({}, directory));
   const client = new Client({
     name: "synthv-v3-benchmark",
-    version: "0.3.2",
+    version: SERVER_VERSION,
   });
   try {
     await Promise.all([

@@ -1,15 +1,15 @@
-import type {
-  McpServer,
-  RegisteredTool,
-} from "@modelcontextprotocol/sdk/server/mcp.js";
+import { type JsonRecord, asRecord } from "./records.js";
+import { V3_INCLUDE_VALUES } from "./phrase-projection.js";
+import type { ActionToolDefinitions } from "./action-registry.js";
+import type { SessionAccess } from "./access-policy.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-import {
-  BUILD_IDENTITY,
-  EXECUTOR_BUILD_ID,
-} from "./build-info.js";
-import { BridgeError, BridgeProtocolError } from "./errors.js";
+import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
+import { BridgeError, sessionChangedError } from "./errors.js";
+import { lookupIpcReceipt } from "./ipc/receipts.js";
+import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
   failedOutcome,
@@ -22,42 +22,39 @@ import {
   dispatchV3Command,
   type V3CommandDispatchResult,
 } from "./v3-command-dispatcher.js";
-import {
-  registerV3InternalAdapters,
-  type ActionToolDefinitions,
-  V3_INTERNAL_ADAPTER_NAMES,
-} from "./v3-surface.js";
+import { createV3Runtime } from "./v3-surface.js";
 import { commandPolicyFor } from "./v3-command-policy.js";
 
-type JsonRecord = Record<string, unknown>;
+function runRequest(
+  signal: AbortSignal,
+  phase: string,
+  operation: () => Promise<JsonRecord>,
+): Promise<CallToolResult> {
+  return runWithIpcRequest(signal, () =>
+    runWithTrace(async () => {
+      try {
+        traceStage("resolved");
+        const result = await operation();
+        traceStage(phase);
+        return jsonResult(withTraceId(result));
+      } catch (error) {
+        traceStage("failed");
+        const failurePhase =
+          error instanceof BridgeError
+            ? failurePhaseForCode(error.code, phase, error.details)
+            : phase;
+        return jsonResult(failedOutcome(error, failurePhase), true);
+      }
+    }),
+  );
+}
+
 type RegisterTool = McpServer["registerTool"];
-
-interface CollectedTool {
-  readonly config: unknown;
-  readonly handler: (
-    input: unknown,
-    extra?: unknown,
-  ) => CallToolResult | Promise<CallToolResult>;
-}
-
-class CollectedCommandFailure extends Error {
-  public constructor(public readonly result: CallToolResult) {
-    super("The internal SynthV command failed");
-    this.name = "CollectedCommandFailure";
-  }
-}
 
 interface SidebarBuildIdentity {
   readonly state: "absent" | "stale" | "matched" | "mismatch";
   readonly buildId?: string;
   readonly ageMs?: number;
-}
-
-function asRecord(value: unknown, path: string): JsonRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new BridgeProtocolError(`${path} must be an object`);
-  }
-  return value as JsonRecord;
 }
 
 function jsonResult(value: unknown, isError = false): CallToolResult {
@@ -67,33 +64,11 @@ function jsonResult(value: unknown, isError = false): CallToolResult {
   };
 }
 
-function readJsonResult(result: CallToolResult): unknown {
-  const text = result.content.find(
-    (value) => value.type === "text" && typeof value.text === "string",
-  );
-  if (text?.type !== "text") {
-    throw new BridgeProtocolError("Internal SynthV action returned no JSON");
-  }
-  return JSON.parse(text.text) as unknown;
-}
-
 function withTraceId(value: unknown): unknown {
   const root = asRecord(value, "result");
   return root.traceId === undefined
     ? { traceId: traceIdForCurrentOperation(), ...root }
     : root;
-}
-
-function assertPublicCommandOperation(action: string, args: JsonRecord): void {
-  if (action !== "script_data") {
-    return;
-  }
-  const operation = args.operation;
-  if (operation !== "set" && operation !== "remove") {
-    throw new BridgeProtocolError(
-      "sv_command script_data supports only operation=set or operation=remove",
-    );
-  }
 }
 
 function executorBuildIdFromStatus(value: unknown): string | undefined {
@@ -109,17 +84,32 @@ function executorBuildIdFromStatus(value: unknown): string | undefined {
     : undefined;
 }
 
+function activeSession(root: JsonRecord): string | undefined {
+  const token = (root.status as JsonRecord | null)?.sessionToken;
+  return root.connected === true &&
+    root.fresh === true &&
+    typeof token === "string" &&
+    token.trim().length > 0
+    ? token
+    : undefined;
+}
+
 function withBuildIdentity(
   value: unknown,
   sidebar: SidebarBuildIdentity,
+  access: SessionAccess,
+  heartbeat: JsonRecord,
 ): JsonRecord {
   const root = asRecord(value, "status result");
   const executorBuildId = executorBuildIdFromStatus(root);
-  const executorMatched = executorBuildId === EXECUTOR_BUILD_ID;
+  const executorMatched =
+    executorBuildId === EXECUTOR_BUILD_ID &&
+    executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
   return {
     traceId: traceIdForCurrentOperation(),
     ...root,
     build: BUILD_IDENTITY,
+    access: access.describe(),
     coherence: {
       state:
         executorBuildId === undefined
@@ -131,28 +121,34 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed: executorMatched,
+      writesAllowed:
+        access.writesAllowed &&
+        executorMatched &&
+        activeSession(heartbeat) !== undefined,
     },
   };
 }
 
 async function assertCoherentExecutor(
-  internals: ReadonlyMap<string, CollectedTool>,
+  runtime: ReturnType<typeof createV3Runtime>,
 ): Promise<void> {
-  const statusResult = await invokeCollected(
-    internals,
-    V3_INTERNAL_ADAPTER_NAMES.status,
-    { operation: "bridge" },
-    "freshRead",
-  );
-  if (statusResult.isError) {
+  const root = await runtime.status("bridge");
+  if (root.errorCode === "PROTOCOL_MISMATCH") {
     throw new BridgeError(
-      "Cannot verify the installed SynthV executor build.",
-      "BUILD_COHERENCE_UNKNOWN",
-      { requiredAction: "reinstall_or_reload_bridge" },
+      "The bridge heartbeat must use protocol v3.",
+      "PROTOCOL_MISMATCH",
     );
   }
-  const actual = executorBuildIdFromStatus(readJsonResult(statusResult));
+  const token = activeSession(root);
+  if (!token) {
+    throw new BridgeError(
+      "Project writes require a fresh, running SynthV session.",
+      "BRIDGE_NOT_CONNECTED",
+    );
+  }
+  if (root.sessionReset) throw sessionChangedError();
+  pinIpcSession({ token });
+  const actual = executorBuildIdFromStatus(root);
   if (actual !== EXECUTOR_BUILD_ID) {
     throw new BridgeError(
       "Node and SynthV executor builds do not match; project writes are blocked.",
@@ -200,10 +196,7 @@ function failurePhaseForCode(
   ) {
     return "guarded";
   }
-  if (
-    code.startsWith("CONTEXT_") ||
-    code === "SYNTHV_SESSION_CHANGED"
-  ) {
+  if (code.startsWith("CONTEXT_") || code === "SYNTHV_SESSION_CHANGED") {
     return "resolved";
   }
   if (
@@ -224,98 +217,20 @@ function failurePhaseForCode(
   return fallbackPhase;
 }
 
-function normalizeFailure(result: CallToolResult, phase: string): CallToolResult {
-  let error: unknown = new BridgeError(
-    "The internal SynthV action failed",
-    "INTERNAL_ACTION_FAILED",
-  );
-  let failurePhase = phase;
-  try {
-    const root = asRecord(readJsonResult(result), "result");
-    const publicError = asRecord(root.error, "result.error");
-    const code =
-      typeof publicError.code === "string"
-        ? publicError.code
-        : "INTERNAL_ACTION_FAILED";
-    failurePhase = failurePhaseForCode(
-      code,
-      phase,
-      publicError.details,
-    );
-    error = new BridgeError(
-      typeof publicError.message === "string"
-        ? publicError.message
-        : "The internal SynthV action failed",
-      code,
-      publicError.details,
-    );
-  } catch {
-    // Preserve the bounded generic error when an internal result is malformed.
-  }
-  return jsonResult(failedOutcome(error, failurePhase), true);
-}
-
-async function invokeCollected(
-  tools: ReadonlyMap<string, CollectedTool>,
-  name: string,
-  input: unknown,
-  phase: string,
-): Promise<CallToolResult> {
-  const tool = tools.get(name);
-  if (tool === undefined) {
-    return jsonResult(
-      failedOutcome(
-        new BridgeProtocolError(`Internal v3 adapter tool is missing: ${name}`),
-        "accepted",
-      ),
-      true,
-    );
-  }
-  try {
-    traceStage("resolved", { tool: name });
-    const result = await tool.handler(input);
-    traceStage(result.isError ? "failed" : phase, { tool: name });
-    return result.isError ? normalizeFailure(result, phase) : result;
-  } catch (error) {
-    return jsonResult(failedOutcome(error, phase), true);
-  }
-}
-
-function collectV3Internals(
-  definitions: ActionToolDefinitions,
-  guardTokens: GuardTokenStore,
-  getSessionToken?: () => Promise<string | undefined>,
-): ReadonlyMap<string, CollectedTool> {
-  const tools = new Map<string, CollectedTool>();
-  const collect = ((
-    name: string,
-    config: unknown,
-    handler: CollectedTool["handler"],
-  ): RegisteredTool => {
-    tools.set(name, { config, handler });
-    return {} as RegisteredTool;
-  }) as RegisterTool;
-  registerV3InternalAdapters(
-    collect,
-    definitions,
-    guardTokens,
-    getSessionToken,
-  );
-  return tools;
-}
-
 export function registerV3Facade(
   registerTool: RegisterTool,
   definitions: ActionToolDefinitions,
   guardTokens: GuardTokenStore,
+  access: SessionAccess,
   getSessionToken?: () => Promise<string | undefined>,
   getSidebarBuildIdentity: () => Promise<SidebarBuildIdentity> = async () => ({
     state: "absent",
   }),
 ): void {
-  const internals = collectV3Internals(
+  const runtime = createV3Runtime(
     definitions,
     guardTokens,
+    access,
     getSessionToken,
   );
   const argsSchema = z.record(z.string(), z.unknown()).default({});
@@ -331,10 +246,18 @@ export function registerV3Facade(
     {
       title: "SynthV Status",
       description:
-        "Read connection, session, host and build-coherence status, export bounded diagnostics, ping, or reload the local executor.",
+        "Read build status or host editCapabilities, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes and local audio exports until MCP restart.",
       inputSchema: {
         operation: z
-          .enum(["bridge", "host", "ping", "reload", "diagnostics"])
+          .enum([
+            "bridge",
+            "host",
+            "ping",
+            "reload",
+            "diagnostics",
+            "receipt",
+            "stopWrites",
+          ])
           .default("bridge"),
         level: z.enum(["support", "debug"]).default("support"),
         traceId: z.string().min(8).max(64).optional(),
@@ -346,35 +269,53 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
+    (input, extra) =>
+      runRequest(extra.signal, "freshRead", async () => {
+        if (input.operation === "stopWrites") {
+          access.stopWrites();
+          return { access: access.describe() };
+        }
         if (input.operation === "diagnostics") {
-          return jsonResult({
-            traceId: traceIdForCurrentOperation(),
+          return {
             build: BUILD_IDENTITY,
             observability: traceDiagnostics({
               level: input.level,
-              ...(input.traceId === undefined
-                ? {}
-                : { traceId: input.traceId }),
+              ...(input.traceId ? { traceId: input.traceId } : {}),
               limit: input.limit,
             }),
-          });
+          };
         }
-        const result = await invokeCollected(
-          internals,
-          V3_INTERNAL_ADAPTER_NAMES.status,
-          input,
-          "freshRead",
-        );
-        return result.isError
-          ? result
-          : jsonResult(
-              withBuildIdentity(
-                readJsonResult(result),
-                await getSidebarBuildIdentity(),
-              ),
+        if (input.operation === "receipt") {
+          if (!input.traceId)
+            throw new BridgeError(
+              "Receipt lookup requires traceId.",
+              "INVALID_ARGUMENT",
             );
+          const { ipcDirectory } = await runtime.status("bridge");
+          const receipt = await lookupIpcReceipt(input.traceId, ipcDirectory);
+          return {
+            receipt: receipt ?? {
+              traceId: input.traceId,
+              state: "notFound",
+              outcome: "unknown",
+            },
+          };
+        }
+        const root = await runtime.status(input.operation);
+        if (root.errorCode === "PROTOCOL_MISMATCH") {
+          throw new BridgeError(
+            "The bridge heartbeat must use protocol v3.",
+            "PROTOCOL_MISMATCH",
+          );
+        }
+        const heartbeat =
+          input.operation === "bridge" ? root : await runtime.status("bridge");
+        return withBuildIdentity(
+          root,
+          await getSidebarBuildIdentity(),
+          access,
+          heartbeat,
+        );
       }),
   );
 
@@ -386,24 +327,19 @@ export function registerV3Facade(
         "List compact v3 query/command capabilities, or pass action to return one just-in-time action schema.",
       inputSchema: {
         action: actionSchema.optional(),
+        contextId: contextIdSchema.describe(
+          "Inspect a handle’s mode, target and guard coverage.",
+        ),
       },
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
-        const result = await invokeCollected(
-          internals,
-          V3_INTERNAL_ADAPTER_NAMES.describe,
-          { actions: input.action === undefined ? [] : [input.action] },
-          "accepted",
-        );
-        return result.isError
-          ? result
-          : jsonResult(withTraceId(readJsonResult(result)));
-      }),
+    (input, extra) =>
+      runRequest(extra.signal, "accepted", () =>
+        runtime.describe(input.action, input.contextId),
+      ),
   );
 
   registerTool(
@@ -416,31 +352,22 @@ export function registerV3Facade(
         action: actionSchema,
         args: argsSchema,
         contextId: contextIdSchema,
-        contextMode: z
-          .enum(["readOnly", "writeIntent"])
-          .default("readOnly"),
+        contextMode: z.enum(["readOnly", "writeIntent"]).default("readOnly"),
         include: z
-          .array(
-            z.enum([
-              "notes",
-              "voice",
-              "automation",
-              "analysis",
-              "recommendations",
-              "pitchAnalysis",
-              "selection",
-              "diagnostics",
-            ]),
-          )
-          .max(8)
+          .array(z.enum(V3_INCLUDE_VALUES))
+          .max(V3_INCLUDE_VALUES.length)
           .optional(),
         fields: z
           .array(z.string().min(1).max(100))
           .max(64)
-          .describe(
-            "Filters top-level keys of the result root only. Nested collections such as get_track_notes groups[].notes are not column-filtered.",
-          )
+          .describe("Filters top-level keys of the result root only.")
           .optional(),
+        noteFields: z
+          .array(z.string().min(1).max(100))
+          .min(1)
+          .max(64)
+          .optional()
+          .describe("Columns of notes and groups[].notes. Retains noteIndex."),
         dense: z.enum(["auto", "never", "always"]).default("auto"),
         debug: z.boolean().default(false),
       },
@@ -449,18 +376,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
-        const result = await invokeCollected(
-          internals,
-          V3_INTERNAL_ADAPTER_NAMES.query,
-          input,
-          "freshRead",
-        );
-        return result.isError
-          ? result
-          : jsonResult(withTraceId(readJsonResult(result)));
-      }),
+    (input, extra) =>
+      runRequest(extra.signal, "freshRead", () => runtime.query(input)),
   );
 
   registerTool(
@@ -468,11 +385,17 @@ export function registerV3Facade(
     {
       title: "Command SynthV",
       description:
-        "Apply one guarded semantic command or bounded transaction through fresh host validation, one Undo boundary and postcondition verification.",
+        "Preflight or apply an edit with one Undo boundary. Local audio export writes new files with no project changes or Undo.",
       inputSchema: {
         action: actionSchema,
         args: argsSchema,
         contextId: contextIdSchema,
+        preview: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Run host preflight without writing or opening Undo. Submit again without preview to apply.",
+          ),
         expectedEffect: z
           .enum(["allowAlreadySatisfied", "mustChange"])
           .default("allowAlreadySatisfied"),
@@ -484,60 +407,64 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
-        try {
-          assertPublicCommandOperation(input.action, input.args);
-          await assertCoherentExecutor(internals);
-        } catch (error) {
-          return jsonResult(failedOutcome(error, "freshRead"), true);
-        }
-        try {
-          const category = commandPolicyFor(input.action).category;
-          const internalName =
-            category === "transaction"
-              ? V3_INTERNAL_ADAPTER_NAMES.transaction
-              : category === "delete"
-                ? V3_INTERNAL_ADAPTER_NAMES.delete
-                : V3_INTERNAL_ADAPTER_NAMES.edit;
-          const outcome = await dispatchV3Command({
+    (input, extra) =>
+      runRequest(
+        input.preview
+          ? extra.signal
+          : AbortSignal.any([extra.signal, access.signal]),
+        input.preview ? "preflighted" : "verified",
+        async () => {
+          if (
+            "contextId" in input.args ||
+            "preview" in input.args ||
+            "_preview" in input.args
+          ) {
+            throw new BridgeError(
+              "Pass contextId and preview at the top level of sv_command.",
+              "INVALID_ARGUMENT",
+            );
+          }
+          const { category, expectedEffectPolicy, postconditionStrategy } =
+            commandPolicyFor(input.action);
+          if (postconditionStrategy === "fileReadback") {
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
+          await assertCoherentExecutor(runtime);
+          if (postconditionStrategy === "renderReadback") {
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
+          if (
+            input.expectedEffect === "mustChange" &&
+            expectedEffectPolicy === "observableStateOnly"
+          ) {
+            throw new BridgeError(
+              "The host cannot verify a change to the active take.",
+              "UNSUPPORTED_HOST_CAPABILITY",
+            );
+          }
+          if (
+            category !== "edit" &&
+            category !== "delete" &&
+            category !== "transaction"
+          ) {
+            throw new BridgeError(
+              "Expected a project command.",
+              "INVALID_ACTION",
+            );
+          }
+          if (input.preview) return runtime.command(input, category, true);
+          return dispatchV3Command({
             action: input.action,
             expectedEffect: input.expectedEffect,
-            invoke: async () => {
-              const result = await invokeCollected(
-                internals,
-                internalName,
-                internalName === V3_INTERNAL_ADAPTER_NAMES.transaction
-                  ? {
-                      action: input.action,
-                      args: input.args,
-                      response: "minimal",
-                    }
-                  : {
-                      action: input.action,
-                      args: input.args,
-                      contextId: input.contextId,
-                      response: "minimal",
-                    },
-                "verified",
-              );
-              if (result.isError) {
-                throw new CollectedCommandFailure(result);
-              }
-              return asRecord(
-                readJsonResult(result),
-                "result",
-              ) as V3CommandDispatchResult;
-            },
+            invoke: async () =>
+              (await runtime.command(
+                input,
+                category,
+                false,
+              )) as V3CommandDispatchResult,
           });
-          return jsonResult(outcome);
-        } catch (error) {
-          if (error instanceof CollectedCommandFailure) {
-            return error.result;
-          }
-          return jsonResult(failedOutcome(error, "verified"), true);
-        }
-      }),
+        },
+      ),
   );
 
   registerTool(
@@ -558,18 +485,8 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
-        const result = await invokeCollected(
-          internals,
-          V3_INTERNAL_ADAPTER_NAMES.ui,
-          input,
-          "verified",
-        );
-        return result.isError
-          ? result
-          : jsonResult(withTraceId(readJsonResult(result)));
-      }),
+    (input, extra) =>
+      runRequest(extra.signal, "verified", () => runtime.ui(input)),
   );
 
   registerTool(
@@ -585,17 +502,6 @@ export function registerV3Facade(
         openWorldHint: false,
       },
     },
-    async (input) =>
-      runWithTrace(async () => {
-        const result = await invokeCollected(
-          internals,
-          V3_INTERNAL_ADAPTER_NAMES.review,
-          input,
-          "projected",
-        );
-        return result.isError
-          ? result
-          : jsonResult(withTraceId(readJsonResult(result)));
-      }),
+    (_input, extra) => runRequest(extra.signal, "projected", runtime.review),
   );
 }

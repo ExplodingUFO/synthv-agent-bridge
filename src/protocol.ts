@@ -1,4 +1,5 @@
 import { PROTOCOL_VERSION } from "./config.js";
+import { BridgeError } from "./errors.js";
 
 export const BRIDGE_ACTIONS = [
   "ping",
@@ -57,6 +58,7 @@ export const BRIDGE_ACTIONS = [
   "set_editor_view",
   "snap_position",
   "convert_editor_coordinates",
+  "get_script_data",
   "script_data",
   "get_track_mixer",
   "set_track_mixer",
@@ -76,6 +78,7 @@ export interface BridgeRequest {
   readonly requestId: string;
   readonly traceId: string;
   readonly expectedExecutorBuildId: string;
+  readonly expectedSessionToken?: string;
   readonly action: BridgeAction;
   readonly payload: Record<string, unknown>;
 }
@@ -142,10 +145,9 @@ export interface BridgeStatus {
   readonly [key: string]: unknown;
 }
 
-export class ProtocolValidationError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = "ProtocolValidationError";
+export class ProtocolValidationError extends BridgeError {
+  public constructor(message: string, code = "BRIDGE_PROTOCOL_ERROR") {
+    super(message, code);
   }
 }
 
@@ -235,7 +237,10 @@ function parseResponseTelemetry(value: unknown): BridgeResponseTelemetry {
 
 function assertWireVersion(value: unknown, path = "v"): asserts value is typeof PROTOCOL_VERSION {
   if (value !== PROTOCOL_VERSION) {
-    fail(path, `must equal ${PROTOCOL_VERSION}`);
+    throw new ProtocolValidationError(
+      `${path} must equal ${PROTOCOL_VERSION}.`,
+      "PROTOCOL_MISMATCH",
+    );
   }
 }
 
@@ -246,13 +251,17 @@ export function parseBridgeRequest(value: unknown): BridgeRequest {
   if (!ACTION_SET.has(action)) {
     fail("a", "is not supported");
   }
+  const { _expectedSessionToken, ...payload } = asRecord(record.p, "p");
   return {
     protocolVersion: PROTOCOL_VERSION,
     requestId: asRequestId(record.id, "id"),
     traceId: asRequestId(record.t, "t"),
     expectedExecutorBuildId: asString(record.b, "b"),
     action: action as BridgeAction,
-    payload: asRecord(record.p, "p"),
+    ...(_expectedSessionToken === undefined
+      ? {}
+      : { expectedSessionToken: asString(_expectedSessionToken, "p._expectedSessionToken") }),
+    payload,
   };
 }
 
