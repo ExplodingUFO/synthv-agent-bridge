@@ -2,6 +2,12 @@
 
 All notable changes will be documented in this file.
 
+## 0.9.2 - Unreleased
+
+- Reacquire automation curves after opening Undo and before each lane edit. Check identity and the original curve again and skip empty clear operations.
+- Suspend host requests during unreadable project transitions and retire old selection callbacks. Refresh the session when the project becomes available.
+- Report the last in-flight group tuning stage through `sv_status` diagnostics. An interrupted request still has an unknown outcome.
+
 ## 0.9.1 - Unreleased
 
 - Keep the sidebar and Doctor on the current MCP version when other clients still run an older release. Closing one session leaves the others online. After an upgrade, restart SynthV and reconnect each MCP client.

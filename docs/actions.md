@@ -33,6 +33,8 @@ Two labels mark actions that are not fully verified:
   due to native crash risk. Their schemas remain available for diagnostics.
 - **Experimental.** The action still needs its own real-host acceptance.
 
+After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "diagnostics"` and the original `traceId`. If available, `lastHostBoundary` identifies the last stage entered, including the 1-based curve index. The outcome remains unknown. Inspect the project before another write.
+
 ### Read (`sv_query`)
 
 | Action | Purpose |

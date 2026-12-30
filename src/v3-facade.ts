@@ -19,7 +19,7 @@ import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
 import { BridgeError, sessionChangedError } from "./errors.js";
 import { isFailurePhase } from "./public-error-details.js";
 import { AudioReceipts } from "./audio/receipts.js";
-import { lookupIpcReceipt } from "./ipc/receipts.js";
+import { lookupIpcReceipt, readTuningBoundary } from "./ipc/receipts.js";
 import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
@@ -237,6 +237,7 @@ export function registerV3Facade(
   getSidebarBuildIdentity: () => Promise<SidebarBuildIdentity> = async () => ({
     state: "absent",
   }),
+  ipcDirectory?: string,
 ): void {
   function registerTool<S extends z.ZodRawShape>(
     name: string,
@@ -341,7 +342,9 @@ export function registerV3Facade(
           return { access: access.describe() };
         }
         if (input.operation === "diagnostics") {
-          // The support projection may include only the bounded IPC receipt.
+          const lastHostBoundary = ipcDirectory
+            ? await readTuningBoundary(ipcDirectory, input.traceId)
+            : undefined;
           // Audio receipts can include local file names and are never shared.
           const receipt =
             input.level === "support" && input.traceId
@@ -350,6 +353,7 @@ export function registerV3Facade(
           return {
             build: BUILD_IDENTITY,
             ...(receipt && { receipt }),
+            ...(lastHostBoundary && { lastHostBoundary }),
             observability: traceDiagnostics({
               level: input.level,
               ...(input.traceId ? { traceId: input.traceId } : {}),

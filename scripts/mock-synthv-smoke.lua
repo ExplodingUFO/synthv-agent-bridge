@@ -1052,6 +1052,16 @@ function SV:showOkCancelBox(_,_) return true end
 function SV:showYesNoCancelBox(_,_) return "yes" end
 function SV:showCustomDialog(form) return form end
 
+if arg and arg[1] == "project-lifecycle" then
+    for _, target in ipairs({selection, arrangementSelection}) do
+        function target:registerSelectionCallback(callback)
+            assert(not self.onSelect, "duplicate selection observer")
+            self.onSelect = callback
+        end
+        function target:registerClearCallback(callback) self.onClear = callback end
+    end
+end
+
 debug=nil
 dofile(assert(os.getenv("BRIDGE_SCRIPT")))
 main()
@@ -1149,6 +1159,57 @@ local function callExpectError(action,payload,errorCode)
     assert(response:find('"e":',1,true),action.." unexpectedly succeeded: "..response)
     assert(response:find('"code":"'..errorCode..'"',1,true),action.." returned the wrong error: "..response)
     return response
+end
+
+if arg and arg[1] == "project-lifecycle" then
+    local function token() return extractJsonString(call("ping","{}"), "sessionToken") end
+    local function preview(id)
+        return '{"name":"preview","_preview":true,"_expectedSessionToken":"'..id..'"}'
+    end
+    local original = token()
+    selection.onSelect("notes", true)
+    assert(call("get_selection","{}"):find('"selectionRevision":1',1,true))
+    function project:getFileName() return "" end
+    callExpectError("add_track", preview(original), "SYNTHV_SESSION_CHANGED")
+    local unsaved = token()
+    assert(unsaved ~= original and token() == unsaved)
+    assert(call("add_track", preview(unsaved)):find('"preview":true',1,true))
+    selection.onSelect("notes", false)
+    arrangementSelection.onClear("groups")
+    local result = call("get_selection",'{"sinceRevision":1}')
+    assert(result:find('"selectionRevision":1',1,true),result)
+    assert(result:find('"latestSelectionEvent":null',1,true),result)
+    assert(result:find('"selectionObserversActive":false',1,true),result)
+    assert(result:find('"selectedNoteCount":0',1,true),result)
+    function project:getFileName() error("temporary project transition") end
+    local now = os.time()
+    os.time = function() return now + 2 end
+    scheduled() -- force a heartbeat while the project is unavailable
+    local status = assert(io.open(statusFile, "rb"))
+    local unavailable = status:read("*a")
+    assert(extractJsonString(unavailable, "state") == "error")
+    assert(extractJsonString(unavailable, "message") == "PROJECT_UNAVAILABLE")
+    local transitional = extractJsonString(unavailable, "sessionToken")
+    status:close()
+    assert(transitional ~= unsaved and scheduled)
+    callExpectError("add_track", preview(unsaved), "SYNTHV_SESSION_CHANGED")
+    callExpectError("add_track", preview(transitional), "SYNTHV_SESSION_CHANGED")
+    callExpectError("ping","{}", "SYNTHV_SESSION_CHANGED")
+    function project:getFileName() return "" end
+    callExpectError("add_track", preview(transitional), "SYNTHV_SESSION_CHANGED")
+    callExpectError("add_track", preview(unsaved), "SYNTHV_SESSION_CHANGED")
+    local recovered = token()
+    assert(recovered ~= unsaved and project.undo == 0)
+    callWrite("add_track",'{"name":"unsaved","_expectedSessionToken":"'..recovered..'"}')
+    call("reload_bridge","{}")
+    assert(token() ~= recovered)
+    selection.onClear("notes")
+    assert(call("get_selection","{}"):find('"latestSelectionEvent":null',1,true))
+    assert(io.open(prefix..".stop", "wb")):close()
+    scheduled()
+    assert(not scheduled, "stop must not rearm polling")
+    print("CASE:project-lifecycle")
+    return
 end
 
 -- Isolated discovery fixture. Only the lane definitions and counts mirror

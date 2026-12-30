@@ -140,6 +140,41 @@ async function readSmallFile(file: string, limit: number) {
   }
 }
 
+// A Host crash can leave the last native boundary after the session is gone.
+// This advisory record carries neither an outcome nor authority to retry.
+const tuningBoundary = z.object({
+  schemaVersion: z.literal(1),
+  executorBuildId: z.literal(EXECUTOR_BUILD_ID),
+  traceId,
+  action: z.literal("apply_group_tuning"),
+  checkpoint: z.string().regex(
+    /^(?:preflight|undo|mutation|verification|automation\.[1-9]\d?\.(?:acquire|clear|add|verify))\.before$/u,
+  ),
+  updatedAtEpochMs: z.int().positive(),
+});
+
+export async function readTuningBoundary(directory: string, trace?: string) {
+  try {
+    const raw = await readSmallFile(
+      join(directory, SERVER_NAME + ".crash-breadcrumb.json"),
+      2048,
+    );
+    if (!raw) return;
+    const marker = tuningBoundary.safeParse(JSON.parse(raw)).data;
+    if (!marker || (trace !== undefined && marker.traceId !== trace)) return;
+    return {
+      action: marker.action,
+      traceId: marker.traceId,
+      checkpoint: marker.checkpoint,
+      updatedAtEpochMs: marker.updatedAtEpochMs,
+      outcome: "unknown",
+    };
+  } catch {
+    // Diagnostic evidence is optional and can disappear during completion.
+    return;
+  }
+}
+
 function scopeFor(token: string) {
   return createHash("sha256")
     .update(EXECUTOR_BUILD_ID)

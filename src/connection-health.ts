@@ -54,7 +54,9 @@ export function connectionHealth(
       : status?.state === "stopped" || !status
         ? "start_bridge_in_synthv"
         : status.state === "error"
-          ? "inspect_host_then_restart_bridge"
+          ? status.message === "PROJECT_UNAVAILABLE" && heartbeat.fresh
+            ? "wait_for_project_then_recheck"
+            : "inspect_host_then_restart_bridge"
           : !active
             ? "check_host_then_rescan_and_start_bridge"
             : busy

@@ -716,6 +716,14 @@ test("a new token alone never certifies a reload", async (t) => {
 
 test("readiness waits only on heartbeats, distinguishes busy, stale, stopped and policy blocks", async (t) => {
   const f = await fixture(t);
+  await f.status("A", { state: "error", message: "PROJECT_UNAVAILABLE" });
+  const transition = await f.call("sv_status", {});
+  assert.equal(transition.readyForWrites, false);
+  assert.equal(transition.readyForHostReads, false);
+  assert.equal(
+    (transition.connection as Json).nextAction,
+    "wait_for_project_then_recheck",
+  );
   await f.status("A", { state: "stopped" });
   assert.equal(
     ((await f.call("sv_status", {})).connection as Json).state,
@@ -764,4 +772,55 @@ test("offline-only policy never advertises project reads", async (t) => {
   assert.equal(result.readyForHostReads, false);
   assert.equal(result.readyForWrites, false);
   assert.equal(result.readyForOfflineAnalysis, true);
+});
+
+test("a tuning checkpoint survives host loss without inferring a write or disclosing host payloads", async (t) => {
+  const f = await fixture(t);
+  const traceId = "tr_1234567812345678";
+  const checkpoint = "automation.4.add.before";
+  const action = "apply_group_tuning";
+  const updatedAtEpochMs = Date.now();
+  const marker = {
+    schemaVersion: 1,
+    sessionToken: "private-session",
+    executorBuildId: EXECUTOR_BUILD_ID,
+    action,
+    traceId,
+    checkpoint,
+    updatedAtEpochMs,
+    extra: "private-project",
+  };
+  const file = path.join(
+    f.paths.directory,
+    "synthv-agent-bridge.crash-breadcrumb.json",
+  );
+  await publish(file, marker);
+  await fs.rm(f.paths.statusFile);
+  const read = (trace?: string) =>
+    f.call("sv_status", { operation: "diagnostics", traceId: trace });
+  const report = await read(traceId);
+  assert.deepEqual(report.lastHostBoundary, {
+    action,
+    traceId,
+    checkpoint,
+    updatedAtEpochMs,
+    outcome: "unknown",
+  });
+  assert.equal(report.receipt, undefined);
+  assert.doesNotMatch(
+    JSON.stringify(report),
+    /private-session|private-project/,
+  );
+  assert.equal((await read("tr_0000000000000000")).lastHostBoundary, undefined);
+  await f.status("B");
+  assert.deepEqual((await read()).lastHostBoundary, report.lastHostBoundary);
+  for (const bad of [
+    { checkpoint: "private-project" },
+    { executorBuildId: "unknown" },
+    { traceId: "secret" },
+  ]) {
+    await publish(file, { ...marker, ...bad });
+    assert.equal((await read()).lastHostBoundary, undefined);
+  }
+  await assert.rejects(fs.access(f.paths.requestFile));
 });

@@ -61,6 +61,7 @@ export function createServer(config: BridgeConfig): McpServer {
     access,
     async () => (await client.getStatus()).status?.sessionToken,
     async () => sidebar.getRuntimeBuildIdentity(),
+    config.paths.directory,
   );
 
   return server;

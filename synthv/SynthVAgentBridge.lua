@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.9.1"
+local BRIDGE_VERSION = "0.9.2"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -757,13 +757,21 @@ local function copyHostInfo()
     return result
 end
 
+function runtimeState.readProjectFile()
+    local name = safeCall(function() return SV:getProject():getFileName() end)
+    -- An empty string is a valid unsaved project. A failed read is not.
+    if type(name) == "string" then return name end
+end
+
 local function currentProjectFile()
-    return safeCall(function()
-        return SV:getProject():getFileName() or ""
-    end, "")
+    -- Report the same observation that established the published token.
+    return runtimeState.sessionProject or ""
 end
 
 local function writeStatus(state, message)
+    if state == "running" and runtimeState.sessionProject == nil then
+        state, message = "error", "PROJECT_UNAVAILABLE"
+    end
     local status = {
         protocolVersion = PROTOCOL_VERSION,
         protocolVersions = json.array({
@@ -1019,7 +1027,11 @@ local function executeCommandPipeline(specification)
         return result
     end
 
+    local traceTuning = specification.action == "apply_group_tuning"
+        and not transactionMode and not runtimeState.preview
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "undo.before") end
     createUndoRecord(state.project)
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "mutation.before") end
     local mutationOk, mutationError = pcall(
         specification.mutate,
         state,
@@ -1030,6 +1042,7 @@ local function executeCommandPipeline(specification)
     end
     recordLuaStage("mutated")
 
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "verification.before") end
     local verificationOk, resultOrError = pcall(function()
         return receipt(specification.verify(state, plan))
     end)
@@ -3885,14 +3898,25 @@ end
 
 local SCRIPT_DATA_PREFIX = "synthv-agent-bridge."
 
+function runtimeState.retireSelectionObservers()
+    runtimeState.selectionObserverToken = nil
+    runtimeState.selectionObserversActive = false
+    runtimeState.latestSelectionEvent = nil
+end
+
 local function registerSelectionObservers()
-    if runtimeState.selectionObserversRegistered then
+    -- Never accumulate registrations across reloads. After retirement the
+    -- existing get_selection fallback reads the host even for equal revisions.
+    if runtimeState.selectionObserversRegistered or runtimeState.sessionProject == nil then
         return
     end
+    local registration = SESSION_TOKEN
+    runtimeState.selectionObserverToken = registration
     local function attach(selection, source)
         if not selection then return false end
         local selectedOk, selectedResult = pcall(function()
             return selection:registerSelectionCallback(function(selectionType, isSelected)
+                if runtimeState.selectionObserverToken ~= registration then return end
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3905,6 +3929,7 @@ local function registerSelectionObservers()
         end)
         local clearedOk, clearedResult = pcall(function()
             return selection:registerClearCallback(function(selectionType)
+                if runtimeState.selectionObserverToken ~= registration then return end
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -7170,7 +7195,9 @@ function handlers.get_selection(payload)
     local result = {
         current = locateReference(reference),
         selectionRevision = revision,
-        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
+        -- Older executors may have registered unguarded callbacks before reload.
+        latestSelectionEvent = runtimeState.selectionObserversActive
+            and valueOrNull(runtimeState.latestSelectionEvent) or JSON_NULL,
         selectionObserversActive = runtimeState.selectionObserversActive == true,
         pianoRollHasUnfinishedEdits = unfinishedEdits(selection),
         arrangementHasUnfinishedEdits = unfinishedEdits(arrangement),
@@ -10563,6 +10590,36 @@ function handlers.sample_automation(payload)
     }
 end
 
+-- Automation wrappers belong to the host. Do not carry one across an Undo
+-- boundary or a previous lane mutation. Recheck the exact preflight snapshot.
+function writes.acquireCurve(payload, state, name, before)
+    local _, _, trackIndex, _, group, groupIndex = resolveGroup(payload)
+    if trackIndex ~= state.trackIndex or groupIndex ~= state.groupIndex
+        or group:getUUID() ~= state.groupUuid then
+        raiseBridgeError("SYNTHV_SESSION_CHANGED", "The target Group changed during the edit")
+    end
+    local curve, snapshot = serializeAutomation(group, name)
+    validateExpectedFingerprint(snapshot.fingerprint, before.fingerprint,
+        "STALE_AUTOMATION", "The automation curve changed during the edit")
+    return curve
+end
+
+function writes.clearCurve(curve, update)
+    local points = update.before.points
+    if #points == 0 or update.clearMode == "none" then return end
+    if update.clearMode == "all" then
+        curve:removeAll()
+    elseif update.clearMode == "range" then
+        for _, point in ipairs(points) do
+            if point.position > update.rangeEnd then return end
+            if point.position >= update.rangeBegin then
+                removeAutomationClosedRange(curve, update.rangeBegin, update.rangeEnd)
+                return
+            end
+        end
+    end
+end
+
 function handlers.simplify_automation(payload)
     payload = requireObject(payload, "payload")
     return executeCommandPipeline({
@@ -10626,7 +10683,6 @@ function handlers.simplify_automation(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 before = before,
                 beginPosition = beginPosition,
@@ -10662,13 +10718,14 @@ function handlers.simplify_automation(payload)
             return result
         end,
         mutate = function(state, _plan)
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
             if state.threshold == nil then
-                state.automation:simplify(
+                curve:simplify(
                     state.beginPosition,
                     state.endPosition
                 )
             else
-                state.automation:simplify(
+                curve:simplify(
                     state.beginPosition,
                     state.endPosition,
                     state.threshold
@@ -10817,7 +10874,6 @@ function handlers.set_automation_points(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 mode = mode,
                 before = before,
@@ -10856,23 +10912,16 @@ function handlers.set_automation_points(payload)
             }
         end,
         mutate = function(state, _plan)
-            if state.clearMode == "all" then
-                state.automation:removeAll()
-            elseif state.clearMode == "range" then
-                removeAutomationClosedRange(
-                    state.automation,
-                    state.rangeBegin,
-                    state.rangeEnd
-                )
-            end
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
+            writes.clearCurve(curve, state)
             for index = 1, #state.prepared do
-                state.automation:add(
+                curve:add(
                     state.prepared[index].position,
                     state.prepared[index].value
                 )
             end
             if state.interpolationChanged then
-                state.automation:setInterpolationMethod(
+                curve:setInterpolationMethod(
                     state.interpolationMethod
                 )
             end
@@ -10988,7 +11037,6 @@ function handlers.clear_automation(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 before = before,
                 rangeBegin = rangeBegin,
@@ -11020,15 +11068,8 @@ function handlers.clear_automation(payload)
             return result
         end,
         mutate = function(state, _plan)
-            if state.rangeBegin then
-                removeAutomationClosedRange(
-                    state.automation,
-                    state.rangeBegin,
-                    state.rangeEnd
-                )
-            else
-                state.automation:removeAll()
-            end
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
+            writes.clearCurve(curve, state)
         end,
         verify = function(state, plan)
             local _project, _track, trackIndex, _reference, group, groupIndex =
@@ -11659,21 +11700,25 @@ function handlers.apply_group_tuning(payload)
         raiseBridgeError("INVALID_ARGUMENT", "summary must be at most 1000 bytes")
     end
 
-    local function applyPreparedAutomation(target, update)
-        if update.clearMode == "all" then
-            target:removeAll()
-        elseif update.clearMode == "range" then
-            removeAutomationClosedRange(
-                target,
-                update.rangeBegin,
-                update.rangeEnd
-            )
+    local function checkpoint(index, stage)
+        if not transactionMode and not runtimeState.preview then
+            runtimeState.writeCrashBreadcrumb("apply_group_tuning",
+                "automation." .. index .. "." .. stage .. ".before")
         end
-        for pointIndex = 1, #update.points do
-            target:add(
-                update.points[pointIndex].position,
-                update.points[pointIndex].value
-            )
+    end
+
+    local function applyPreparedAutomation(state, update, index)
+        checkpoint(index, "acquire")
+        local target = writes.acquireCurve(payload, state, update.parameter, update.before)
+        if update.clearMode ~= "none" and update.before.pointCount > 0 then
+            checkpoint(index, "clear")
+            writes.clearCurve(target, update)
+        end
+        if #update.points > 0 then
+            checkpoint(index, "add")
+            for _, point in ipairs(update.points) do
+                target:add(point.position, point.value)
+            end
         end
     end
 
@@ -11924,9 +11969,8 @@ function handlers.apply_group_tuning(payload)
             end
             local prepared = {
                 parameter = parameterName,
-                automation = automation,
                 fusion = fusion,
-                before = fusion and before,
+                before = before,
                 clearMode = clearMode,
                 rangeBegin = rangeBegin,
                 rangeEnd = rangeEnd,
@@ -12207,7 +12251,10 @@ function handlers.apply_group_tuning(payload)
         alreadySatisfied = function(state, plan)
             if not runtimeState.preview then
                 for _, update in ipairs(state.preparedAutomations) do
-                    if update.fusion then verifyFusion(update.fusion, update.automation, update.before) end
+                    if update.fusion then
+                        local curve = writes.acquireCurve(payload, state, update.parameter, update.before)
+                        verifyFusion(update.fusion, curve, update.before)
+                    end
                 end
             end
             return {
@@ -12262,10 +12309,7 @@ function handlers.apply_group_tuning(payload)
             for index = 1, #state.preparedAutomations do
                 local prepared = state.preparedAutomations[index]
                 if prepared.effective then
-                    applyPreparedAutomation(
-                        prepared.automation,
-                        prepared
-                    )
+                    applyPreparedAutomation(state, prepared, index)
                 end
             end
 
@@ -12330,6 +12374,7 @@ function handlers.apply_group_tuning(payload)
             local observedFusion = {}
             for index = 1, #plan.automationExpectations do
                 local prepared = plan.automationExpectations[index]
+                checkpoint(index, "verify")
                 local fusion = state.preparedAutomations[index].fusion
                 local currentAutomation, serialized =
                     serializeAutomation(
@@ -13574,10 +13619,16 @@ end
 
 -- A saved copy may retain the same group UUIDs and note fingerprints.
 -- Rotate before dispatch, even if the next periodic heartbeat is not due yet.
-function runtimeState.observeProject()
-    local name = currentProjectFile()
-    if name == runtimeState.sessionProject then return true end
+function runtimeState.observeProject(heartbeat)
+    local name = runtimeState.readProjectFile()
+    -- Keep polling through a host transition, but never dispatch (including
+    -- previews) until a successful read establishes a new session.
+    if name == runtimeState.sessionProject and not runtimeState.sessionDirty then
+        return name ~= nil or heartbeat == true
+    end
     if not ownsSession() then return false end
+    runtimeState.sessionDirty = true
+    runtimeState.retireSelectionObservers()
     local old = SESSION_TOKEN
     SESSION_TOKEN = runtimeState.newSessionToken()
     if not writeSessionFile() then
@@ -13585,11 +13636,11 @@ function runtimeState.observeProject()
         return false
     end
     runtimeState.sessionProject = name
+    runtimeState.sessionDirty = false
     runtimeState.rollbackTransactions = {}
-    runtimeState.latestSelectionEvent = nil
     runtimeState.clearFusion()
     runtimeState.clearAudition()
-    return writeStatus("running")
+    return writeStatus("running") and (name ~= nil or heartbeat == true)
 end
 
 local function validateRequest(request)
@@ -13757,10 +13808,13 @@ local function processRequestFile()
         requestId = validatedRequestId
         traceId = validatedTraceId
         runtimeState.currentRequestTraceId = validatedTraceId
-        processedAction = action
         if optionalBoolean(payload._preview, "_preview") then
             payload._preview = nil
             return runtimeState.previewCommand(action, payload)
+        end
+        processedAction = action
+        if action == "apply_group_tuning" then
+            runtimeState.writeCrashBreadcrumb(action, "preflight.before")
         end
         validateSharedGroupWriteSafety(action, payload)
         local result = handler(payload)
@@ -13796,7 +13850,8 @@ local function processRequestFile()
         return false
     end
     local published = writeResponse(requestId, traceId, ok, resultOrError, telemetry)
-    if processedAction == "clone_group_reference"
+    if processedAction == "apply_group_tuning"
+        or processedAction == "clone_group_reference"
         or processedAction == "apply_transaction"
         or processedAction == "rollback_transaction" then
         removeFile(PREFIX .. ".crash-breadcrumb.json")
@@ -13851,6 +13906,7 @@ local function stopBridge(message)
         return
     end
     stopped = true
+    runtimeState.retireSelectionObservers()
     if ownsSession() then
         writeStatus("stopped", message)
         removeFile(SESSION_FILE)
@@ -13890,7 +13946,7 @@ local function poll()
             stopBridge("A newer SynthV Agent Bridge session replaced this one.")
             return
         end
-        if not runtimeState.observeProject() then
+        if not runtimeState.observeProject(true) then
             stopBridge("Unable to establish the new project session.")
             return
         end
@@ -13909,7 +13965,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 22,
+        versionNumber = 23,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end
@@ -13926,7 +13982,9 @@ function main()
     removeFile(PROCESSING_FILE)
     -- The next publisher reconciles any late response under its channel lock.
 
-    runtimeState.sessionProject = currentProjectFile()
+    runtimeState.retireSelectionObservers()
+    runtimeState.sessionProject = runtimeState.readProjectFile()
+    runtimeState.sessionDirty = false
     local sessionOk, sessionError = writeSessionFile()
     if not sessionOk then
         SV:showMessageBox(SCRIPT_NAME, "Unable to start bridge session: " .. tostring(sessionError))
