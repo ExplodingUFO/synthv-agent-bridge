@@ -82,7 +82,41 @@ export const timelineRequest = z.strictObject({
   rightsConfirmed,
 });
 const label = z.string().min(1).max(80);
+const frame = z.number().int().nonnegative();
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/u);
+const calibration = z.strictObject({
+  provenance: z.enum(["human", "controlledTest"]).describe(
+    "Use human only for independent manual marks. Label injected offsets controlledTest.",
+  ),
+  sourceFingerprint: fingerprint,
+  timelineFingerprint: fingerprint,
+  modelFingerprint: fingerprint,
+  vocabularyFingerprint: fingerprint,
+  startFrame: frame,
+  endFrameExclusive: frame,
+  channel: index.max(2),
+  anchors: z
+    .array(
+      z.strictObject({
+        noteIndex: index,
+        phonemeIndex: index,
+        symbol: label,
+        modelPhone: z.string().min(1).max(97),
+        expectedOnsetFileFrame: frame.describe(
+          "Original HFA onsetFileFrame. Identifies the exact expanded phone.",
+        ),
+        onsetFileFrame: frame.describe(
+          "Marked onset in zero-based native WAV frames, before windowing.",
+        ),
+      }),
+    )
+    .min(3)
+    .max(32),
+});
 const forcedAlignment = z.strictObject({
+  calibration: calibration.optional().describe(
+    "Copy source fingerprints and window from source, channel and both model and vocabulary fingerprints from forcedAlignment in the same analysis. Supply 3–32 accepted phone onsets in time order. Never present score positions or model predictions as manual labels. Adds review-only calibratedOnset estimates.",
+  ),
   language: z.string().trim().min(1).max(16),
   channel: index
     .max(2)

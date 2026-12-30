@@ -3,6 +3,11 @@ import type { readWaveWindow } from "../audio/wave.js";
 import type { AnalysisRequest } from "../diction/contract.js";
 import { BridgeError } from "../errors.js";
 import { decodePhones, type PhoneToken } from "./decode.js";
+import {
+  calibrateOnsets,
+  checkCalibrationModel,
+  checkCalibrationSource,
+} from "./calibration.js";
 import { acousticScores } from "./runtime.js";
 
 type Options = NonNullable<AnalysisRequest["forcedAlignment"]>;
@@ -29,6 +34,7 @@ export async function forceAlign(
   targets: readonly DictionSyllable[],
   request: Options,
   releases: readonly (number | undefined)[],
+  timelineFingerprint?: string,
 ) {
   if (wave.pcm.length > 1 && request.channel === undefined)
     throw new BridgeError(
@@ -36,6 +42,13 @@ export async function forceAlign(
       "INVALID_ARGUMENT",
     );
   const channel = request.channel ?? 1;
+  if (request.calibration)
+    checkCalibrationSource(
+      request.calibration,
+      wave,
+      channel,
+      timelineFingerprint,
+    );
   const input = wave.pcm[channel - 1];
   if (!input)
     throw new BridgeError("Missing vocal channel.", "INVALID_ARGUMENT");
@@ -62,6 +75,8 @@ export async function forceAlign(
     vocabularyFingerprint,
     cacheHit,
   } = await acousticScores(input, wave.sampleRate, key);
+  if (request.calibration)
+    checkCalibrationModel(request.calibration, modelFingerprint, vocabularyFingerprint);
   const tokens: PhoneToken[] = [],
     indices: number[] = [];
   const prefix = vocab.language_prefix ? request.language + "/" : "";
@@ -106,13 +121,26 @@ export async function forceAlign(
     request,
     releases,
   );
+  const calibration = request.calibration
+    ? calibratePhones(
+        words,
+        path,
+        targets,
+        wave,
+        step,
+        releases,
+        request.calibration,
+        request.maxAnchorShiftMs,
+      )
+    : undefined;
   const accepted = words.reduce(
     (sum, w) => sum + w.phones.filter((p) => !p.reason).length,
     0,
   );
   return {
-    words,
+    words: calibration?.words ?? words,
     summary: {
+      ...(calibration ? { calibration: calibration.summary } : {}),
       model: "HFA-v5",
       modelFingerprint,
       vocabularyFingerprint,
@@ -224,4 +252,61 @@ export function projectPhones(
     words[p.word]!.phones.push(phone);
   }
   return words;
+}
+
+/** Only accepted onsets may move. A single offset preserves their ordering.
+ * Keep every estimate within its neighbours, the note slack, the observation
+ * window and any measured release. Original path intervals stay untouched. */
+export function calibratePhones(
+  words: ReturnType<typeof projectPhones>,
+  path: ReturnType<typeof decodePhones>,
+  targets: readonly DictionSyllable[],
+  wave: Wave,
+  step: number,
+  releases: readonly (number | undefined)[],
+  calibration: NonNullable<Options["calibration"]>,
+  maxAnchorShiftMs: number,
+) {
+  const { startFrame, endFrame, sampleRate } = wave;
+  const fileFrame = (at: number) =>
+    Math.min(endFrame, startFrame + Math.round(at * step * sampleRate));
+  const slack = maxAnchorShiftMs * sampleRate / 1000;
+  const phones = words.flatMap((word) => word.phones);
+  const bounds = path.map((p, i) => {
+    const target = targets[p.word]!;
+    const origin = startFrame + Math.round(target.startSeconds * sampleRate);
+    const end = startFrame + Math.round(target.endSeconds * sampleRate);
+    const release = releases[p.word];
+    const previous = path[i - 1];
+    const lower = !previous
+      ? startFrame + 1
+      : previous.to === p.from
+        ? fileFrame(previous.from) + 1
+        : fileFrame(previous.to);
+    return {
+      ...phones[i]!,
+      noteIndex: target.noteIndex,
+      origin,
+      minFrame: Math.max(lower, origin - Math.floor(slack)),
+      maxFrame: Math.min(
+        fileFrame(p.to) - 1,
+        end + Math.ceil(slack) - 1,
+        release === undefined
+          ? endFrame - 1
+          : origin + Math.floor((release * sampleRate) / 1000),
+      ),
+    };
+  });
+  const { onsets, summary } = calibrateOnsets(calibration, bounds, wave);
+  let i = 0;
+  return {
+    summary,
+    words: words.map((word) => ({
+      ...word,
+      phones: word.phones.map((phone) => ({
+        ...phone,
+        calibratedOnset: onsets[i++]!,
+      })),
+    })),
+  };
 }

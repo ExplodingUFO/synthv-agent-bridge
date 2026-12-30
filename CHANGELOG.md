@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.1
+
+- Calibrate HFA onsets with verified anchors, leave-one-out evaluation and local acoustic checks.
+
 ### 0.6.0
 
 - Tune several Group Voice controls in one guarded update. Estimate render noise and recheck the winner against reserved phrases.

@@ -314,3 +314,7 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 运行 `npm run tune -- --config <文件>` 先预览。要共同调整同一组内的多个 Voice 参数，设置 `target.kind` 为 `groupVoice`，保留轨道索引、轨道名和组索引，省略 `parameter` 和 `controls`。在顶层 `variables` 列出 2–16 个含 `name`、`min`、`max`、`step` 的对象。参数名与范围取自宿主，初始值从当前组读取。使用 `strategy: "response"` 时，规划器根据独立试探测得的有符号误差变化求解联合步长。省略时按单步网格探索。
 
 `--apply` 启用写入。每次试探通过一条 `set_group_voice` 提交整组参数。前两次基准测量计入 `maxTrials`，最终复测单独计数。可用 `holdouts` 指定保留段，每段提供候选的 `startSeconds`、`endSeconds` 和参考的 `referenceStartSeconds`。冻结选择后检查保留段的各项目标和音色上限。未通过时恢复原值，指定 `--restore` 时通过也恢复。
+
+### 校准音素起点
+
+先调用 `analyze_sung_diction`。为同一片段的 `forcedAlignment.calibration` 提供首次结果中的 `sourceFingerprint`、`timelineFingerprint`、`startFrame`、`endFrameExclusive`、`channel`、`modelFingerprint` 和 `vocabularyFingerprint`。人工标注使用 `provenance: "human"`。按时间提交 3–32 个 `anchors`，每个包含 `noteIndex`、`phonemeIndex`、`symbol`、`modelPhone`、原预测帧 `expectedOnsetFileFrame` 和人工起点帧 `onsetFileFrame`。文件帧从零开始。原预测保留，另见 `calibratedOnset` 与留一验证 `leaveOneOut`。受控实验使用 `controlledTest`，不计作人工标注。
