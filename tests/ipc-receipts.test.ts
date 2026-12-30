@@ -302,6 +302,42 @@ for (const format of ["legacy file", "owner directory"]) {
   );
 }
 
+test("a paused claimant cannot enter a replacement owner's directory", async (t) => {
+  const f = await fixture(t);
+  const { lockFile, requestFile } = f.paths;
+  const marker = path.join(lockFile, `${process.pid}.${id()}`);
+  const write = fs.writeFile;
+  let replaced = false;
+  const hook = t.mock.method(
+    fs,
+    "writeFile",
+    async (...args: Parameters<typeof write>) => {
+      const file = args[0];
+      if (
+        !replaced &&
+        typeof file === "string" &&
+        path.dirname(file) === lockFile
+      ) {
+        replaced = true;
+        await fs.rmdir(lockFile);
+        await fs.mkdir(lockFile);
+        await write(marker, "");
+      }
+      return write(...args);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const ipc = new FileIpcClient({ ...f.config, lockWaitMs: 60 });
+  await assert.rejects(ipc.send("ping"), { code: "BRIDGE_BUSY" });
+  assert.ok(replaced);
+  assert.deepEqual(await fs.readdir(lockFile), [path.basename(marker)]);
+  await assert.rejects(fs.access(requestFile), { code: "ENOENT" });
+});
+
 test("an old live owner is protected and an interrupted final rmdir is recoverable", async (t) => {
   const f = await fixture(t);
   const { lockFile } = f.paths;

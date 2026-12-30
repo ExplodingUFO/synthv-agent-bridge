@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.8.4
+
+- Acquire the IPC lock with exclusive directory creation on all platforms. Preserve an active file lock during Windows upgrades and verify ownership before publishing requests.
+
 ### 0.8.3
 
 - Close the recovery scope as soon as it returns or times out. Delayed work cannot reopen a write window when the timer fires ahead of the wall clock.

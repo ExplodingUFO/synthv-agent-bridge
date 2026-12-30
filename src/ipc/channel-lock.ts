@@ -55,8 +55,38 @@ async function recover(
   }
 }
 
-/** Install ownership in one rename. A crash before it leaves only an inert
- * staging directory, never an ownerless lock or a second recovery mutex. */
+// mkdir is exclusive across platforms. In particular, a directory rename
+// can replace a live regular-file lock on Windows.
+async function claim(path: string, marker: string): Promise<boolean> {
+  try {
+    await fs.mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "EPERM" || code === "EACCES")
+      return false;
+    throw error;
+  }
+
+  // A competing client can reclaim an empty directory between mkdir and
+  // marker creation. Only enter if our marker is the sole generation present.
+  const file = join(path, marker);
+  let created = false;
+  try {
+    await fs.writeFile(file, "", { flag: "wx", mode: 0o600 });
+    created = true;
+    const names = await fs.readdir(path);
+    if (names.length === 1 && names[0] === marker) return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      if (created) await release(path, marker).catch(() => undefined);
+      throw error;
+    }
+  }
+  if (created) await release(path, marker).catch(() => undefined);
+  return false;
+}
+
 export async function acquireChannelLock(
   config: BridgeConfig,
   requestId: string,
@@ -64,76 +94,33 @@ export async function acquireChannelLock(
 ) {
   const path = config.paths.lockFile;
   const marker = `${process.pid}.${requestId}`;
-  const stage = `${path}.${requestId}.tmp`;
   const deadline = Date.now() + config.lockWaitMs;
   const unavailable = () =>
     new BridgeUnavailableError("Unable to acquire the bridge IPC lock.", {
       failurePhase: "ipcQueued",
     });
-  budget.check();
-  try {
-    await fs.mkdir(stage, { mode: 0o700 });
-  } catch {
-    throw unavailable();
-  }
-  let acquired = false;
-  try {
-    await fs
-      .writeFile(join(stage, marker), "", { flag: "wx", mode: 0o600 })
-      .catch(() => {
+  for (;;) {
+    budget.check();
+    if (
+      await claim(path, marker).catch(() => {
         throw unavailable();
-      });
-    for (;;) {
-      budget.check();
-      try {
-        await fs.rename(stage, path);
-        acquired = true;
-        return () => release(path, marker);
-      } catch (error) {
-        // POSIX and Windows report different errors for a populated target.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (
-          !code ||
-          ![
-            "ENOTEMPTY",
-            "EEXIST",
-            "ENOTDIR",
-            "EISDIR",
-            "EPERM",
-            "EACCES",
-            "EBUSY",
-          ].includes(code)
-        ) {
-          throw unavailable();
-        }
-      }
-      const stat = await fs
-        .lstat(path)
-        .catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw unavailable();
-          return undefined;
-        });
-      const ageMs = stat ? Math.max(0, Date.now() - stat.mtimeMs) : 0;
-      if (stat && (await recover(path, stat, ageMs > config.staleRequestMs)))
-        continue;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new BridgeBusyError(
-          "Another SynthV Agent Bridge request is already in progress.",
-          {
-            ageMs,
-            waitedMs: config.lockWaitMs,
-          },
-        );
-      }
-      await budget.wait(
-        Math.min(Math.max(config.pollIntervalMs, 20), remaining),
+      })
+    )
+      return () => release(path, marker);
+    const stat = await fs.lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw unavailable();
+      return undefined;
+    });
+    const ageMs = stat ? Math.max(0, Date.now() - stat.mtimeMs) : 0;
+    if (stat && (await recover(path, stat, ageMs > config.staleRequestMs)))
+      continue;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new BridgeBusyError(
+        "Another SynthV Agent Bridge request is already in progress.",
+        { ageMs, waitedMs: config.lockWaitMs },
       );
     }
-  } finally {
-    if (!acquired) {
-      await fs.unlink(join(stage, marker)).catch(() => undefined);
-      await fs.rmdir(stage).catch(() => undefined);
-    }
+    await budget.wait(Math.min(Math.max(config.pollIntervalMs, 20), remaining));
   }
 }
