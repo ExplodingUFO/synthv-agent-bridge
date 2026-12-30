@@ -279,6 +279,12 @@ export function registerV3Facade(
     .describe('Action name returned by sv_describe, for example "edit_notes".');
   const contextIdSchema = z.string().min(20).max(128).optional();
 
+  async function projectReceipt(traceId: string) {
+    const heartbeat = await runtime.status("bridge");
+    if (executorBuildIdFromStatus(heartbeat) !== EXECUTOR_BUILD_ID) return;
+    return lookupIpcReceipt(traceId, heartbeat.ipcDirectory, activeSession(heartbeat));
+  }
+
   registerTool(
     "sv_status",
     {
@@ -314,8 +320,14 @@ export function registerV3Facade(
           return { access: access.describe() };
         }
         if (input.operation === "diagnostics") {
+          // The support projection may include only the bounded IPC receipt.
+          // Audio receipts can include local file names and are never shared.
+          const receipt = input.level === "support" && input.traceId
+            ? await projectReceipt(input.traceId)
+            : undefined;
           return {
             build: BUILD_IDENTITY,
+            ...(receipt && { receipt }),
             observability: traceDiagnostics({
               level: input.level,
               ...(input.traceId ? { traceId: input.traceId } : {}),
@@ -331,8 +343,7 @@ export function registerV3Facade(
             );
           const audio = audioReceipts.get(input.traceId);
           if (audio) return { receipt: audio };
-          const { ipcDirectory } = await runtime.status("bridge");
-          const receipt = await lookupIpcReceipt(input.traceId, ipcDirectory);
+          const receipt = await projectReceipt(input.traceId);
           return {
             receipt: receipt ?? {
               traceId: input.traceId,

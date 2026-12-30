@@ -16,7 +16,13 @@ type JsonRecord = Record<string, unknown>;
 
 export type V3Outcome = "changed" | "alreadySatisfied" | "failed";
 
+interface TracedFailure {
+  readonly code: string;
+  readonly phase: string;
+}
+
 export interface TraceContext {
+  failure?: TracedFailure;
   readonly traceId: string;
   readonly startedAtMs: number;
   readonly stages: {
@@ -28,6 +34,7 @@ export interface TraceContext {
 
 const traceStorage = new AsyncLocalStorage<TraceContext>();
 interface StoredTrace {
+  readonly failure?: TracedFailure;
   readonly traceId: string;
   readonly startedAtEpochMs: number;
   readonly durationMs: number;
@@ -97,6 +104,7 @@ export async function runWithTrace<T>(operation: () => Promise<T>): Promise<T> {
           recentTraces.push({
             traceId: context.traceId,
             startedAtEpochMs: context.startedAtMs,
+            ...(context.failure && { failure: context.failure }),
             durationMs: Date.now() - context.startedAtMs,
             stages: context.stages.map((entry) => {
               const durationMs = Math.max(
@@ -197,6 +205,7 @@ export function traceDiagnostics(options: TraceDiagnosticsOptions): JsonRecord {
   let traces = matching.slice(-limit).map((trace) => ({
     traceId: trace.traceId,
     startedAtEpochMs: trace.startedAtEpochMs,
+    ...(trace.failure && { failure: trace.failure }),
     durationMs: trace.durationMs,
     stages: trace.stages.map((entry) =>
       options.level === "support"
@@ -401,6 +410,8 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
   if (renderPending) phase = "renderReadback";
   else if (interrupted && !details?.delivery) phase = "ipcQueued";
   const traceId = traceIdForCurrentOperation();
+  const trace = traceStorage.getStore();
+  if (trace) trace.failure = { code: publicError.code, phase };
   const queryAgain =
     interrupted ||
     publicError.code === "SYNTHV_SESSION_CHANGED" ||

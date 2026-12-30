@@ -196,6 +196,11 @@ test("FileIpcClient maps bridge errors to BridgeRemoteError", async (context) =>
   const fixture = await createFixture();
   context.after(async () => fs.rm(fixture.directory, { recursive: true, force: true }));
 
+  await writeJsonAtomically(fixture.config.paths.statusFile, {
+    protocolVersion: 3, state: "running", updatedAtEpochMs: Date.now(),
+    bridgeVersion: "test", executorBuildId: EXECUTOR_BUILD_ID,
+    host: {}, projectFile: "test", ipcDirectory: fixture.directory, sessionToken: "test",
+  });
   const bridge = serveRequests(fixture.config, 1, (request) =>
     errorResponse(request, "STALE_NOTE", "The note changed"),
   );
@@ -205,6 +210,15 @@ test("FileIpcClient maps bridge errors to BridgeRemoteError", async (context) =>
     (error: unknown) => error instanceof BridgeRemoteError && error.code === "STALE_NOTE",
   );
   await bridge;
+});
+
+test("standalone project writes require a session even when the heartbeat is absent", async (t) => {
+  const f = await createFixture({ SYNTHV_AGENT_BRIDGE_TIMEOUT_MS: "250" });
+  t.after(() => fs.rm(f.directory, { recursive: true, force: true }));
+  for (const action of ["add_track", "delete_track", "apply_transaction"] as const) {
+    await assert.rejects(f.client.send(action), { code: "BRIDGE_NOT_CONNECTED" });
+  }
+  assert.deepEqual(await fs.readdir(f.directory), []);
 });
 
 test("a timeout leaves a claimed request owned by the SynthV host", async (context) => {

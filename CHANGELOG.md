@@ -4,6 +4,11 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.7.0
+
+- Keep up to 100 session-scoped IPC write receipts across client restarts. Preserve late replies and report failed response publication without replaying a command.
+- Include a correlated receipt, failure stage and error code in support diagnostics by trace ID. Recover obsolete locks by owner generation.
+
 ### 0.6.6
 
 - Apply note and phoneme edits from default phrase contexts without changing Voice. Protect manual changes during cancellation with verified post-write guards and a separate recovery deadline.

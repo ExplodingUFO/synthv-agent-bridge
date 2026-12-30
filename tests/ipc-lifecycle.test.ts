@@ -183,6 +183,17 @@ test("losing and regaining the same token cannot revive a pending write", async 
   await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
 });
 
+test("missing heartbeat blocks public reads and writes without consuming late evidence", async (t) => {
+  const f = await fixture(t);
+  await fs.unlink(f.paths.statusFile);
+  await fs.writeFile(f.paths.responseFile, "late");
+  assert.equal(code(await f.query()), "BRIDGE_NOT_CONNECTED");
+  assert.equal(code(await f.add()), "BRIDGE_NOT_CONNECTED");
+  assert.equal((await f.receipt("tr_0123456789abcdef")).state, "notFound");
+  assert.equal(await fs.readFile(f.paths.responseFile, "utf8"), "late");
+  await assert.rejects(fs.access(f.paths.requestFile), { code: "ENOENT" });
+});
+
 test("stopped, stale, unidentified, and old-protocol executors cannot accept commands", async (t) => {
   const f = await fixture(t);
   for (const [token, extra] of [
@@ -314,6 +325,24 @@ test("MCP claimed timeout is uncertain and a correlated late success survives ch
     changedCount: 1,
     undoRecords: 1,
   });
+});
+
+test("support diagnostics correlate late receipts without sharing the request or reply", async (t) => {
+  const { f, request } = await claimedTimeout(t);
+  await f.reply(request, { ...changed, lyrics: "secret", path: f.paths.directory, stack: "traceback" });
+  const report = await f.call("sv_status", {
+    operation: "diagnostics", level: "support", traceId: request.traceId,
+  });
+  const [trace] = (report.observability as Json).traces as Json[];
+  assert.deepEqual(trace?.failure, { code: "BRIDGE_TIMEOUT", phase: "ipcClaimed" });
+  assert.equal((report.receipt as Json).outcome, "changed");
+  assert.equal((report.receipt as Json).traceId, request.traceId);
+  assert.doesNotMatch(JSON.stringify(report), /合成|secret|sv-ipc-|private-project|traceback|sessionToken/u);
+  await f.status("B");
+  const moved = await f.call("sv_status", {
+    operation: "diagnostics", level: "support", traceId: request.traceId,
+  });
+  assert.equal(moved.receipt, undefined);
 });
 
 test("late receipts preserve the scope of Retake verification and evidence of incomplete writes", async (t) => {
