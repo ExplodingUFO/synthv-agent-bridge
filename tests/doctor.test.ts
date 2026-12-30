@@ -93,7 +93,7 @@ test("doctor accepts a fresh MCP capability fingerprint", async () => {
     await writeFile(
       path.join(
         ipcDirectory,
-        "synthv-agent-bridge.sidebar.client-status.txt",
+        `synthv-agent-bridge.sidebar.client-${SERVER_VERSION}.txt`,
       ),
       [
         "synthv-agent-bridge-sidebar-client-status-v1",
@@ -205,7 +205,7 @@ test("doctor rejects a fresh MCP process from a different build", async () => {
     await writeFile(
       path.join(
         ipcDirectory,
-        "synthv-agent-bridge.sidebar.client-status.txt",
+        `synthv-agent-bridge.sidebar.client-${SERVER_VERSION}.txt`,
       ),
       [
         "synthv-agent-bridge-sidebar-client-status-v1",

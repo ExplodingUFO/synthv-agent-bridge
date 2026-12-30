@@ -2,6 +2,10 @@
 
 All notable changes will be documented in this file.
 
+## 0.9.1 - Unreleased
+
+- Keep the sidebar and Doctor on the current MCP version when other clients still run an older release. Closing one session leaves the others online. After an upgrade, restart SynthV and reconnect each MCP client.
+
 ## 0.9.0 - Unreleased
 
 - Inspect host, write and offline readiness separately. An explicit reload checks the replacement build and session. Switching saved project paths invalidates old edit contexts.

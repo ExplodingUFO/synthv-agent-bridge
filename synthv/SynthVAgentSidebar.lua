@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local SCRIPT_NAME = "SynthV Agent"
-local SIDEBAR_VERSION = "0.9.0"
+local SIDEBAR_VERSION = "0.9.1"
 local SIDEBAR_BUILD_ID = "__SYNTHV_AGENT_SIDEBAR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
 local POLL_INTERVAL_MS = 500
@@ -55,7 +55,7 @@ local IPC_DIRECTORY = resolveIpcDirectory()
 local PREFIX = joinPath(IPC_DIRECTORY, "synthv-agent-bridge")
 local STATUS_FILE = PREFIX .. ".status.json"
 local RELOAD_FILE = PREFIX .. ".reload"
-local CLIENT_STATUS_FILE = PREFIX .. ".sidebar.client-status.txt"
+local CLIENT_STATUS_FILE = PREFIX .. ".sidebar.client-" .. SIDEBAR_VERSION .. ".txt"
 local RUNTIME_STATUS_FILE = PREFIX .. ".sidebar.runtime-status.txt"
 
 math.randomseed(os.time() + math.floor(os.clock() * 1000000))
@@ -142,7 +142,8 @@ local function freshClientStatus(content, maximumAgeMs)
     if state ~= "running" or not updatedAt then
         return false
     end
-    return math.max(0, os.time() * 1000 - updatedAt) <= maximumAgeMs
+    local ageMs = os.time() * 1000 - updatedAt
+    return ageMs >= -1000 and ageMs <= maximumAgeMs
 end
 
 local lastRuntimeStatusSecond = -1
@@ -253,7 +254,11 @@ local function updateStatus()
 
     local clientStatus = readFile(CLIENT_STATUS_FILE)
     local clientConnected = freshClientStatus(clientStatus, 5000)
-    local clientVersion = lineValue(clientStatus, "version") or "?"
+    local clientVersion = lineValue(clientStatus, "version")
+    local executorBuild = jsonStringValue(bridgeStatus, "executorBuildId")
+    local clientMismatch = clientConnected and (clientVersion ~= SIDEBAR_VERSION
+        or (bridgeFresh and (bridgeVersion ~= clientVersion
+            or (executorBuild and lineValue(clientStatus, "expectedExecutorBuildId") ~= executorBuild))))
     local updatedBridge
     if bridgeConnected then
         updatedBridge = string.format(
@@ -269,12 +274,17 @@ local function updateStatus()
     else
         updatedBridge = text("○ Bridge（B） · 离线", "○ Bridge (B) · offline")
     end
-    local updatedClient = clientConnected
-        and string.format(
+    local updatedClient
+    if clientMismatch then
+        updatedClient = text("! MCP（M） · 构建不符", "! MCP (M) · build mismatch")
+    elseif clientConnected then
+        updatedClient = string.format(
             text("● MCP（M） · v%s", "● MCP (M) · v%s"),
             clientVersion
         )
-        or text("○ MCP（M） · 离线", "○ MCP (M) · offline")
+    else
+        updatedClient = text("○ MCP（M） · 请重连", "○ MCP (M) · reconnect")
+    end
     local updated = updatedBridge .. "\n" .. updatedClient
     if updated ~= lastStatusText then
         bridgeStatusValue:setValue(updatedBridge)
@@ -333,7 +343,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 25,
+        versionNumber = 26,
         minEditorVersion = MIN_EDITOR_VERSION,
         type = "SidePanelSection"
     }

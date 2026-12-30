@@ -14,5 +14,5 @@ Thumbs.db
 .claude/
 output/
 tmp/
-synthv-agent-bridge.sidebar.client-status.txt
+synthv-agent-bridge.sidebar.client-*.txt
 src/generated-build-metadata.ts

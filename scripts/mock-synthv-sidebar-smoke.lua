@@ -37,7 +37,7 @@ end
 
 writeBridgeStatus(now, "session-1")
 writeFile(
-    prefix .. ".sidebar.client-status.txt",
+    prefix .. ".sidebar.client-" .. sidebarVersion .. ".txt",
     table.concat({
         "synthv-agent-bridge-sidebar-client-status-v1",
         "state=running",
@@ -171,6 +171,26 @@ writeBridgeStatus(now + 6000, "session-2")
 scheduledCallback()
 assert(bridgeStatusWidget.value:find("Bridge (B)", 1, true), "restart handshake did not complete")
 assert(restartBridgeWidget.enabled, "restart did not re-enable after the new session")
+
+-- A stale server from another client may write the old global file every second.
+local clientPath = prefix .. ".sidebar.client-" .. sidebarVersion .. ".txt"
+local current = readFile(clientPath)
+for _, version in ipairs({"0.0.1","0.0.2","0.0.1"}) do
+    writeFile(prefix .. ".sidebar.client-status.txt", "state=running\nversion=" .. version ..
+        "\nupdatedAtEpochMs=" .. tostring(fakeNowSeconds * 1000) .. "\n")
+    scheduledCallback()
+    assert(clientStatusWidget.value:find("v" .. sidebarVersion, 1, true), "other version replaced the MCP status")
+end
+writeFile(clientPath, (current:gsub("version=[^\n]+", "version=0.0.1")))
+scheduledCallback()
+assert(clientStatusWidget.value:find("build mismatch",1,true), "invalid client identity appeared online")
+writeFile(clientPath, current)
+fakeNowSeconds = fakeNowSeconds + 3
+scheduledCallback()
+assert(clientStatusWidget.value:find("reconnect",1,true), "an expired client or old version appeared online")
+writeFile(clientPath, (current:gsub("updatedAtEpochMs=%d+", "updatedAtEpochMs=" .. tostring(fakeNowSeconds*1000))))
+scheduledCallback()
+assert(clientStatusWidget.value:find("v" .. sidebarVersion,1,true), "the current client did not recover")
 
 assert(widgetCount == 3, "connection-only side panel created hidden legacy widgets")
 print("Mock SynthV sidebar smoke test passed")

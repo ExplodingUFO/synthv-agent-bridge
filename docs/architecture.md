@@ -49,10 +49,14 @@ The channel contains a single in-flight transaction:
 
 The optional side panel now uses only two status files:
 
-- `synthv-agent-bridge.sidebar.client-status.txt`
+- `synthv-agent-bridge.sidebar.client-<version>.txt`
 - `synthv-agent-bridge.sidebar.runtime-status.txt`
 
-It reads the Bridge heartbeat, shows the Bridge (`B`) and MCP (`M`) connection
+Each MCP version publishes to its own file. Sessions on the same version share
+a running heartbeat. It expires five seconds after the last publisher exits,
+so closing one client leaves its peers online.
+
+The panel reads the Bridge heartbeat, shows the Bridge (`B`) and MCP (`M`) connection
 states, and can write the ordinary `.reload` flag for **Restart Bridge**. It does
 not read project objects or carry instructions, previews, write commands, or
 task history. Review stays in the Agent conversation and writes use

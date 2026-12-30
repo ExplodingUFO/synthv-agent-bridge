@@ -117,7 +117,7 @@ export function loadConfig(
       installFile: `${prefix}.install.json`,
       lockFile: `${prefix}.lock`,
       sessionFile: `${prefix}.session.json`,
-      sidebarClientStatusFile: `${prefix}.sidebar.client-status.txt`,
+      sidebarClientStatusFile: `${prefix}.sidebar.client-${SERVER_VERSION}.txt`,
       sidebarRuntimeStatusFile: `${prefix}.sidebar.runtime-status.txt`,
     },
     timeoutMs,

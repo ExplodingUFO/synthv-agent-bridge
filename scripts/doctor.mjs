@@ -307,7 +307,7 @@ record(
   },
 );
 
-const clientStatus = await readText(`${prefix}.sidebar.client-status.txt`);
+const clientStatus = await readText(`${prefix}.sidebar.client-${expectedVersion}.txt`);
 const clientUpdatedAt = Number(lineValue(clientStatus, "updatedAtEpochMs"));
 const clientRunningAndFresh =
   lineValue(clientStatus, "state") === "running" && fresh(clientUpdatedAt);
@@ -315,7 +315,7 @@ record(
   "mcp-heartbeat",
   clientRunningAndFresh ? "ok" : "warning",
   clientStatus === null
-    ? "MCP sidebar heartbeat is missing; restart or reconnect the MCP host."
+    ? `No MCP v${expectedVersion} heartbeat. Restart or reconnect the MCP host.`
     : `MCP ${lineValue(clientStatus, "version") ?? "?"}, state ${
         lineValue(clientStatus, "state") ?? "unknown"
   }.`,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 
-import { loadConfig } from "../src/config.js";
+import { loadConfig, SERVER_VERSION } from "../src/config.js";
 
 test("loadConfig builds all IPC paths from a shared directory", () => {
   const config = loadConfig(
@@ -23,7 +23,7 @@ test("loadConfig builds all IPC paths from a shared directory", () => {
   assert.equal(config.paths.installFile.endsWith("synthv-agent-bridge.install.json"), true);
   assert.equal(
     config.paths.sidebarClientStatusFile.endsWith(
-      "synthv-agent-bridge.sidebar.client-status.txt",
+      `synthv-agent-bridge.sidebar.client-${SERVER_VERSION}.txt`,
     ),
     true,
   );

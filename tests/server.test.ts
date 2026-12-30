@@ -85,7 +85,7 @@ test("server close is idempotent and stops Sidebar after transport failure", asy
     loadConfig({}, directory).paths.sidebarClientStatusFile,
     "utf8",
   );
-  assert.match(status, /state=stopped/u);
+  assert.match(status, /state=running/u, "closing a server must not mark other sessions offline");
 });
 
 test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {

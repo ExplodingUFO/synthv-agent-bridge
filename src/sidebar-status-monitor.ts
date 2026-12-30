@@ -73,12 +73,13 @@ async function writeTextAtomically(
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await operations.writeFile(temporary, content, "utf8");
-    await removeIfExistsWith(operations, filePath);
+    // Replace in one rename. Unlinking first creates an observable offline gap.
     await retryTransientFileContention(() =>
       operations.rename(temporary, filePath),
     );
-  } finally {
+  } catch (error) {
     await removeIfExistsWith(operations, temporary).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -143,9 +144,10 @@ export class SidebarStatusMonitor {
   private pollTimer: NodeJS.Timeout | null = null;
   private pollInFlight: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
-  private lastHeartbeatAt = 0;
-  private lastError: { readonly code: string; readonly message: string } | null =
-    null;
+  private lastError: {
+    readonly code: string;
+    readonly message: string;
+  } | null = null;
 
   public constructor(private readonly config: BridgeConfig) {}
 
@@ -165,10 +167,7 @@ export class SidebarStatusMonitor {
           this.pollInFlight = null;
         });
     };
-    this.pollTimer = setInterval(
-      runPoll,
-      Math.max(100, this.config.pollIntervalMs),
-    );
+    this.pollTimer = setInterval(runPoll, 1000);
     this.pollTimer.unref();
     runPoll();
   }
@@ -181,18 +180,16 @@ export class SidebarStatusMonitor {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    this.stopPromise = (async () => {
-      await this.pollInFlight?.catch(() => undefined);
-      await this.writeClientStatus("stopped").catch(() => undefined);
-    })();
+    // Peers on this version share the heartbeat. Only expiry can establish
+    // that the last publisher has gone away.
+    this.stopPromise =
+      this.pollInFlight?.catch(() => undefined) ?? Promise.resolve();
     return this.stopPromise;
   }
 
   public async pollOnce(): Promise<void> {
-    if (Date.now() - this.lastHeartbeatAt < 1000) {
-      return;
-    }
-    await this.writeClientStatus("running");
+    if (this.stopPromise !== null) return;
+    await this.writeClientStatus();
   }
 
   public async getStatus(): Promise<Record<string, unknown>> {
@@ -234,7 +231,7 @@ export class SidebarStatusMonitor {
       return {
         state: "stale",
         ...(buildId === undefined ? {} : { buildId }),
-      ...(version ? { version } : {}),
+        ...(version ? { version } : {}),
         ageMs,
       };
     }
@@ -246,11 +243,11 @@ export class SidebarStatusMonitor {
     };
   }
 
-  private async writeClientStatus(state: "running" | "stopped"): Promise<void> {
+  private async writeClientStatus(): Promise<void> {
     const now = Date.now();
     const lines = [
       "synthv-agent-bridge-sidebar-client-status-v1",
-      `state=${state}`,
+      "state=running",
       `version=${SERVER_VERSION}`,
       `protocolVersion=${PROTOCOL_VERSION}`,
       `expectedExecutorBuildId=${EXECUTOR_BUILD_ID}`,
@@ -265,6 +262,5 @@ export class SidebarStatusMonitor {
       this.config.paths.sidebarClientStatusFile,
       lines.join("\n"),
     );
-    this.lastHeartbeatAt = now;
   }
 }
