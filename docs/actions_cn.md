@@ -298,3 +298,12 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 3. 规划时在 `variables` 点名 `noteIndex`、`phonemeIndex`、`symbol`，为 `leftOffset` 给出 `deltaMs` 或为 `strength` 给出 `delta`。完整原值是恢复的依据。多变量数值搜索用 `plan_vocal_iteration` 的 `variables`、`constraints`、`trialBudget` 和 `holdoutRanges`，按 `nextValues` 测量并回传，先重复基准估计波动。
 4. 在另存的试验工程分析完整干声，用 `get_phrase_context` 重新读取 `writeIntent`。给试唱命令传顶层 `contextId`、`preview`，参数传 `planId`、`candidateIndex`、`projectFile`、`originalProjectFile`、`isolatedProjectConfirmed: true`、`outputDirectory`、`suffix` 和授权。每次非基准试唱使用两次渲染和两条独立撤销记录。仅当 `restored` 为真才继续。手改或回执不明时先核对现场。按 `traceId` 在同一服务的 `sv_status` 查询最近 100 次本地输出回执。
 5. 短于 400 ms 的听测片段用外层 `phrase` 计算整句增益。索引含估算真峰和播放建议。试听决定后重新读取目标和原值，仅将选中的 `noteEdits` 交给 `apply_group_tuning` 预览和提交。歌手身份与听感由用户确认。
+
+### 本地歌声对齐和音色保护
+
+`analyze_sung_diction` 可按需使用 [HubertFA](https://github.com/wolfgitpr/HubertFA) v5。将可信模型的 `model.onnx`、`config.json`、`vocab.json`、`VERSION` 放在同一目录，在该目录运行 `npm install --ignore-scripts --no-audit --prefix . onnxruntime-node@1.31.1`。启动 MCP 时把 `SYNTHV_AGENT_ALIGNMENT_HOME` 设为该目录的绝对路径。服务只在收到对齐请求时加载本机 CPU 模型，默认声学分析无需安装模型。模型和运行库由使用者管理。
+
+- [普通话三段式模型](https://github.com/Isogelun/Singing-Synthesis/releases/tag/20251124) 可传 `"forcedAlignment":{"language":"zh","aliases":{"ng":"_ng","-n":"_n","aa":"A","iz":"i0"}}`。按模型词表补齐映射，一个原音素可映射为多个标签。立体声需指定从 1 开始的 `channel`。每段含邻字和留白共 0.25–15 秒。
+- `alignedPhones` 按原音符起点计时。查看 `onsetMs`、原文件采样帧 `onsetFileFrame`、路径支持区间 `onsetRangeMs` 和弃权原因 `reason`。模型路径区间未经人工标注校准。试唱后用 `phoneReview` 比较目标音素，另看 `measured` 中的声学证据。
+- 给 `compare_vocal_performance` 传 `expression: true`，查看 `expression.metrics`、`coverage` 和局部复听证据。自动调音目标可直接使用 `exprPitchShapeMaeCents`、`exprDynamicsShapeMaeDb`、`exprSlideSpeedDeltaCentsPerSecond`、`exprVibratoRateDeltaHz` 等指标。声明 `transposeSemitones` 后，迭代用可信帧的移调残差，原始统计仍保留。
+- `timbreBaseline` 指向目标歌手自己的原始干声，需提供相同时间窗和 `expectedFileFingerprint`。静默调音计划可设置 `timbreGuard`，用 `maxDistanceDb`、`maxP90Db` 和 `minCoverage` 指定整体与局部频谱漂移上限及最低覆盖比例。循环以第一次渲染为基准，超限时停止探索，重新应用早先候选后再次渲染核验。音色距离反映频谱包络变化，声库身份和主观听感仍需复核。

@@ -8,7 +8,8 @@ import { BridgeError } from "../errors.js";
 import { runRenderReadback } from "../ipc/request-context.js";
 import type { FileIpcClient } from "../ipc/file-ipc-client.js";
 import type { JsonRecord } from "../records.js";
-import { measureSection, readSection } from "./analysis.js";
+import { alignSection, measureSection, readSection } from "./analysis.js";
+import { compareTimbre, profileTimbre } from "../audio/timbre.js";
 import {
   digest,
   ensure,
@@ -88,6 +89,67 @@ function verifyCandidate(
     "A locked field or requested phoneme differs on readback.",
     "LOCKED_FIELD_CHANGED",
   );
+}
+
+async function comparePhones(
+  state: DictionPlan["state"],
+  candidate: DictionPlan["candidates"][number],
+  test: Awaited<ReturnType<typeof readSection>>,
+  unchanged: boolean,
+  measured: ReturnType<typeof measureSection>,
+) {
+  const original = state.aligned;
+  if (!original) return;
+  try {
+    const current = unchanged
+      ? original
+      : await alignSection(state.phrase, test, state.input, measured);
+    if (
+      !current ||
+      current.summary.modelFingerprint !== original.summary.modelFingerprint ||
+      current.summary.vocabularyFingerprint !==
+        original.summary.vocabularyFingerprint
+    )
+      return { status: "modelChanged", changes: [] };
+    const changes = original.words.flatMap((word, w) =>
+      word.phones.flatMap((phone, i) => {
+        if (
+          !candidate.changes.some(
+            (c) =>
+              c.noteIndex === word.noteIndex &&
+              c.phonemeIndex === phone.phonemeIndex,
+          )
+        )
+          return [];
+        const next = current.words[w]?.phones[i];
+        const delta =
+          phone.onsetMs !== null &&
+          next?.onsetMs != null &&
+          next.modelPhone === phone.modelPhone
+            ? next.onsetMs - phone.onsetMs
+            : null;
+        return [
+          {
+            noteIndex: word.noteIndex,
+            phonemeIndex: phone.phonemeIndex,
+            modelPhone: phone.modelPhone,
+            onsetDeltaMs: delta,
+            baselineRangeMs: phone.onsetRangeMs,
+            candidateRangeMs: next?.onsetRangeMs ?? null,
+          },
+        ];
+      }),
+    );
+    return { status: "review", changes };
+  } catch (error) {
+    // Restoration has already been verified. Preserve the receipt and files
+    // when optional model inference fails after a successful audition.
+    return {
+      status: "unavailable",
+      cause: error instanceof BridgeError ? error.code : "ALIGNMENT_UNRESOLVED",
+      changes: [],
+    };
+  }
 }
 
 function differences(
@@ -375,7 +437,22 @@ export async function runTrial(
     const a = shape(base),
       b = unchanged ? a : shape(test);
     const before = measureSection(phrase, base, input),
-      after = measureSection(phrase, test, input);
+      after = unchanged ? before : measureSection(phrase, test, input);
+    const profile = (section: typeof base, measures: typeof before) =>
+      profileTimbre(
+        section.wave.pcm,
+        section.wave.sampleRate,
+        measures.pitches,
+        measures.settings.pitchHopMs,
+      );
+    const originalProfile = profile(base, before);
+    const phoneReview = await comparePhones(
+      state,
+      candidate,
+      test,
+      unchanged,
+      after,
+    );
     return {
       ...common,
       restored,
@@ -386,7 +463,12 @@ export async function runTrial(
       acousticResult: unchanged ? "noAudibleEvidence" : "reviewListeningTest",
       deltas: differences(before, after, scope),
       diagnostics: after.diagnostics,
+      ...(phoneReview ? { phoneReview } : {}),
       timbreReview: {
+        ...compareTimbre(
+          originalProfile,
+          unchanged ? originalProfile : profile(test, after),
+        ),
         bandEdgesHz: a.bandEdgesHz,
         levelNormalizedBandDeltaDb: b.relative.map((value, i) => {
           const old = a.relative[i];

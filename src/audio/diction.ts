@@ -560,6 +560,7 @@ export function measureDiction(
   const nasal = located.filter((here) => here.prior.nasal).length;
   return {
     items: ordered,
+    pitches: features.pitches,
     diagnostics,
     analysis: {
       source: "pcm",

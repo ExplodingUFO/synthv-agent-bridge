@@ -322,6 +322,12 @@ export function registerV3Facade(
               via: "bridge",
               basis: "diction-1 WAV estimates with uncertainty",
             },
+            forcedAlignment: {
+              via: process.env.SYNTHV_AGENT_ALIGNMENT_HOME
+                ? "configured"
+                : "unconfigured",
+              basis: "Optional HFA v5 CPU backend, verified on demand",
+            },
             activeRetake: {
               via: "unknown",
               basis: "take counts and tracked IDs only",

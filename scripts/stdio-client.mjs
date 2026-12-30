@@ -17,6 +17,9 @@ export function validationEnvironment(env, traceEnabled) {
   if (env.SYNTHV_AGENT_BRIDGE_POLICY !== undefined) {
     result.SYNTHV_AGENT_BRIDGE_POLICY = env.SYNTHV_AGENT_BRIDGE_POLICY;
   }
+  if (env.SYNTHV_AGENT_ALIGNMENT_HOME) {
+    result.SYNTHV_AGENT_ALIGNMENT_HOME = env.SYNTHV_AGENT_ALIGNMENT_HOME;
+  }
   const trace = traceEnabled === undefined ? env.SYNTHV_AGENT_TRACE_ENABLED : traceEnabled ? "1" : "0";
   if (trace !== undefined) result.SYNTHV_AGENT_TRACE_ENABLED = trace;
   return result;
