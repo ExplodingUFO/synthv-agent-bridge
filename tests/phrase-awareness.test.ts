@@ -528,9 +528,11 @@ for i=1,3 do
     group:addNote(n)
 end
 local curve=group:getParameter("loudness")
-curve:add(0,-3)
+-- Sample both anchors at +/- 1/3 and make the host quantize stored values.
+automationQuantizeFloat32 = true
+curve:add(0,-1)
 curve:add(1.5*SV.QUARTER,0)
-curve:add(3*SV.QUARTER,3)
+curve:add(3*SV.QUARTER,1)
 `);
   const where = { trackIndex: 1, groupIndex: 1 };
   const quarter = 705600000;
@@ -573,8 +575,8 @@ curve:add(3*SV.QUARTER,3)
     state.notes[1].detune = detune;
     state.notes[1].attributes.phonemes[0].strength = strength;
     state.points = [
-      baseline.points[0], { position: quarter, value: -1 },
-      { position: 1.5 * quarter, value }, { position: 2 * quarter, value: 1 },
+      baseline.points[0], { position: quarter, value: Math.fround(-1 / 3) },
+      { position: 1.5 * quarter, value }, { position: 2 * quarter, value: Math.fround(1 / 3) },
       baseline.points[2],
     ];
     return state;

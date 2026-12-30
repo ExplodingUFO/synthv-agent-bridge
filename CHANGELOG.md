@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.8.2
+
+- Preserve fractional host values through Lua JSON encoding. Trial readback now recognizes float32 loudness anchors without relaxing checks on neighboring points.
+
 ### 0.8.1
 
 - Set `SYNTHV_AGENT_NO_RELOAD=1` during a managed install to update files while leaving the active editor session running. Restart the Bridge and reconnect the MCP client when ready.

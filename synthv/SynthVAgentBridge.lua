@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.8.1"
+local BRIDGE_VERSION = "0.8.2"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -102,7 +102,13 @@ local function encodeValue(value, stack)
         if value ~= value or value == math.huge or value == -math.huge then
             error("Cannot encode a non-finite number as JSON")
         end
-        return tostring(value)
+        -- Lua may shorten a float to 14 significant digits. Preserve short
+        -- encodings when exact, otherwise round-trip the full host number.
+        local encoded = tostring(value)
+        if tonumber(encoded) ~= value then
+            return string.format("%.17g", value)
+        end
+        return encoded
     elseif valueType == "string" then
         return '"' .. escapeString(value) .. '"'
     elseif valueType ~= "table" then
@@ -13218,7 +13224,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 17,
+        versionNumber = 18,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end
