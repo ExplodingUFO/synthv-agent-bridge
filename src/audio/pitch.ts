@@ -1,6 +1,8 @@
 import { pitchDefaults, pitchLimits } from "./voice-types.js";
 import type { VocalFrame, PitchOptions } from "./voice-types.js";
 
+const semitoneRatio = 2 ** (1 / 12);
+
 // A symmetric windowed sinc keeps the decimated samples aligned to the input.
 // Evaluate only the samples we keep, so work stays linear in the input length.
 function decimate(input: Float64Array, stride: number): Float64Array {
@@ -189,6 +191,7 @@ export function trackVocalPitch(
         : 10 * Math.log10(power / ((end - start) * pcm.length));
     let f0Hz: number | null = null;
     let confidence = 0;
+    let stereoPitchConflict = false;
     if (end - start >= sampleRate * 0.01 && power > 0) {
       // Analyze separately to avoid destructive interference in stereo.
       for (const signal of signals) {
@@ -201,15 +204,28 @@ export function trackVocalPitch(
           floorPower,
           minConfidence,
         );
-        if (!result || result.confidence <= confidence) continue;
+        if (!result) continue;
         const hz = rate / result.lag;
         // Allow for interpolation error at an inclusive search boundary.
         if (hz < minHz * 0.995 || hz > maxHz * 1.005) continue;
-        f0Hz = Math.max(minHz, Math.min(maxHz, hz));
+        const pitch = Math.max(minHz, Math.min(maxHz, hz));
+        // Compare both credible estimates before the legacy winner/tie break.
+        // A relaxed tracking threshold must not make a weak channel decisive.
+        if (
+          f0Hz !== null &&
+          Math.min(confidence, result.confidence) >=
+            pitchDefaults.minConfidence &&
+          Math.max(f0Hz, pitch) > Math.min(f0Hz, pitch) * semitoneRatio
+        )
+          stereoPitchConflict = true;
+        if (result.confidence <= confidence) continue;
+        f0Hz = pitch;
         confidence = result.confidence;
       }
     }
-    frames.push({ timeSeconds, f0Hz, confidence, rmsDbfs });
+    const frame: VocalFrame = { timeSeconds, f0Hz, confidence, rmsDbfs };
+    if (stereoPitchConflict) frame.stereoPitchConflict = true;
+    frames.push(frame);
   }
   return frames;
 }

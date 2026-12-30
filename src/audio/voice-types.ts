@@ -4,6 +4,8 @@ export interface VocalFrame {
   f0Hz: number | null;
   confidence: number;
   rmsDbfs: number | null;
+  /** Both channels have credible F0s more than a semitone apart. */
+  stereoPitchConflict?: true;
 }
 
 export const pitchDefaults = {

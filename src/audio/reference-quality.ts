@@ -197,6 +197,7 @@ type Rejection =
   | "repeated"
   | "lowConfidence"
   | "elasticBoundary"
+  | "stereoPitchConflict"
   | "octaveAmbiguous"
   | "largeResidual";
 
@@ -213,16 +214,34 @@ function rejection(
   match: Match,
   confidence: number,
   blocked: boolean,
+  stereoPitchConflict: boolean,
   residual: number | null,
 ): Rejection | null {
   if (residual === null) return "unvoiced";
   if (!match.usedForMetrics) return "repeated";
   if (!(confidence >= limits.minConfidence)) return "lowConfidence";
   if (blocked) return "elasticBoundary";
+  if (stereoPitchConflict) return "stereoPitchConflict";
   if (nearOctave(residual)) return "octaveAmbiguous";
   if (Math.abs(residual) > limits.maxResidualCents + epsilon)
     return "largeResidual";
   return null;
+}
+
+// Count runs on each original track. Elastic repeats cannot turn a single
+// disagreement into sustained evidence, nor can a lag hide a conflicting run.
+function sustainedConflicts(frames: readonly VocalFrame[]) {
+  let mask: Uint8Array | undefined;
+  let start = 0;
+  for (let i = 0; i <= frames.length; i++) {
+    if (frames[i]?.stereoPitchConflict) continue;
+    if (i - start >= minimumPairs) {
+      mask ??= new Uint8Array(frames.length);
+      mask.fill(1, start, i);
+    }
+    start = i + 1;
+  }
+  return mask;
 }
 
 function screenPairs(
@@ -232,11 +251,15 @@ function screenPairs(
   blocked: Uint8Array | undefined,
   expectedCents: number,
 ) {
-  const discarded: Record<Rejection, number> = {
+  const referenceConflicts = sustainedConflicts(reference);
+  const candidateConflicts = sustainedConflicts(candidate);
+  const stereoPitchConflict = !!(referenceConflicts || candidateConflicts);
+  const discarded = {
     unvoiced: 0,
     repeated: 0,
     lowConfidence: 0,
     elasticBoundary: 0,
+    ...(stereoPitchConflict ? { stereoPitchConflict: 0 } : {}),
     octaveAmbiguous: 0,
     largeResidual: 0,
   };
@@ -260,7 +283,13 @@ function screenPairs(
     const confidence = Math.min(a.confidence, b.confidence);
     const raw = match.pitchDeltaCents;
     const residual = raw === null ? null : raw - expectedCents;
-    const reason = rejection(match, confidence, !!blocked?.[index], residual);
+    const reason = rejection(
+      match,
+      confidence,
+      !!blocked?.[index],
+      !!(referenceConflicts?.[i] || candidateConflicts?.[j]),
+      residual,
+    );
     if (match.levelDeltaDb !== null && i > lastI && j > lastJ) {
       lastI = i;
       lastJ = j;
@@ -291,7 +320,7 @@ function screenPairs(
       previousReference = previousCandidate = null;
     }
     if (reason) {
-      discarded[reason]++;
+      discarded[reason] = (discarded[reason] ?? 0) + 1;
       if (reason === "octaveAmbiguous") octaveDirection += Math.sign(residual!);
       if (region?.reason !== reason) {
         region = {
@@ -328,6 +357,7 @@ function screenPairs(
     residuals,
     trusted,
     discarded,
+    stereoPitchConflict,
     levelPairs,
     nearOctavePairs,
     octaveDirection,
@@ -381,6 +411,7 @@ export function comparePerformancesWithQuality(
     residuals,
     trusted,
     discarded,
+    stereoPitchConflict,
     levelPairs,
     nearOctavePairs,
     octaveDirection,
@@ -394,7 +425,10 @@ export function comparePerformancesWithQuality(
     referenceKind === "layered" ||
     (switches >= 2 && !lagSuggestsDisplacement && !needsReview);
   const supported =
-    pitchPairs - discarded.lowConfidence - discarded.elasticBoundary;
+    pitchPairs -
+    discarded.lowConfidence -
+    discarded.elasticBoundary -
+    (discarded.stereoPitchConflict ?? 0);
   const enough = supported >= minimumPairs;
   const voiced = Math.max(referenceVoicedFrames, candidateVoicedFrames);
   const weakPairing = !enough || supported < voiced * limits.minVoicedCoverage;
@@ -404,7 +438,8 @@ export function comparePerformancesWithQuality(
     !needsReview &&
     Math.abs(octaveDirection) === pitchPairs;
   let voiceReliability = "consistent";
-  if (layered) voiceReliability = "possibleLayering";
+  if (stereoPitchConflict) voiceReliability = "stereoPitchConflict";
+  else if (layered) voiceReliability = "possibleLayering";
   else if (referenceKind === "reverberant") voiceReliability = "reverberant";
   else if (octaveMismatch) voiceReliability = "octaveMismatchCandidate";
   else if (discarded.octaveAmbiguous) voiceReliability = "octaveAmbiguous";
@@ -415,6 +450,7 @@ export function comparePerformancesWithQuality(
   // Keep uncertain voice identity separate from an isolated pitch mismatch.
   // In particular, a clean solo in another key may still support relative levels.
   const uncertain =
+    stereoPitchConflict ||
     layered ||
     referenceKind === "reverberant" ||
     voiceReliability === "octaveAmbiguous" ||
@@ -435,6 +471,10 @@ export function comparePerformancesWithQuality(
     dynamics: usability(hasLevels, uncertain),
   };
   const explanations: string[] = [];
+  if (stereoPitchConflict)
+    explanations.push(
+      "The stereo channels sustain different credible pitches. Stop automatic pitch optimization and check which voice to use.",
+    );
   if (layered)
     explanations.push(
       "Layering was declared or the reference switches registers against a stable candidate. A single F0 cannot isolate the lead.",
@@ -469,7 +509,7 @@ export function comparePerformancesWithQuality(
     explanations.push(
       "Check alignment against attacks and adjacent phrases before using this path.",
     );
-  if (!landmarks)
+  if (!landmarks && !stereoPitchConflict)
     explanations.push(
       "No shared timing landmarks are established. A stable tone can still support pitch and level comparisons.",
     );
