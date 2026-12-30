@@ -1,10 +1,10 @@
 {
   "name": "synthv-agent-bridge",
   "version": "0.5.0",
-  "description": "A reliable MCP bridge for controlling Synthesizer V Studio through its scripting API.",
+  "description": "Local MCP tools for editing, rendering and analyzing vocals in Synthesizer V Studio 2 Pro.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/SynthVCopilot/synthv-agent-bridge.git"
+    "url": "https://github.com/ExplodingUFO/synthv-agent-bridge.git"
   },
   "private": true,
   "type": "module",
