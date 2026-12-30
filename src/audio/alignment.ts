@@ -3,7 +3,7 @@ import type { VocalFrame, AlignmentOptions } from "./voice-types.js";
 
 type Pair = [reference: number, candidate: number];
 type Feature = { pitch: number | null; db: number | null };
-const minimumPairs = 3;
+export const minimumPairs = 3;
 
 function median(values: readonly number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
@@ -29,6 +29,7 @@ function features(frames: readonly VocalFrame[]) {
   }));
   const first = raw.findIndex((f) => f.pitch !== null);
   return {
+    frames,
     raw,
     centered,
     count: voiced.length,
@@ -170,6 +171,14 @@ function rmse(values: number[]): number | null {
     : Math.sqrt(values.reduce((sum, v) => sum + v * v, 0) / values.length);
 }
 
+export function pitchStatistics(deltas: number[]) {
+  return {
+    pitchOffsetCents: deltas.length >= minimumPairs ? median(deltas) : null,
+    pitchMaeCents: mae(deltas),
+    pitchRmseCents: rmse(deltas),
+  };
+}
+
 /**
  * Signed differences are candidate minus reference. Timing metrics describe
  * the selected path (zero by construction on the timeline). The first voiced
@@ -184,9 +193,35 @@ export function comparePerformances(
   summary: Record<string, unknown>;
   matches: Record<string, number | null>[];
 } {
+  const { summary, matches } = comparePath(
+    features(reference),
+    features(candidate),
+    options,
+  );
+  return { summary, matches };
+}
+
+/** Share feature extraction across paths. Frame indices stay internal. */
+export function prepareAlignments(
+  reference: readonly VocalFrame[],
+  candidate: readonly VocalFrame[],
+  { maxShiftSeconds, hopMs }: AlignmentOptions,
+) {
   const a = features(reference),
     b = features(candidate);
-  const { alignment, maxShiftSeconds, hopMs } = options;
+  return (alignment: AlignmentOptions["alignment"]) =>
+    comparePath(a, b, { alignment, maxShiftSeconds, hopMs });
+}
+
+export type AlignmentResult = ReturnType<typeof comparePath>;
+
+function comparePath(
+  a: ReturnType<typeof features>,
+  b: ReturnType<typeof features>,
+  { alignment, maxShiftSeconds, hopMs }: AlignmentOptions,
+) {
+  const reference = a.frames,
+    candidate = b.frames;
   const radius = Math.floor((maxShiftSeconds * 1000) / hopMs);
   const lag =
     alignment === "lag" ? bestLag(a.centered, b.centered, radius) : null;
@@ -248,9 +283,11 @@ export function comparePerformances(
     };
   });
   const count = deltas.length;
-  const offset = count >= minimumPairs ? median(deltas) : null;
+  const pitch = pitchStatistics(deltas);
+  const offset = pitch.pitchOffsetCents;
   const centered = offset === null ? [] : deltas.map((v) => v - offset);
   return {
+    pairs,
     summary: {
       alignment,
       matchCount: matches.length,
@@ -264,9 +301,7 @@ export function comparePerformances(
         Math.max(a.count, b.count) >= minimumPairs
           ? (2 * count) / (a.count + b.count)
           : null,
-      pitchOffsetCents: offset,
-      pitchMaeCents: mae(deltas),
-      pitchRmseCents: rmse(deltas),
+      ...pitch,
       centeredPitchMaeCents: mae(centered),
       centeredPitchRmseCents: rmse(centered),
       pitchCorrelation: correlation(x, y),

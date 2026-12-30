@@ -112,9 +112,15 @@ On Windows use `.\runtime\node.exe`. Add `--restore` to the second command to re
 
 </details>
 
+## Compare the actual performance
+
+Select a phrase and provide a lead WAV and an optional reference. Try “Check the transition into the next syllable. Keep the voice settings and give me two loudness-matched clips.”
+
+The Bridge maps notes to WAV frames, estimates voicing, frication and releases, and checks pitch, rhythm, diction and dynamics independently. Ambiguous octaves go to review. In an isolated project, audition one phoneme change at a time or test several together. Each trial verifies restoration before you choose what to keep. [Diction and listening](docs/actions.md#diction-and-listening)
+
 ## MCP interface
 
-Six tools expose 74 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.
+Six tools expose 80 catalog entries over protocol v3. Use `sv_describe` to discover each action's inputs and availability.
 
 | Tool | Purpose |
 | --- | --- |

@@ -6,6 +6,7 @@ import {
   budgetSchema,
 } from "../actions/iteration.js";
 import { audioWindow, clipSource } from "../actions/audio-contract.js";
+import { matchScopes, referenceKinds } from "../audio/voice-types.js";
 import { pitch } from "../actions/vocal-analysis.js";
 import { BridgeError } from "../errors.js";
 
@@ -35,6 +36,8 @@ export const loopSchema = z
     ...audioWindow,
     projectFile: absolute,
     reference: clipSource,
+    referenceKind: z.enum(referenceKinds).default("unknown"),
+    matchScope: z.enum(matchScopes).default("unknown"),
     outputDirectory: absolute,
     suffix: z.string().min(1),
     driver: z.enum(["auto", "native", "desktop"]).default("auto"),

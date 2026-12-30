@@ -54,6 +54,7 @@ export class SessionAccess {
   private readonly expiresAt?: number;
   private readonly boundTargets = new Map<string, string>();
   private remaining: number | undefined;
+  private readonly reservations = new Map<symbol, number>();
   private readonly canWrite: boolean;
   readonly signal: AbortSignal;
 
@@ -105,13 +106,39 @@ export class SessionAccess {
     if (this.policy) this.stopWrites();
   }
 
-  get writesAllowed() {
+  private get active() {
     return (
       this.canWrite &&
       !this.signal.aborted &&
-      this.remaining !== 0 &&
       (this.expiresAt === undefined || Date.now() < this.expiresAt)
     );
+  }
+
+  get writesAllowed() {
+    return this.active && this.remaining !== 0;
+  }
+
+  /** Reserve the complete audition before its first side effect. A reservation
+   * never overrides a stop, expiry, action restriction or target guard. */
+  reserveWrites(count: number) {
+    if (
+      !this.active ||
+      !Number.isSafeInteger(count) ||
+      count < 1 ||
+      (this.remaining !== undefined && count > this.remaining)
+    )
+      denied("Insufficient budget for the audition and its recovery.");
+    if (this.remaining !== undefined) this.remaining -= count;
+    const token = Symbol();
+    this.reservations.set(token, count);
+    return {
+      token,
+      release: () => {
+        const unused = this.reservations.get(token) ?? 0;
+        this.reservations.delete(token);
+        if (this.remaining !== undefined) this.remaining += unused;
+      },
+    };
   }
 
   describe() {
@@ -164,13 +191,18 @@ export class SessionAccess {
     args: Args,
     context: V3ContextEntry | undefined,
     execute: () => Promise<T>,
+    reservation?: symbol,
   ): Promise<T> {
     this.check(action);
-    if (!this.writesAllowed)
+    const available = reservation
+      ? (this.reservations.get(reservation) ?? 0)
+      : this.remaining;
+    if (!this.active || available === 0)
       denied("Writes have stopped, expired or reached the local budget.");
     this.checkTarget(action, args, context);
     // Reserve synchronously so concurrent callers cannot spend the same slot.
-    if (this.remaining !== undefined) this.remaining--;
+    if (reservation) this.reservations.set(reservation, available! - 1);
+    else if (this.remaining !== undefined) this.remaining--;
     let spent = true;
     try {
       const result = await execute();

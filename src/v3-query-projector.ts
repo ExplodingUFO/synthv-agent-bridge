@@ -81,6 +81,10 @@ const QUERY_PROJECTION_POLICIES: Readonly<
     "candidate",
   ]),
   analyze_correlations: queryPolicy("explicitBounded", ["series"]),
+  resolve_vocal_timeline: queryPolicy("explicitBounded"),
+  analyze_sung_diction: queryPolicy("explicitBounded"),
+  plan_diction_trial: queryPolicy("explicitBounded"),
+  compare_vocal_layers: queryPolicy("explicitBounded"),
   plan_vocal_iteration: queryPolicy("explicitBounded", ["trials"]),
   analyze_parameter_sensitivity: queryPolicy("explicitBounded", ["experiment"]),
   inspect_score_file: queryPolicy("explicitBounded", [

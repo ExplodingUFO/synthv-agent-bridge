@@ -83,7 +83,17 @@ async function session(t: TestContext, policy?: object) {
   };
   const query = (action: string, args: object, code?: string) =>
     call("sv_query", args, false, code, action);
-  return { filePath, root, wav, call, settings, dirs, stopWrites, query };
+  return {
+    filePath,
+    root,
+    wav,
+    call,
+    settings,
+    dirs,
+    stopWrites,
+    query,
+    client,
+  };
 }
 
 test("stopWrites blocks local exports and leaves analysis and preview available", async (t) => {
@@ -380,5 +390,103 @@ test("cached pitch features are bounded to one reference and require a fresh fil
   await assert.rejects(
     analyzeVocalClip(pinned, { ...pitch, hopMs: 10 }, cache),
     { code: "AUDIO_FILE_CHANGED" },
+  );
+});
+
+test("local exports have per-server receipts without input paths or duplicate file writes", async (t) => {
+  const { client, filePath, call, query, settings, dirs } = await session(t);
+  const source = await query("analyze_audio_window", { filePath, ...settings });
+  const result = await call("sv_command", {
+    ...settings,
+    sources: [{ filePath, expectedFileFingerprint: source.fileFingerprint }],
+  });
+  const r = await client.callTool({
+    name: "sv_status",
+    arguments: { operation: "receipt", traceId: result.traceId },
+  });
+  const receipt = JSON.parse(
+    (r.content as { text: string }[])[0]!.text,
+  ).receipt;
+  assert.equal(receipt.state, "completed");
+  assert.equal(receipt.outputFolder, result.outputFolder);
+  assert.equal(
+    receipt.files[0].fileFingerprint,
+    result.files[0].fileFingerprint,
+  );
+  assert.ok(!JSON.stringify(receipt).includes(filePath));
+  assert.deepEqual(await dirs(), [result.outputFolder]);
+});
+
+test("offline articulation follows integer trim, rejects double origins and protects identity across pages", async (t) => {
+  const { filePath, query, settings, wav } = await session(t);
+  const notes = [1, 2, 3].map((i) => ({
+    noteIndex: i,
+    lyrics: "a",
+    phones: ["a"],
+    onset: 200 * i,
+    duration: 200,
+    phonemeAttributes: [{ strength: 0 }],
+  }));
+  const score = {
+    notes,
+    blicksPerQuarter: 1000,
+    tempos: [{ position: 0, bpm: 60 }],
+  };
+  const args = {
+    score,
+    noteIndices: [2],
+    pvZeroProjectSeconds: 0.5,
+    rightsConfirmed: true,
+  };
+  const source = { filePath, trimFrames: 800 };
+  const timeline = await query("resolve_vocal_timeline", { ...args, source });
+  assert.equal(timeline.items[1].start.fileFrame, 2400);
+  assert.ok(timeline.items[1].start.pvSeconds < 0);
+  await query(
+    "resolve_vocal_timeline",
+    { ...args, source: { ...source, fileStartSeconds: 0.1 } },
+    "TIMELINE_UNRESOLVED",
+  );
+  const input = { ...args, lead: source, measure: ["release"], limit: 1 };
+  const a = await query("analyze_sung_diction", input);
+  assert.equal(a.page.nextOffset, 1);
+  assert.equal(a.items[0].inSelection, false);
+  assert.ok(!("vowelOnsetMs" in a.items[0].measured));
+  const plan = await query("plan_diction_trial", {
+    analysisId: a.analysisId,
+    goal: "test",
+    writeScope: [2],
+    variables: [
+      {
+        noteIndex: 2,
+        phonemeIndex: 1,
+        symbol: "a",
+        field: "strength",
+        delta: 0.1,
+      },
+    ],
+  });
+  assert.equal(plan.mode, "offline");
+  assert.equal(plan.autoCommit, false);
+  await query(
+    "analyze_sung_diction",
+    { ...input, offset: 1 },
+    "SOURCE_MISMATCH",
+  );
+  const page = {
+    ...input,
+    offset: 1,
+    lead: { ...source, expectedFileFingerprint: a.source.sourceFingerprint },
+  };
+  const b = await query("analyze_sung_diction", page);
+  assert.equal(b.revision, a.revision);
+  assert.equal(b.items[0].inSelection, true);
+  wav[48] = 1;
+  await writeFile(filePath, wav);
+  await query("analyze_sung_diction", page, "AUDIO_FILE_CHANGED");
+  await query(
+    "analyze_sung_diction",
+    { ...input, rightsConfirmed: !settings.rightsConfirmed },
+    "INVALID_ARGUMENT",
   );
 });

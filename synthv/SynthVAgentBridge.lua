@@ -11522,6 +11522,27 @@ function handlers.apply_group_tuning(payload)
             }
         end,
         guard = function(state)
+            -- A saved copy can share all Group and note guards with the original.
+            -- Only omission opts out. An explicit JSON null must fail validation.
+            if payload.expectedProjectFile ~= nil then
+                local expected = requireString(payload.expectedProjectFile, "expectedProjectFile", false)
+                local active = safeCall(function()
+                    return state.project:getFileName()
+                end, nil)
+                if active ~= expected then
+                    raiseBridgeError(
+                        "SYNTHV_SESSION_CHANGED",
+                        "The active project could not be verified. Read the target again before writing.",
+                        { requiredAction = "read_target_again", undoRequired = false }
+                    )
+                end
+                local status = safeCall(function()
+                    return SV:getPlayback():getStatus()
+                end, nil)
+                if status ~= "stopped" then
+                    raiseBridgeError("TRANSPORT_NOT_STOPPED", "Stopped playback is required for this tuning request.")
+                end
+            end
             validateCurrentEditorGroupGuard(
                 payload,
                 state.reference,

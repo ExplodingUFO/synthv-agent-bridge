@@ -9,7 +9,7 @@ const MAX_FRAMES = 2_000_000;
 const MAX_SECONDS = 30;
 const MAX_CHUNKS = 4096;
 
-interface WaveWindow {
+export interface WaveWindow {
   pcm: Float64Array[];
   wav: Buffer;
   fileFingerprint: string;
@@ -36,6 +36,12 @@ interface Slice {
   startFrame: number;
   endFrame: number;
   totalFrames: number;
+}
+
+interface WindowSelection {
+  startSeconds: number;
+  endSeconds: number;
+  fileStartSeconds?: number;
 }
 
 function invalidWave(): never {
@@ -164,17 +170,26 @@ function parseFormat(bytes: Buffer): Format {
 function makeSlice(
   format: Format,
   dataSize: number,
-  startSeconds: number,
-  endSeconds: number,
+  window: WindowSelection,
 ): Slice {
+  const { startSeconds, endSeconds, fileStartSeconds = 0 } = window;
+  validateWindow(startSeconds, endSeconds, fileStartSeconds);
   if (!dataSize || dataSize % format.blockAlign) invalidWave();
   const totalFrames = dataSize / format.blockAlign;
-  const startFrame = Math.round(startSeconds * format.sampleRate);
-  const endFrame = Math.round(endSeconds * format.sampleRate);
+  const { sampleRate } = format;
+  const startFrame = Math.round((startSeconds - fileStartSeconds) * sampleRate);
+  const endPosition = (endSeconds - fileStartSeconds) * sampleRate;
+  const endFrame = Math.round(endPosition);
   const frames = endFrame - startFrame;
+  // Compare on the original clock when available. For already-subtracted
+  // times, allow only roundoff at the integer EOF (e.g. 4800.000000000001).
+  const pastEnd =
+    window.fileStartSeconds === undefined
+      ? endPosition - totalFrames > Number.EPSILON * totalFrames
+      : endSeconds > fileStartSeconds + totalFrames / sampleRate;
   if (
-    endSeconds > totalFrames / format.sampleRate ||
     endFrame > totalFrames ||
+    pastEnd ||
     frames <= 0 ||
     frames > MAX_FRAMES ||
     frames > MAX_SECONDS * format.sampleRate
@@ -218,11 +233,14 @@ function decode(format: Format, samples: Buffer): Float64Array[] {
   });
 }
 
+type SelectWindow = (
+  sampleRate: number,
+  totalFrames: number,
+) => WindowSelection;
 async function scanWave(
   handle: FileHandle,
   fileSize: number,
-  startSeconds: number,
-  endSeconds: number,
+  select: SelectWindow,
   expectedFingerprint?: string,
 ): Promise<WaveWindow> {
   // All bytes, including skipped chunks and padding, pass through this reader exactly once.
@@ -292,7 +310,8 @@ async function scanWave(
       factFrames = (await read(Buffer.alloc(4))).readUInt32LE(0);
     } else if (id === "data") {
       if (!format || slice) invalidWave();
-      slice = makeSlice(format, size, startSeconds, endSeconds);
+      const window = select(format.sampleRate, size / format.blockAlign);
+      slice = makeSlice(format, size, window);
       await readPayload(size, slice);
     } else if (id === "LIST") {
       // A wave list is an alternative segmented audio stream, not metadata.
@@ -334,16 +353,38 @@ export async function readWaveWindow(
   endSeconds: number,
   expectedFingerprint?: string,
 ): Promise<WaveWindow> {
-  const source = localPath(filePath);
+  return readMappedWave(
+    filePath,
+    () => ({ startSeconds, endSeconds }),
+    expectedFingerprint,
+  );
+}
+
+function validateWindow(
+  startSeconds: number,
+  endSeconds: number,
+  fileStartSeconds: number,
+) {
   if (
     !Number.isFinite(startSeconds) ||
     !Number.isFinite(endSeconds) ||
-    startSeconds < 0 ||
+    !Number.isFinite(fileStartSeconds) ||
+    startSeconds < fileStartSeconds ||
     endSeconds <= startSeconds ||
     endSeconds > startSeconds + MAX_SECONDS
   ) {
     invalidWindow();
   }
+}
+
+/** Resolve integer-frame clocks from the actual header in the same pass as
+ * fingerprint verification. No cached metadata or second open. */
+export async function readMappedWave(
+  filePath: string,
+  select: SelectWindow,
+  expectedFingerprint?: string,
+): Promise<WaveWindow> {
+  const source = localPath(filePath);
   if (
     expectedFingerprint !== undefined &&
     (typeof expectedFingerprint !== "string" ||
@@ -369,8 +410,7 @@ export async function readWaveWindow(
         return await scanWave(
           handle,
           Number(before.size),
-          startSeconds,
-          endSeconds,
+          select,
           expectedFingerprint,
         );
       } finally {

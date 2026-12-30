@@ -20,7 +20,7 @@ export function createServer(config: BridgeConfig): McpServer {
     },
     {
       instructions:
-        "Use sv_describe for unfamiliar capabilities. Query only the intended target with contextMode=writeIntent before sv_command. Indices are 1-based. Guards remain private, shared Group content fails closed, and one logical command uses one SynthV Undo boundary. sv_review reports the optional Sidebar runtime status.",
+        "Use sv_describe for unfamiliar capabilities. Query only the intended target with contextMode=writeIntent before sv_command. Indices are 1-based. Guards remain private, shared Group content fails closed, and each host edit uses one SynthV Undo boundary. Isolated diction trials perform separate probe and recovery edits. sv_review reports the optional Sidebar runtime status.",
     },
   );
   const definitions = createActionDefinitions({ client, sidebar, guardTokens });

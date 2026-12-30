@@ -59,7 +59,11 @@ export function assertActionCategory(
 function contextSources(name: string): string[] {
   const expansion = contextExpansionForAction(name);
   if (name === "set_track_mixer") return ["get_track_mixer", "list_tracks"];
-  if (expansion?.noteArrayField || name === "apply_group_tuning")
+  if (
+    expansion?.noteArrayField ||
+    name === "apply_group_tuning" ||
+    optionalCommandPolicy(name)?.postconditionStrategy === "trialReadback"
+  )
     return ["get_phrase_context"];
   if (expansion?.pitchArrayField) return ["get_pitch_controls"];
   if (expansion?.retakeGuard) return ["get_note_retakes"];
@@ -86,6 +90,16 @@ export function describeActionTool(
   const stability = describeV3CapabilityStability(name);
   const schema = z.toJSONSchema(tool.inputSchema, { io: "input" });
   delete schema.$schema;
+  // Root unions of strict argument objects still follow the object contract.
+  // Keep the branches and their mutually exclusive required fields intact.
+  if (
+    schema.anyOf?.length &&
+    schema.anyOf.every(
+      (option) => typeof option === "object" && option.type === "object",
+    )
+  ) {
+    schema.type = "object";
+  }
   const properties = (schema.properties ??= {});
   const supplied = new Set<string>();
   const roles = contextRolesForAction(name);
@@ -184,6 +198,13 @@ export function describeActionTool(
     ...(policy && writes
       ? {
           affects: policy.targetAggregates,
+          ...(policy.postconditionStrategy === "trialReadback"
+            ? {
+                requiresRenderPanel: true,
+                requiresIsolatedProject: true,
+                undoRecordsPerProbe: 2,
+              }
+            : {}),
           ...(policy.postconditionStrategy === "renderReadback"
             ? { undoRecords: 0, requiresRenderPanel: true }
             : {}),

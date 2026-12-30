@@ -15,6 +15,8 @@ import { registerTuning } from "./tuning.js";
 import { registerAutomation } from "./automation.js";
 import { registerVocalAnalysis } from "./vocal-analysis.js";
 import { registerIteration } from "./iteration.js";
+import { registerDiction } from "./diction.js";
+import { registerListening } from "./listening.js";
 import { registerAudio } from "./audio.js";
 
 interface Services {
@@ -40,6 +42,8 @@ export function createActionDefinitions(services: Services) {
   registerTuning(dependencies);
   registerAutomation(dependencies);
   registerAudio(dependencies);
+  registerListening(dependencies);
+  registerDiction(dependencies);
   registerIteration(dependencies);
   registerVocalAnalysis(dependencies);
   const definitions = dependencies.actions.definitions;

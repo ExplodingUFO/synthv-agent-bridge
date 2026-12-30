@@ -53,6 +53,10 @@ Two labels mark actions that are not fully verified:
 | `convert_time` | Convert between seconds, quarter notes and blicks, with optional grid rounding. |
 | `convert_pitch` | Convert MIDI pitch and frequency and identify black keys. |
 | `detect_vocal_pitch` | Measure monophonic F0, voicing, dynamics and supported periodic modulation. Set `pitch` range, hop, level and periodicity thresholds. Request `page: {}` for clip-relative frames. Unsupported estimates are null. |
+| `resolve_vocal_timeline` | Map selected notes, explicit indices or an offline `score` through the project tempo map and Group offset to video seconds and integer `source` frames. |
+| `analyze_sung_diction` | Supply `lead` and optional `reference`. Estimate voicing and frication on a 2–5 ms grid with one neighbor each side. Use `responseMode: "full"` for intervals and evidence. Page with `offset` and `limit`. |
+| `plan_diction_trial` | Supply `analysisId`, `writeScope` and explicit phoneme deltas. Inspect the baseline, individual and combined changes including original values and neighboring notes. |
+| `compare_vocal_layers` | Pass a timeline window and available `layers` from synth, dry, doubles, effects, accompaniment and mix. Inspect delays, band overlap, tails and missing sources. |
 | `compare_vocal_performance` | Supply `reference` and `candidate` with independent absolute WAV paths and time windows. Choose `timeline`, `lag` or `elastic` alignment. Deltas are candidate minus reference. Check paired coverage before interpreting pitch errors, transposition and correlations. |
 | `analyze_correlations` | Compare 2–8 equally spaced, equal-length `series` with `name` and `values`. Pearson and Spearman support null observations. A positive lag in samples means the second series is later. |
 | `analyze_parameter_sensitivity` | Supply a single `parameter` and an `experiment` with `baseline` and `variants`. Each trial has a parameter `value` plus `metrics` for kind `measurements` or a `clip` for kind `renders`. Set `rightsConfirmed: true` inside a render experiment. Hold other conditions fixed. |
@@ -70,6 +74,8 @@ Two labels mark actions that are not fully verified:
 | `humanize_notes` | Apply seeded, bounded timing variation. |
 | `fit_lyrics` | Assign syllables and optional phonemes to guarded notes. |
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
+| `run_diction_trial` | Audition one candidate in a confirmed isolated project. Preview first. Execution verifies a fresh baseline, probes, renders, restores and measures the pair. |
+| `export_listening_test` | Pass 2–3 labeled and pinned `sources`, a shared window and `outputDirectory`. Save matched WAVs and an index. Set `blind: true` to shuffle and save a separate reveal file. |
 | `render_audio` | Supply the exact active `projectFile`, existing `outputDirectory`, `rightsConfirmed: true`, `startSeconds`, `endSeconds` and 1–8 `suffixes` such as `["Lead","MixDown"]`. Preview checks the visible panel. Apply sets a new prefix and exports every checked output. Only the specified WAVs are awaited and verified. The time range bounds verification. Use the returned paths and hashes for slicing. |
 | `export_audio_window` | Supply the same window and rights confirmation plus 1–8 `sources` with `filePath`, `expectedFileFingerprint` and optional `fileStartSeconds`. Up to 30 s or 2 million frames per file, whichever is shorter. Preview first. Saves verified lossless clips in a new directory beside the first WAV. No playback or project Undo. |
 | `import_monophonic_score` | Import up to 512 notes from one inspected, rights-confirmed lane. The file hash must still match. |
@@ -303,3 +309,11 @@ prefix plus underscore and `.wav`. Keep the panel and project unchanged.
   agent must export with the requested folder and prefix before timeout.
   Use `native` to require automatic dispatch. A lost reply never triggers a retry.
   If project state or write outcome is uncertain, inspect SynthV before resuming.
+
+### Diction and listening
+
+1. Use authorized local WAVs and pass `rightsConfirmed: true`. Give the project time of file zero as `fileStartSeconds` or use the pre-trim `sourceStartSeconds` plus `trimFrames`. Set video zero independently with `pvZeroProjectSeconds`. Offline analysis accepts a `score` with `blicksPerQuarter`, `tempos[{position,bpm}]` and `notes[{noteIndex,onset,duration,phones,phonemeAttributes}]`. Pin each `expectedFileFingerprint` across pages.
+2. Request `quality: true`, `matchScope` and a known `referenceKind` on `compare_vocal_performance`. Inspect raw and filtered results. Only `yes` in `quality.canUseFor` supports automatic use of that goal. Set `languageProfile: "mandarin"` for Mandarin. Boundaries are relative to note onset. Unknown nasal onsets remain null. Inspect `reviewRegions` first.
+3. Each diction variable names `noteIndex`, `phonemeIndex` and `symbol`. Give `deltaMs` for `leftOffset` or `delta` for `strength`. Recovery requires original values. For joint numeric search use `plan_vocal_iteration` with `variables`, `constraints`, `trialBudget` and `holdoutRanges`. Measure `nextValues` and append the observations. Repeat the baseline to estimate variance.
+4. Analyze a full dry render in a separately saved experiment project. Read a fresh `get_phrase_context` with `writeIntent`. Pass `contextId` and `preview` at the tool root. Arguments include `planId`, `candidateIndex`, `projectFile`, `originalProjectFile`, `isolatedProjectConfirmed: true`, `outputDirectory`, `suffix` and rights confirmation. Each probe uses two renders and separate Undo records for editing and restoring. Continue only after `restored: true`. Inspect conflicts manually. Use `sv_status` with the `traceId` for the last 100 local output receipts in this server.
+5. Supply an enclosing `phrase` for gain matching below 400 ms. The index includes estimated true peaks and playback hints. After listening, recheck the target and original values. Preview and submit only the chosen `noteEdits` via `apply_group_tuning`. Confirm singer identity and perceived timbre by ear.

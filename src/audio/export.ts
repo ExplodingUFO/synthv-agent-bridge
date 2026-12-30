@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, open, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import type { LocalCommandOptions } from "../action-registry.js";
@@ -34,7 +35,7 @@ export async function exportWindows(
     if (seen.has(key))
       throw new BridgeError("Supply each WAV only once.", "INVALID_ARGUMENT");
     seen.add(key);
-    const { wav, startFrame, endFrame, sampleRate } = await readWaveWindow(
+    const { wav, startFrame, endFrame, sampleRate, pcm } = await readWaveWindow(
       filePath,
       start - fileStartSeconds,
       end - fileStartSeconds,
@@ -44,6 +45,15 @@ export async function exportWindows(
       wav,
       name: "track-" + String(clips.length + 1).padStart(2, "0") + ".wav",
       frames: endFrame - startFrame,
+      channels: pcm.length,
+      sourceFingerprint: expectedFileFingerprint,
+      sourceFrames: [startFrame, endFrame],
+      fileFingerprint: createHash("sha256").update(wav).digest("hex"),
+      clock: {
+        fileZeroProjectSeconds: fileStartSeconds + startFrame / sampleRate,
+        trimFrames: 0,
+        sampleRate,
+      },
       sampleRate,
     });
   }
@@ -52,14 +62,11 @@ export async function exportWindows(
     action: "export_audio_window",
     undoRecords: 0,
     projectChanged: false,
+    renderStrategy: "existingWav",
     parentSourceIndex: 1,
     startSeconds: start,
     endSeconds: end,
-    files: clips.map(({ name, frames, sampleRate }) => ({
-      name,
-      frames,
-      sampleRate,
-    })),
+    files: clips.map(({ wav: _wav, ...file }) => file),
   };
   if (preview)
     return {

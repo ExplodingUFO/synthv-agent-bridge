@@ -25,6 +25,7 @@ interface ActionMetadata {
 }
 
 export interface LocalCommandOptions {
+  readonly trial?: import("./diction/trial.js").TrialDriver;
   readonly preview: boolean;
   readonly signal: AbortSignal;
 }

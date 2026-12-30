@@ -366,6 +366,17 @@ export function createV3Runtime(
     ) {
       args.responseMode ??= "compact";
     }
+    const liveDiction =
+      (input.action === "resolve_vocal_timeline" ||
+        input.action === "analyze_sung_diction") &&
+      !args.score;
+    if (liveDiction)
+      for (const name of [
+        "get_project_info",
+        "get_phrase_context",
+        "get_time_axis",
+      ])
+        access.check(name);
     const root = await invokeActionTool(definitions, input.action, args);
     const shadowSource = snapshotQueryProjectionSource(input.action, root);
     if (sessionChange !== undefined) {
@@ -428,6 +439,7 @@ export function createV3Runtime(
     input: ActionRequest,
     category: "edit" | "delete" | "transaction",
     preview: boolean,
+    reservation?: symbol,
   ) {
     const { action } = input;
     access.check(action);
@@ -466,11 +478,23 @@ export function createV3Runtime(
     const context = input.contextId
       ? contexts.resolve(input.contextId, "writeIntent")
       : undefined;
-    return access.write(action, args, context, async () => {
-      const result = await invoke();
-      const session = verifiedSession(await getSessionToken?.());
-      return minimalWriteResult(action, result, contexts, guardTokens, session);
-    });
+    return access.write(
+      action,
+      args,
+      context,
+      async () => {
+        const result = await invoke();
+        const session = verifiedSession(await getSessionToken?.());
+        return minimalWriteResult(
+          action,
+          result,
+          contexts,
+          guardTokens,
+          session,
+        );
+      },
+      reservation,
+    );
   }
 
   /** Local effects use the launch policy, never project credentials or Undo. */
@@ -478,6 +502,7 @@ export function createV3Runtime(
     input: ActionRequest,
     preview: boolean,
     requestSignal: AbortSignal,
+    reservation?: symbol,
   ) {
     const { action, args } = input;
     access.check(action);
@@ -494,7 +519,130 @@ export function createV3Runtime(
       : AbortSignal.any([requestSignal, access.signal]);
     const invoke = async () =>
       asRecord(await definition.invoke(args, { preview, signal }), "result");
-    return preview ? invoke() : access.write(action, args, undefined, invoke);
+    return preview
+      ? invoke()
+      : access.write(action, args, undefined, invoke, reservation);
+  }
+
+  // An audition delegates every side effect to a normal, policy-checked
+  // command. Its analysis and plan handles have no permission of their own.
+  async function trial(
+    input: ActionRequest,
+    preview: boolean,
+    signal: AbortSignal,
+  ) {
+    for (const name of [
+      input.action,
+      "get_project_info",
+      "get_time_axis",
+      "get_phrase_context",
+      "get_track_mixer",
+      "get_note_phoneme_data",
+      "get_note_retakes",
+      "apply_group_tuning",
+      "render_audio",
+    ])
+      access.check(name);
+    const definition = definitions.get(input.action);
+    if (!definition || !input.contextId)
+      throw new BridgeError(
+        "Supply a fresh phrase writeIntent Context.",
+        "CONTEXT_REQUIRED",
+      );
+    const context = contexts.resolve(input.contextId, "writeIntent");
+    let reservation: ReturnType<typeof access.reserveWrites> | undefined;
+    const trial: import("./diction/trial.js").TrialDriver = {
+      verify({ session, host }, scope, writes) {
+        if (
+          context.sessionToken !== session ||
+          context.sourceAction !== "get_phrase_context" ||
+          context.groupUuid !== host.groupUuid ||
+          context.trackIndex !== host.trackIndex ||
+          context.groupIndex !== host.groupIndex ||
+          scope.some(
+            (n) =>
+              !context.noteFingerprints.has(n) ||
+              context.noteFingerprints.get(n) !==
+                host.notes.find((x) => x.noteIndex === n)?.fingerprint,
+          )
+        )
+          throw new BridgeError(
+            "Trial context no longer matches this phrase.",
+            "CONTEXT_SCOPE_MISMATCH",
+          );
+        if (!preview && access.describe().writeTargets)
+          throw new BridgeError(
+            "Insufficient access for rendering, the trial and its recovery.",
+            "ACCESS_DENIED",
+          );
+        if (!preview) reservation = access.reserveWrites(writes);
+      },
+      async edit({ host, fileName }, edits, stage, check) {
+        const { trackIndex, groupIndex, groupUuid } = host;
+        const noteEdits = edits.map((e) => ({
+          ...e,
+          fingerprint: host.notes.find((n) => n.noteIndex === e.noteIndex)!
+            .fingerprint,
+        }));
+        let contextId = input.contextId;
+        if (stage === "restore") {
+          const fresh = await query({
+            action: "get_phrase_context",
+            args: {
+              trackIndex,
+              groupIndex,
+              groupUuid,
+              noteIndices: edits.map((e) => e.noteIndex),
+            },
+            contextMode: "writeIntent",
+            include: ["notes"],
+            dense: "never",
+            debug: false,
+          });
+          contextId = optionalString(fresh.contextId);
+          if (!contextId)
+            throw new BridgeError(
+              "Cannot recover without a fresh target.",
+              "RESTORE_UNVERIFIED",
+            );
+        }
+        return command(
+          {
+            action: "apply_group_tuning",
+            contextId,
+            args: {
+              trackIndex,
+              groupIndex,
+              groupUuid,
+              noteEdits,
+              expectedProjectFile: fileName,
+              summary:
+                stage === "probe"
+                  ? "Audition selected phonemes"
+                  : "Restore audition baseline",
+            },
+          },
+          "edit",
+          check,
+          reservation?.token,
+        );
+      },
+      render: (args, check) =>
+        localCommand(
+          { action: "render_audio", args },
+          check,
+          signal,
+          reservation?.token,
+        ),
+    };
+    try {
+      return asRecord(
+        await definition.invoke(input.args, { preview, signal, trial }),
+        "result",
+      );
+    } finally {
+      reservation?.release();
+    }
   }
 
   async function ui(input: ActionRequest) {
@@ -530,5 +678,5 @@ export function createV3Runtime(
   }
 
   const review = () => invokeActionTool(definitions, "sidebar_status", {});
-  return { status, describe, query, command, localCommand, ui, review };
+  return { status, describe, query, command, localCommand, trial, ui, review };
 }

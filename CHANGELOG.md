@@ -2,6 +2,13 @@
 
 All notable changes will be documented in this file.
 
+## Unreleased
+
+- Map Group notes to WAV frames and video time, and measure vocal attacks, releases and transitions with uncertainty intervals.
+- Inspect raw and filtered pitch, possible octave conflicts and independent reference suitability for pitch, rhythm, diction and dynamics.
+- Plan joint parameter probes and audition reversible phoneme changes in an isolated project.
+- Compare vocal layers and export loudness-matched blind listening tests with separate reveal files.
+
 ## 0.5.0 - 2026-12-30
 
 [Download for Windows, macOS and Linux](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.5.0)
