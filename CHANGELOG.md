@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.8.3
+
+- Close the recovery scope as soon as it returns or times out. Delayed work cannot reopen a write window when the timer fires ahead of the wall clock.
+
 ### 0.8.2
 
 - Preserve fractional host values through Lua JSON encoding. Trial readback now recognizes float32 loudness anchors without relaxing checks on neighboring points.

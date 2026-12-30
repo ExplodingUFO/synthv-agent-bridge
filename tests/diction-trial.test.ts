@@ -645,7 +645,10 @@ test("audio failure after recovery preserves baseline verification", async (t) =
   assert.deepEqual(notes, expected);
 });
 
-test("a recovery deadline bounds stalled reads and late IPC continuations", async () => {
+test("a recovery deadline bounds stalled reads and late IPC continuations", async (t) => {
+  // Keep the wall clock behind the real timer to exercise early timer delivery.
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const authorization = new AbortController();
   const caller = new AbortController();
   caller.abort();
@@ -657,13 +660,16 @@ test("a recovery deadline bounds stalled reads and late IPC continuations", asyn
     let resume!: () => void;
     const pause = new Promise<void>((resolve) => { resume = resolve; });
     let late!: Promise<void>;
+    let outstanding!: IpcBudget;
     const timer = setTimeout(resume, 1000);
     try {
       await assert.rejects(recover(() => {
-        new IpcBudget(1000).check();
+        outstanding = new IpcBudget(1000);
+        outstanding.check();
         late = pause.then(() => runRenderReadback(() => new IpcBudget(1000).check()));
         return late;
       }), { code: "BRIDGE_TIMEOUT" });
+      assert.ok(outstanding.signal.aborted);
       resume();
       await assert.rejects(late, { code: "BRIDGE_TIMEOUT" });
     } finally {

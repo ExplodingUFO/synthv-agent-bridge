@@ -16,7 +16,7 @@ interface IpcSession {
 interface IpcRequest {
   readonly startedAtMs: number;
   readonly signal: AbortSignal | undefined;
-  readonly recoveryDeadlineMs?: number;
+  readonly recovery?: { readonly deadlineMs: number; readonly closed: AbortSignal };
   session?: IpcSession;
 }
 
@@ -34,7 +34,7 @@ export function runWithIpcRequest<T>(
  * post-render read gets a new IPC clock. Keep the exact pin and cancel signal. */
 export function runRenderReadback<T>(read: () => T): T {
   const request = requests.getStore();
-  if (!request || request.recoveryDeadlineMs !== undefined) return read();
+  if (!request || request.recovery !== undefined) return read();
   return requests.run({ ...request, startedAtMs: Date.now() }, read);
 }
 
@@ -57,15 +57,16 @@ export async function runWithIpcRecovery<T>(
     throw sessionChangedError();
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2 ** 31 - 1)
     throw new RangeError("Invalid recovery timeout.");
-  if (parent?.recoveryDeadlineMs !== undefined)
+  if (parent?.recovery !== undefined)
     throw new BridgeError("Recovery is already in progress.", "ACCESS_DENIED");
   const startedAtMs = Date.now();
+  const lifetime = new AbortController();
   return requests.run(
     {
       startedAtMs,
       signal: authorization,
       session,
-      recoveryDeadlineMs: startedAtMs + timeoutMs,
+      recovery: { deadlineMs: startedAtMs + timeoutMs, closed: lifetime.signal },
     },
     async () => {
       const budget = new IpcBudget(timeoutMs);
@@ -83,6 +84,9 @@ export async function runWithIpcRecovery<T>(
         return result;
       } finally {
         budget.signal.removeEventListener("abort", interrupt);
+        // A timer may fire before Date.now() reaches the wall-clock deadline.
+        // Revoke both outstanding and future budgets in this async scope.
+        lifetime.abort();
       }
     },
   );
@@ -110,11 +114,12 @@ export class IpcBudget {
   public constructor(timeoutMs: number) {
     this.deadline = Math.min(
       (this.request?.startedAtMs ?? Date.now()) + timeoutMs,
-      this.request?.recoveryDeadlineMs ?? Infinity,
+      this.request?.recovery?.deadlineMs ?? Infinity,
     );
     const signals = [
       AbortSignal.timeout(Math.max(0, this.deadline - Date.now())),
     ];
+    if (this.request?.recovery) signals.push(this.request.recovery.closed);
     if (this.request?.signal) signals.push(this.request.signal);
     if (this.session?.invalidated) signals.push(this.session.invalidated);
     this.signal = AbortSignal.any(signals);
@@ -128,7 +133,7 @@ export class IpcBudget {
   public interruption(): BridgeError {
     if (this.session?.invalidated?.aborted) return sessionChangedError();
     if (this.request?.signal?.aborted) {
-      if (this.request.recoveryDeadlineMs !== undefined)
+      if (this.request.recovery !== undefined)
         return new BridgeError("Recovery authorization ended.", "ACCESS_DENIED");
       return new BridgeError("The request was cancelled.", "BRIDGE_CANCELLED");
     }
