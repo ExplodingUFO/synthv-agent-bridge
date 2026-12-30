@@ -6,12 +6,17 @@ on:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Rebuild both architectures from an existing version tag
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_tag }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
@@ -25,7 +30,9 @@ jobs:
       SYNTHV_AGENT_LUA54: lua5.4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -44,6 +51,8 @@ jobs:
           for file in synthv/*.lua; do luac5.4 -p "$file"; done
       # The full suite runs both Lua smoke scripts in isolated directories.
       - run: npm run check
+        env:
+          SYNTHV_AGENT_GIT_COMMIT: ${{ steps.source.outputs.commit }}
       - name: Collect API coverage and synthetic benchmark from the tested build
         if: matrix.node-version == 22
         run: |
@@ -70,7 +79,9 @@ jobs:
         os: [windows-latest, macos-15-intel, ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -80,6 +91,7 @@ jobs:
         shell: bash
         env:
           SYNTHV_AGENT_BRIDGE_DIR: ${{ runner.temp }}/bridge-state
+          SYNTHV_AGENT_GIT_COMMIT: ${{ steps.source.outputs.commit }}
           NPM_CONFIG_AUDIT: 'false'
         run: |
           target="$RUNNER_TEMP/SynthV scripts"
@@ -99,14 +111,22 @@ jobs:
         run: node --test dist/tests/config.test.js dist/tests/install.test.js dist/tests/client-neutrality.test.js
       - name: Build offline packages and exercise the native installer
         shell: bash
+        env:
+          REBUILD_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           arch="$(node -p 'process.arch')"
-          args=(--arch "$arch")
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            args=()
+          # A manual run starts on the workflow branch. Package the tag we checked out.
+          if [[ -n "$REBUILD_TAG" ]]; then
+            GITHUB_SHA="$(git rev-parse --verify "refs/tags/$REBUILD_TAG^{commit}")"
+            GITHUB_REF_TYPE=tag
+            GITHUB_REF_NAME="$REBUILD_TAG"
           fi
-          node scripts/package-release.mjs "${args[@]}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            node scripts/package-release.mjs
+          else
+            node scripts/package-release.mjs --arch "$arch"
+          fi
           for file in output/release/*-"$arch".{tar.gz,zip}; do
             if [[ -f "$file" ]]; then
               node scripts/test-release.mjs "$file"
@@ -116,10 +136,10 @@ jobs:
           echo "No package for $arch" >&2
           exit 1
       - name: Store verified release packages
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.release_tag
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-${{ github.ref_name }}-${{ matrix.os }}
+          name: release-assets-${{ inputs.release_tag || github.ref_name }}-${{ matrix.os }}
           path: output/release/
           if-no-files-found: error
           compression-level: 0
