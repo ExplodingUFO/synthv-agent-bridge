@@ -190,7 +190,16 @@ try {
   writeFileSync(sums, sum);
   mkdirSync(project);
   writeFileSync(settings, '{"mcpServers":{"other":{"command":"other"}}}');
+  // Simulate an active session in the private fixture. A deferred upgrade
+  // must leave the running editor alone even when its heartbeat is fresh.
+  mkdirSync(state, { recursive: true });
+  const heartbeat = path.join(state, name + ".status.json");
+  writeFileSync(heartbeat, JSON.stringify({ state: "running", updatedAtEpochMs: Date.now() }));
+  env.SYNTHV_AGENT_NO_RELOAD = "1";
   install();
+  assert.ok(!existsSync(path.join(state, name + ".reload")));
+  rmSync(heartbeat);
+  delete env.SYNTHV_AGENT_NO_RELOAD;
   const config = JSON.parse(read(settings));
   const entry = config.mcpServers[name];
   assert.equal(config.mcpServers.other.command, "other");

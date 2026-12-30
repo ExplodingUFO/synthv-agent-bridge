@@ -4,6 +4,10 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.8.1
+
+- Set `SYNTHV_AGENT_NO_RELOAD=1` during a managed install to update files while leaving the active editor session running. Restart the Bridge and reconnect the MCP client when ready.
+
 ### 0.8.0
 
 - Try two explicit edits on one phrase in an isolated project. Combine phoneme timing and strength, detune and local loudness, restore after each trial and compare the target with its neighbors in a loudness-matched blind test.
