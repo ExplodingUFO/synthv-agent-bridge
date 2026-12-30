@@ -22,6 +22,7 @@ import { discoverProjectProfiles } from "./project-profiles.mjs";
 
 const name = "synthv-agent-bridge";
 const windows = process.platform === "win32";
+const system = windows ? path.join(process.env.SystemRoot, "System32") : "";
 const filename = path.basename(process.argv[2]);
 const archive = path.resolve(process.argv[2]);
 const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "Bridge online ")));
@@ -71,7 +72,7 @@ function Copy-Download {
 `;
 
 function install(success = true) {
-  const exe = windows ? "powershell.exe" : "/bin/sh";
+  const exe = windows ? path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe") : "/bin/sh";
   const body = windows
     ? powershell + read("install.ps1").replace('& "$env:SystemRoot\\System32\\curl.exe"', "Copy-Download")
     : posix + read("install.sh");
@@ -104,7 +105,7 @@ try {
   ];
   for (const file of files) cpSync(file, path.join(source, file));
   execFileSync(
-    windows ? "tar.exe" : "tar",
+    windows ? path.join(system, "tar.exe") : "tar",
     ["-czf", path.join(scratch, "source.tar.gz"), "-C", scratch, path.basename(source)],
     { env: { ...env, COPYFILE_DISABLE: "1" } },
   );
