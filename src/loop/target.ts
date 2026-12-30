@@ -35,6 +35,22 @@ const receipt = z.object({
 const close = (a: number, b: number) =>
   Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
 
+export type ControlValue = number | Record<string, number>;
+export function matchesValue(a: ControlValue, b: ControlValue) {
+  if (typeof a === "number" || typeof b === "number")
+    return typeof a === "number" && typeof b === "number" && close(a, b);
+  return (
+    Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(
+      ([key, n]) => Object.hasOwn(b, key) && close(n, b[key]!),
+    )
+  );
+}
+
+function scalar(value: ControlValue) {
+  requireState(typeof value === "number", "Expected one scalar control.");
+  return value;
+}
 /** Track gain and Voice use absolute values. A detune control applies the
  * same relative offset to each explicitly selected original note. */
 export async function bindControl(
@@ -72,7 +88,7 @@ export async function bindControl(
         stamp: [await identity(contextId), rest],
         contextId,
         action: "set_track_mixer",
-        args: (value: number) => ({ gainDecibel: value }),
+        args: (value: ControlValue) => ({ gainDecibel: scalar(value) }),
       };
     }
     const where = { trackIndex, groupIndex: target.groupIndex };
@@ -80,13 +96,26 @@ export async function bindControl(
       const { traceId, contextId, parameters, ...rest } = voice.parse(
         await read("get_group_voice", where),
       );
-      const value = parameters[target.parameter];
-      requireState(
-        typeof value === "number",
-        "Select an existing numeric Voice parameter so its original value is recoverable.",
-      );
+      const names =
+        "variables" in config
+          ? config.variables.map((v) => v.name)
+          : "parameter" in target
+            ? [target.parameter]
+            : [];
+      requireState(names.length, "Select Voice parameters.");
       const others = { ...parameters };
-      delete others[target.parameter];
+      const values = Object.fromEntries(
+        names.map((name) => {
+          const n = parameters[name];
+          requireState(
+            Object.hasOwn(parameters, name) && typeof n === "number",
+            "Select existing numeric Voice parameters so the original values are recoverable.",
+          );
+          delete others[name];
+          return [name, n] as const;
+        }),
+      );
+      const value = "variables" in config ? values : values[names[0]!]!;
       const info = notes.parse(
         await read("get_track_notes", { ...where, limit: 1 }),
       );
@@ -100,7 +129,17 @@ export async function bindControl(
         stamp: [await identity(contextId), info.track, others, rest],
         contextId,
         action: "set_group_voice",
-        args: (n: number) => ({ parameters: { [target.parameter]: n } }),
+        args: (n: ControlValue) => {
+          if (typeof value === "number")
+            return { parameters: { [names[0]!]: scalar(n) } };
+          requireState(
+            typeof n !== "number" &&
+              Object.keys(n).length === names.length &&
+              names.every((k) => Object.hasOwn(n, k) && Number.isFinite(n[k])),
+            "Expected exactly the selected parameters.",
+          );
+          return { parameters: n };
+        },
       };
     }
     const lower = Math.min(...target.noteIndices),
@@ -143,10 +182,10 @@ export async function bindControl(
       stamp: [await identity(contextId), info.track, rest, unchanged],
       contextId,
       action: "edit_notes",
-      args: (offset: number) => ({
+      args: (offset: ControlValue) => ({
         edits: targets.map(({ noteIndex }) => ({
           noteIndex,
-          changes: { detune: original.get(noteIndex)! + offset },
+          changes: { detune: original.get(noteIndex)! + scalar(offset) },
         })),
       }),
     };
@@ -160,18 +199,18 @@ export async function bindControl(
     const state = await snapshot();
     requireState(
       isDeepStrictEqual(state.stamp, initial.stamp) &&
-        close(state.value, current),
+        matchesValue(state.value, current),
       "Target identity, surrounding state or control value changed.",
     );
     return state;
   };
-  async function set(value: number) {
+  async function set(value: ControlValue, beforeCommit?: () => void) {
     requireState(
       !uncertain,
       "Check the previous write in SynthV before continuing.",
     );
     const state = await verify();
-    if (close(state.value, value)) return;
+    if (matchesValue(state.value, value)) return;
     const request = {
       action: state.action,
       args: state.args(value),
@@ -182,6 +221,7 @@ export async function bindControl(
       preview,
     );
     await check();
+    beforeCommit?.();
     uncertain = true;
     try {
       receipt.parse(
@@ -198,7 +238,8 @@ export async function bindControl(
     writes++;
     current = value;
     const actual = await verify();
-    current = actual.value;
+    // Preserve requested joint grid coordinates across float32 host round trips.
+    if (typeof value === "number") current = actual.value;
     uncertain = false;
   }
   return {

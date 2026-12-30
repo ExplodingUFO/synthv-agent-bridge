@@ -4,6 +4,26 @@ All notable changes will be documented in this file.
 
 ## Unreleased
 
+### 0.6.4
+
+- Verify version increments for the package and Lua components. Set `SYNTHV_TEST_CONCURRENCY` to limit parallel test files on busy hosts.
+
+### 0.6.3
+
+- Return exact output times for split tracks so agents can compare the complete WAV directly. Preserve requested boundaries in `requestedWindow`.
+
+### 0.6.2
+
+- Export guided lead estimates and complementary residuals with signal coverage and recombination checks.
+
+### 0.6.1
+
+- Calibrate HFA onsets with verified anchors, leave-one-out evaluation and local acoustic checks.
+
+### 0.6.0
+
+- Tune several Group Voice controls in one guarded update. Estimate render noise and recheck the winner against reserved phrases.
+
 - Align sung phones with an optional local HFA v5 model and check its estimates against acoustic releases.
 - Compare singer-relative expression and verify tuning candidates against the original dry take's spectral envelope.
 - Map Group notes to WAV frames and video time, and measure vocal attacks, releases and transitions with uncertainty intervals.

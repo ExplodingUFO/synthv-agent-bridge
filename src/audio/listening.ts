@@ -7,6 +7,8 @@ import type { LocalCommandOptions } from "../action-registry.js";
 import { BridgeError, BridgeProtocolError } from "../errors.js";
 import { integratedLufs, measureLoudness } from "./loudness.js";
 import { prepareRender } from "./render-files.js";
+import { separateLead } from "./separation.js";
+import { pitchLimits } from "./voice-types.js";
 import { readMappedWave } from "./wave.js";
 
 interface Window {
@@ -14,10 +16,13 @@ interface Window {
   endSeconds: number;
 }
 
-interface ListeningSource {
+interface PinnedWave {
   filePath: string;
   fileStartSeconds?: number | undefined;
   expectedFileFingerprint: string;
+}
+
+interface ListeningSource extends PinnedWave {
   label: string;
   changeSummary?: string | undefined;
 }
@@ -314,6 +319,43 @@ async function publish(
   }
 }
 
+function outputSet() {
+  const output = new Map<string, Output>();
+  function addOutput(name: string, bytes: Buffer) {
+    const fingerprint = createHash("sha256").update(bytes).digest("hex");
+    output.set(name, { bytes, fingerprint });
+    return fingerprint;
+  }
+  return { output, addOutput };
+}
+
+async function finishExport<T extends object>(
+  summary: T,
+  folder: string,
+  directory: BigIntStats,
+  output: Map<string, Output>,
+  preview: boolean,
+  signal: AbortSignal,
+) {
+  ensureActive(signal);
+  if (preview)
+    return {
+      ...summary,
+      outcome: "preview",
+      wrote: false,
+      wouldChange: true,
+      plannedChanges: output.size,
+    };
+  await publish(folder, directory, output, signal);
+  return {
+    ...summary,
+    outcome: "changed",
+    wrote: true,
+    changedCount: output.size,
+    verified: true,
+  };
+}
+
 /** Create matched copies of already rendered WAVs. The manifest is published last. */
 export async function exportListeningTest(
   input: ListeningTest,
@@ -388,12 +430,7 @@ export async function exportListeningTest(
     requested,
     ...clips.map((c) => c.level + peakCeilingDbtp - c.peak - 0.001),
   );
-  const output = new Map<string, Output>();
-  function addOutput(name: string, bytes: Buffer) {
-    const fingerprint = createHash("sha256").update(bytes).digest("hex");
-    output.set(name, { bytes, fingerprint });
-    return fingerprint;
-  }
+  const { output, addOutput } = outputSet();
   const files = [];
   const mapping = [];
   const levels = [];
@@ -474,21 +511,200 @@ export async function exportListeningTest(
     revealFile,
     ...manifest,
   };
+  return finishExport(summary, target.folder, directory, output, preview, signal);
+}
+
+interface LeadSeparation extends Window {
+  mode: "separateLead";
+  rightsConfirmed: true;
+  mixture: PinnedWave;
+  guide: PinnedWave;
+  outputDirectory: string;
+  peakCeilingDbtp?: number | undefined;
+}
+
+export async function exportLeadSeparation(
+  input: LeadSeparation,
+  { preview, signal }: LocalCommandOptions,
+) {
+  const { startSeconds, endSeconds, peakCeilingDbtp = -1 } = input;
+  if (typeof preview !== "boolean" || !signal)
+    throw new BridgeProtocolError(
+      "File command requires an explicit execution mode.",
+    );
   ensureActive(signal);
-  if (preview)
+  if (
+    input.rightsConfirmed !== true ||
+    !input.mixture.expectedFileFingerprint ||
+    !input.guide.expectedFileFingerprint ||
+    path.resolve(input.mixture.filePath) === path.resolve(input.guide.filePath) ||
+    !Number.isFinite(startSeconds) ||
+    startSeconds < 0 ||
+    !Number.isFinite(peakCeilingDbtp) ||
+    peakCeilingDbtp < -24 ||
+    peakCeilingDbtp > -1
+  )
+    throw new BridgeError(
+      "Supply distinct authorized, pinned mixture and guide WAVs and a valid peak ceiling.",
+      "INVALID_ARGUMENT",
+    );
+
+  const ids = ["lead", "residual"] as const;
+  const target = await prepareRender(input.outputDirectory, ids);
+  const directory = await writableDirectory(target.folder);
+  async function load(source: PinnedWave) {
+    const { filePath, expectedFileFingerprint, fileStartSeconds = 0 } = source;
+    // Take the identity snapshot inside the reader's guarded interval,
+    // after local path validation and before its final handle/path checks.
+    let identity: Promise<BigIntStats | null> | undefined;
+    const wave = await readMappedWave(
+      filePath,
+      () => {
+        identity = lstat(filePath, { bigint: true }).catch(() => null);
+        return { startSeconds, endSeconds, fileStartSeconds };
+      },
+      expectedFileFingerprint,
+    );
+    ensureActive(signal);
+    const { sampleRate, startFrame, endFrame, fileFingerprint, pcm } = wave;
+    if (
+      sampleRate < pitchLimits.minSampleRate ||
+      sampleRate > pitchLimits.maxSampleRate
+    )
+      throw new BridgeError(
+        "Separation requires 8 to 192 kHz WAV audio.",
+        "UNSUPPORTED_WAV_FORMAT",
+      );
     return {
-      ...summary,
-      outcome: "preview",
-      wrote: false,
-      wouldChange: true,
-      plannedChanges: output.size,
+      pcm,
+      identity: await identity,
+      info: {
+        fileFingerprint,
+        fileStartSeconds,
+        sampleRate,
+        startFrame,
+        endFrameExclusive: endFrame,
+      },
     };
-  await publish(target.folder, directory, output, signal);
-  return {
-    ...summary,
-    outcome: "changed",
-    wrote: true,
-    changedCount: output.size,
-    verified: true,
+  }
+
+  const mixture = await load(input.mixture);
+  const guide = await load(input.guide);
+  async function verifyIdentity(
+    source: PinnedWave,
+    saved: BigIntStats | null | undefined,
+  ) {
+    const current = await lstat(source.filePath, { bigint: true }).catch(
+      () => null,
+    );
+    if (
+      !saved?.isFile() ||
+      !current?.isFile() ||
+      !sameEntry(saved, current) ||
+      saved.ctimeNs !== current.ctimeNs ||
+      saved.mtimeNs !== current.mtimeNs ||
+      saved.size !== current.size
+    )
+      throw new BridgeError("A separation input changed.", "AUDIO_FILE_CHANGED");
+    return current;
+  }
+  const [mixFile, guideFile] = await Promise.all([
+    verifyIdentity(input.mixture, mixture.identity),
+    verifyIdentity(input.guide, guide.identity),
+  ]);
+  if (mixFile.dev === guideFile.dev && mixFile.ino === guideFile.ino)
+    throw new BridgeError(
+      "Mixture and guide must be distinct local files.",
+      "INVALID_ARGUMENT",
+    );
+  const { sampleRate } = mixture.info;
+  const stems = await separateLead(
+    mixture.pcm,
+    sampleRate,
+    guide.pcm,
+    guide.info.sampleRate,
+    () => ensureActive(signal),
+  );
+
+  // No fades or independent normalization. Protect both stems and their sum.
+  let highest = -Infinity;
+  for (const pcm of [mixture.pcm, stems.lead, stems.residual]) {
+    await setImmediate();
+    ensureActive(signal);
+    const { estimatedTruePeakDbtp } = measureLoudness(pcm, sampleRate);
+    highest = Math.max(highest, estimatedTruePeakDbtp ?? -Infinity);
+  }
+  const gainDb = Math.min(0, peakCeilingDbtp - highest - 0.001);
+  const { output, addOutput } = outputSet();
+  const files = [];
+  const frames = mixture.pcm[0]!.length;
+  for (const [i, id] of ids.entries()) {
+    await setImmediate();
+    ensureActive(signal);
+    const name = path.basename(target.paths[i]!);
+    const pcm = stems[id];
+    const wav = encode(pcm, sampleRate, gainDb);
+    const measured = measureLoudness(pcm, sampleRate);
+    if ((measured.estimatedTruePeakDbtp ?? -Infinity) > peakCeilingDbtp)
+      throw new BridgeError("Stem exceeds peak ceiling.", "AUDIO_EXPORT_FAILED");
+    files.push({
+      id,
+      name,
+      fileFingerprint: addOutput(name, wav),
+      sampleRate,
+      channels: pcm.length,
+      frames,
+      durationSeconds: frames / sampleRate,
+      ...measured,
+    });
+  }
+
+  // Check the actual PCM24 sum sample by sample before publishing either file.
+  const gain = 10 ** (gainDb / 20);
+  let maxSumError = 0;
+  for (const [c, channel] of mixture.pcm.entries()) {
+    const lead = stems.lead[c]!;
+    const residual = stems.residual[c]!;
+    for (let i = 0; i < frames; i++) {
+      const sum = lead[i]! + residual[i]!;
+      maxSumError = Math.max(maxSumError, Math.abs(sum - channel[i]! * gain));
+      channel[i] = sum;
+    }
+  }
+  const recombined = measureLoudness(mixture.pcm, sampleRate);
+  if (
+    !(maxSumError <= 2 ** -23 + Number.EPSILON) ||
+    (recombined.estimatedTruePeakDbtp ?? -Infinity) > peakCeilingDbtp
+  )
+    throw new BridgeError("Stem sum verification failed.", "AUDIO_EXPORT_FAILED");
+
+  // Use the decoded frame clock on readback. Rounding either requested edge
+  // can otherwise put a newly exported window outside its own WAV.
+  const fileStartSeconds =
+    mixture.info.fileStartSeconds + mixture.info.startFrame / sampleRate;
+  const summary = {
+    action: "export_listening_test",
+    mode: input.mode,
+    analysisVersion: 1,
+    undoRecords: 0,
+    projectChanged: false,
+    requestedWindow: { startSeconds, endSeconds },
+    fileStartSeconds,
+    startSeconds: fileStartSeconds,
+    endSeconds: fileStartSeconds + frames / sampleRate,
+    sources: { mixture: mixture.info, guide: guide.info },
+    commonOriginVerified: false,
+    format: "wavPcm24",
+    files,
+    gainDb,
+    peakCeilingDbtp,
+    recombined: { ...recombined, maxSumError },
+    coverage: stems.coverage,
+    requiresReview: true,
+    method:
+      "Guide F0 harmonic soft mask on mixture mid with side suppression. Residual retains side and unmatched content.",
+    limitation:
+      "Lead is an estimate. Unisons and shared harmonics can leak. Unvoiced or off-center lead can remain in residual.",
   };
+  return finishExport(summary, target.folder, directory, output, preview, signal);
 }

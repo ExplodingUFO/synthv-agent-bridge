@@ -327,3 +327,19 @@ For optional [HubertFA](https://github.com/wolfgitpr/HubertFA) v5 inference, put
 - Ask `compare_vocal_performance` for `expression: true` to see centered contours, timing, slides, vibrato, support and review regions. Use `expression.metrics` names such as `exprPitchShapeMaeCents`, `exprDynamicsShapeMaeDb`, `exprSlideSpeedDeltaCentsPerSecond` and `exprVibratoRateDeltaHz` as tuning goals. Offset, MAE and RMS pitch goals use trusted residuals after the declared `transposeSemitones`. Raw measurements remain available.
 - When pitch needs review, `expression.reviewWindows` locates up to three continuous spans of at least 200 ms on both tracks. Their centered contours describe selected frames only. Keep them out of scoring and check the voice and alignment.
 - Set `timbreBaseline` to the candidate singer’s original dry take with the same timeline window and `expectedFileFingerprint`. In a tuning plan, `timbreGuard` uses `maxDistanceDb`, `maxP90Db` and `minCoverage` to limit overall and local spectral drift relative to the first render. A violation stops exploration. Reapplied winners must reproduce their improvement and pass the guard again. Spectral distance cannot establish singer identity or listener preference.
+
+### Joint Voice trials
+
+Preview with `npm run tune -- --config <file>`. To change multiple Voice parameters in one group, set `target.kind` to `groupVoice`, keep the track index, track name and group index, and omit `parameter` and `controls`. Supply 2–16 top-level `variables` with `name`, `min`, `max` and `step` from the host. The loop reads initial values from the group. With `strategy: "response"` the planner uses measured changes in signed residuals to estimate a joint move. The default explores one grid step at a time.
+
+`--apply` submits one guarded `set_group_voice` per edit. Both baseline measurements count toward `maxTrials`. Confirmation runs separately. Optional `holdouts` pair each candidate window (`startSeconds`, `endSeconds`) with the same duration at `referenceStartSeconds`. After selection the loop checks the goals and timbre limits on those windows. Failure restores the original values. Use `--restore` to restore them after success too.
+
+### Calibrate phone onsets
+
+Run `analyze_sung_diction` first. For the same window, copy `sourceFingerprint`, `timelineFingerprint`, `startFrame`, `endFrameExclusive`, `channel`, `modelFingerprint` and `vocabularyFingerprint` into `forcedAlignment.calibration`. For independent labels use `provenance: "human"` and 3–32 chronological `anchors`. Each anchor supplies `noteIndex`, `phonemeIndex`, `symbol`, `modelPhone`, the predicted `expectedOnsetFileFrame` and the labelled `onsetFileFrame`. File frames are zero-based. Compare the original with `calibratedOnset` and inspect `leaveOneOut`. Use `controlledTest` for simulated labels.
+
+### Estimate the lead in a vocal stack
+
+Use `sv_command export_listening_test` with `mode: "separateLead"`, a layered `mixture`, a synchronized solo `guide`, the timeline window, `outputDirectory` and `rightsConfirmed: true`. Pin both absolute file paths with `expectedFileFingerprint`. Preview before writing the complementary `lead` and `residual` tracks. They share a peak-safe gain. Inspect `coverage` and `recombined`. Shared pitches, unvoiced sounds and off-center vocals can leak across tracks. The guide affects selection. Keep comparisons to that guide under review with `referenceKind: "layered"`.
+
+Use the returned `startSeconds`, `endSeconds` and `fileStartSeconds` for readback. The original interval is in `requestedWindow`.

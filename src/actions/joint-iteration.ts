@@ -63,12 +63,18 @@ const trial = z.strictObject({
 });
 
 export const jointIterationSchema = z.strictObject({
+  strategy: z
+    .literal("response")
+    .optional()
+    .describe(
+      "Use measured signed responses to propose bounded multi-step moves after isolated probes. Omit for one-step search.",
+    ),
   variables: z
     .array(variable)
     .min(1)
     .max(16)
     .describe(
-      "Named controls on grids anchored at initial. Each probe moves one step within bounds.",
+      "Named controls on grids anchored at initial. Isolated probes move one step within bounds.",
     ),
   goals: z
     .array(goal)

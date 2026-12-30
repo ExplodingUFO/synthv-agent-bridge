@@ -1,6 +1,6 @@
 {
   "name": "synthv-agent-bridge",
-  "version": "0.5.0",
+  "version": "0.6.4",
   "description": "Local MCP tools for editing, rendering and analyzing vocals in Synthesizer V Studio 2 Pro.",
   "repository": {
     "type": "git",
@@ -26,6 +26,7 @@
     "node": ">=20.10"
   },
   "scripts": {
+    "bump": "node scripts/bump-version.mjs",
     "tune": "node scripts/tune-vocal.mjs",
     "setup": "node scripts/setup.mjs",
     "clean": "node scripts/clean.mjs",

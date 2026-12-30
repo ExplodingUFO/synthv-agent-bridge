@@ -1,5 +1,6 @@
 import type { JointIterationInput } from "../actions/joint-iteration.js";
 import { BridgeError } from "../errors.js";
+import { improves, responseModel } from "./joint-response.js";
 
 type Variable = JointIterationInput["variables"][number];
 type Metrics = JointIterationInput["trials"][number]["metrics"];
@@ -30,6 +31,17 @@ function valueAtTick(v: Variable, tick: number): number | null {
   const value = Math.max(v.min, Math.min(v.max, raw));
   if (Math.abs(value - raw) > slack(v, raw)) return null;
   return Math.round((value - v.initial) / v.step) === tick ? value : null;
+}
+
+function tickBounds(v: Variable): [number, number] {
+  function end(value: number) {
+    const tick = (value - v.initial) / v.step;
+    const nearest = Math.round(tick);
+    if (valueAtTick(v, nearest) !== null) return nearest;
+    const size = Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Math.abs(tick)));
+    return Math.sign(tick) * size;
+  }
+  return [end(v.min), end(v.max)];
 }
 
 function coordinate(v: Variable, value: number) {
@@ -103,23 +115,19 @@ function evaluator({ goals, constraints }: JointIterationInput) {
     });
     return rms(spans);
   }
-  return { assess, noise };
-}
-
-function improves(score: number, reference: number, noise: number) {
-  const roundoff = 4 * Number.EPSILON * Math.max(score, reference);
-  return reference - score > noise + roundoff;
+  return { assess, noise, weights };
 }
 
 const key = (ticks: number[]) => ticks.join(",");
 
-// Only inspect axis neighbors and one combined direction, independent of grid size.
+// Both strategies start with isolated measurements on the initial grid.
 function search(
   variables: Variable[],
   measured: Map<string, number | null>,
   best: number[],
   baseline: number,
   noise: number,
+  response?: ReturnType<typeof responseModel>,
 ): Proposal | null {
   const joint = variables.map(() => 0);
   let reverse: number[] | undefined;
@@ -133,7 +141,7 @@ function search(
       ticks[i] = direction;
       const score = measured.get(key(ticks));
       if (score === undefined) {
-        untried ??= ticks;
+        if (!response || response.allows(ticks)) untried ??= ticks;
         continue;
       }
       tested = true;
@@ -147,7 +155,13 @@ function search(
     if (!tested && untried) return { reason: "probe", ticks: untried };
     if (!improves(lowest, baseline, noise)) reverse ??= untried;
   }
-  if (joint.filter(Boolean).length > 1 && !measured.has(key(joint)))
+  const prediction = response?.predict();
+  if (prediction) return { reason: "joint", ticks: prediction };
+  if (
+    joint.filter(Boolean).length > 1 &&
+    !measured.has(key(joint)) &&
+    (!response || response.allows(joint))
+  )
     return { reason: "joint", ticks: joint };
   if (reverse) return { reason: "probe", ticks: reverse };
 
@@ -165,6 +179,7 @@ function search(
         single[i] = direction;
         if (measured.get(key(single)) === null) continue;
       }
+      if (response && !response.allows(ticks)) continue;
       return { reason: "refine", ticks };
     }
   }
@@ -181,7 +196,7 @@ export function planJointStep(input: JointIterationInput) {
       "Each variable needs a reachable step.",
       "INVALID_ARGUMENT",
     );
-  const { assess, noise } = evaluator(input);
+  const { assess, noise, weights } = evaluator(input);
   const positions: number[][] = [];
   const measured = new Map<string, number | null>();
   let baselineCount = 0;
@@ -246,13 +261,32 @@ export function planJointStep(input: JointIterationInput) {
         ticks: variables.map(() => 0),
       };
     const baseline = baselines[0]!.score!;
-    const position = positions[best.trialIndex - 1]!;
+    const bestIndex = best.trialIndex - 1;
+    const position = positions[bestIndex]!;
     const proposal = search(
       variables,
       measured,
       position,
       baseline,
       noiseFloor,
+      input.strategy === "response"
+        ? responseModel({
+            goals: input.goals,
+            constraints: input.constraints,
+            weights,
+            samples: trials.map(({ metrics }, i) => ({
+              metrics,
+              ticks: positions[i]!,
+              score: assessments[i]!.score,
+            })),
+            best: bestIndex,
+            noise: noiseFloor,
+            bounds: variables.map(tickBounds),
+            available: (ticks) =>
+              !measured.has(key(ticks)) &&
+              ticks.every((t, i) => valueAtTick(variables[i]!, t) !== null),
+          })
+        : undefined,
     );
     if (proposal) return proposal;
     if (candidates.every((a) => a.score === null)) return "noSupportedTrials";

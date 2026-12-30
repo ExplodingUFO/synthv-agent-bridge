@@ -251,6 +251,7 @@ export async function alignSection(
     syllables(phrase, lead),
     input.forcedAlignment,
     measured.items.map((item) => item.boundaries.acousticEnd?.rangeMs[1]),
+    lead.timeline.timelineFingerprint,
   );
 }
 
@@ -305,6 +306,11 @@ export async function analyzePhrase(phrase: Phrase, input: AnalysisRequest) {
     aligned,
     input: {
       ...input,
+      // Trials compare raw model boundaries on a different render. Human
+      // marks are valid only for the original WAV and must never follow it.
+      ...(input.forcedAlignment?.calibration
+        ? { forcedAlignment: { ...input.forcedAlignment, calibration: undefined } }
+        : {}),
       lead: {
         ...input.lead,
         expectedFileFingerprint: lead.wave.fileFingerprint,

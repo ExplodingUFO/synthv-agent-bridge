@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { BridgeError } from "../errors.js";
-import type { planIteration } from "../audio/iteration.js";
+import { bindSearch } from "./search.js";
 import { type LoopConfig, type Call, requireState } from "./contract.js";
-import { bindControl } from "./target.js";
+import { bindControl, matchesValue, type ControlValue } from "./target.js";
 import { prepareRender, waitForRender } from "../audio/render-files.js";
 import { expressionDimensions } from "../audio/expression.js";
 
@@ -13,7 +13,7 @@ interface LoopOptions {
   emit: (event: Record<string, unknown>) => void;
 }
 interface Trial {
-  value: number;
+  value: ControlValue;
   metrics: Record<string, number | null>;
   filePath: string;
   fileFingerprint: string;
@@ -99,14 +99,6 @@ const comparison = z.object({
     referenceVoicedCoverage: z.number().nullable(),
     candidateVoicedCoverage: z.number().nullable(),
   }),
-});
-const decision = z.object({
-  bestIndex: z.number().int().positive(),
-  bestValue: z.number(),
-  nextValue: z.number().nullable(),
-  reason: z.string(),
-  converged: z.boolean(),
-  scores: z.array(z.number().nullable()),
 });
 const panelState = z.object({
   bypassGain: z.boolean().nullable(),
@@ -205,7 +197,7 @@ export async function runLoop(
   call: Call,
   options: LoopOptions,
 ) {
-  const { controls, goals, maxTrials, projectFile } = config;
+  const { goals, maxTrials, projectFile } = config;
   const status = async () =>
     snapshot.parse(await call("sv_status", { operation: "bridge" }));
   const start = await status();
@@ -214,10 +206,10 @@ export async function runLoop(
       start.coherence.writesAllowed,
       "Writes disabled by the current policy.",
     );
-  async function reserveTrial(driver: "native" | "desktop") {
+  async function reserveTrial(driver: "native" | "desktop", edit = true) {
     const { access, coherence } = await status();
     // Keep one write for recovery, even if measuring the new value fails.
-    const needed = driver === "native" ? 3 : 2;
+    const needed = 1 + Number(edit) + Number(driver === "native");
     requireState(
       coherence.writesAllowed &&
         (access?.remainingWrites ?? Infinity) >= needed,
@@ -249,10 +241,7 @@ export async function runLoop(
   };
   checkActive();
   const control = await bindControl(config, call, check);
-  requireState(
-    control.baseline >= controls.min && control.baseline <= controls.max,
-    "Baseline is outside the control range.",
-  );
+  const planStep = bindSearch(config, call, control.baseline);
   const ref = analysis.parse(
     await call("sv_query", {
       action: "detect_vocal_pitch",
@@ -280,22 +269,36 @@ export async function runLoop(
   const expressionRequested = goals.some(({ metric }) =>
     Object.hasOwn(expressionDimensions, metric),
   );
-  const objectives = goals.map(({ metric, tolerance, weight }) => ({
-    metric,
-    tolerance,
-    weight,
-  }));
-  const observe = async (): Promise<Trial> => {
+  const observe = async () => {
     checkActive();
     await control.verify();
     const output = await render();
     checkActive();
     await control.verify();
+    return measure(output);
+  };
+  const measure = async (
+    output: z.output<typeof file>,
+    range?: {
+      startSeconds: number;
+      endSeconds: number;
+      referenceStartSeconds: number;
+    },
+  ): Promise<Trial> => {
+    const source = range
+      ? {
+          ...reference,
+          startSeconds: range.referenceStartSeconds,
+          endSeconds:
+            range.referenceStartSeconds +
+            (range.endSeconds - range.startSeconds),
+        }
+      : reference;
     const candidate = {
       filePath: output.filePath,
       expectedFileFingerprint: output.fileFingerprint,
-      startSeconds: config.startSeconds,
-      endSeconds: config.endSeconds,
+      startSeconds: range?.startSeconds ?? config.startSeconds,
+      endSeconds: range?.endSeconds ?? config.endSeconds,
     };
     const guard = config.timbreGuard;
     const first = trials[0];
@@ -317,7 +320,7 @@ export async function runLoop(
       await call("sv_query", {
         action: "compare_vocal_performance",
         args: {
-          reference,
+          reference: source,
           candidate,
           rightsConfirmed: true,
           pitch: config.pitch,
@@ -433,22 +436,12 @@ export async function runLoop(
       ...(guard && timbre ? { timbre, timbreBlocked } : {}),
     };
   };
-  let plan: ReturnType<typeof planIteration>;
+  let plan: Awaited<ReturnType<typeof planStep>>;
   try {
     while (true) {
       const trial = await observe();
       trials.push(trial);
-      plan = decision.parse(
-        await call("sv_query", {
-          action: "plan_vocal_iteration",
-          args: {
-            controls,
-            goals: objectives,
-            maxTrials,
-            trials: trials.map(({ value, metrics }) => ({ value, metrics })),
-          },
-        }),
-      );
+      plan = await planStep(trials);
       if (trial.needsReview) {
         plan = {
           ...plan,
@@ -481,53 +474,80 @@ export async function runLoop(
       checkActive();
       if (plan.nextValue === null) break;
       requireState(
-        trials.length < maxTrials &&
-          plan.nextValue >= controls.min &&
-          plan.nextValue <= controls.max,
+        trials.length < maxTrials,
         "Trial outside the tuning budget.",
       );
-      await reserveTrial(driver);
+      if (!matchesValue(plan.nextValue, control.current))
+        await reserveTrial(driver);
+      else if (driver === "native") {
+        const { access } = await status();
+        requireState(
+          (access?.remainingWrites ?? Infinity) >= 1,
+          "Insufficient write budget for the baseline repeat.",
+        );
+      }
       checkActive();
-      await control.set(plan.nextValue);
+      await control.set(plan.nextValue, checkActive);
     }
-    const chosen = options.restore ? control.baseline : plan.bestValue;
-    const revisiting = chosen !== control.current;
-    if (revisiting && chosen !== control.baseline) await reserveTrial(driver);
+    const joint = "variables" in config;
+    const chosen =
+      options.restore && !joint ? control.baseline : plan.bestValue;
+    const revisiting = !matchesValue(chosen, control.current);
+    const changed = !matchesValue(chosen, control.baseline);
+    if (changed && (revisiting || joint))
+      await reserveTrial(driver, revisiting);
     checkActive();
-    if (revisiting) await control.set(chosen);
+    if (revisiting) await control.set(chosen, checkActive);
     await control.verify();
-    // Re-measure a re-applied winner. A nondeterministic render may invalidate it.
     let confirmation: Trial | undefined;
-    if (revisiting && !options.restore && chosen !== control.baseline) {
+    const holdouts: Trial[] = [];
+    if (changed && (revisiting || joint)) {
       confirmation = await observe();
-      const validation = decision.parse(
-        await call("sv_query", {
-          action: "plan_vocal_iteration",
-          args: {
-            controls,
-            goals: objectives,
-            maxTrials: 2,
-            trials: [trials[0]!, confirmation].map(({ value, metrics }) => ({
-              value,
-              metrics,
-            })),
-          },
-        }),
-      );
+      const support = trials.slice(0, joint ? 2 : 1);
+      const validation = await planStep([...support, confirmation], true);
       requireState(
         !confirmation.needsReview &&
           !confirmation.timbreBlocked &&
-          validation.bestIndex === 2 &&
+          validation.bestIndex === support.length + 1 &&
           (!plan.converged || validation.converged),
         "The reapplied candidate did not reproduce its improvement.",
       );
     }
+    // Only the frozen winner sees the holdouts. Never feed them back to search.
+    if (joint && (changed || plan.converged))
+      for (const range of config.holdouts) {
+        checkActive();
+        const result = await measure(confirmation ?? trials[0]!, range);
+        holdouts.push(result);
+        const passed =
+          !result.needsReview &&
+          !result.timbreBlocked &&
+          goals.every((g) => {
+            const n = result.metrics[g.metric];
+            return n != null && Math.abs(n) <= g.tolerance;
+          });
+        options.emit({
+          event: "holdout",
+          range,
+          metrics: result.metrics,
+          passed,
+        });
+        if (!passed) {
+          plan = { ...plan, reason: "holdoutReview", converged: false };
+          break;
+        }
+      }
+    checkActive();
+    if (options.restore || plan.reason === "holdoutReview")
+      await control.set(control.baseline);
+    await control.verify();
     return {
       ...summary,
       outcome: options.restore ? "restored" : plan.reason,
       trials,
       ...plan,
       confirmation,
+      ...(joint ? { holdouts } : {}),
       retainedValue: control.current,
       projectWrites: control.writes,
     };
@@ -537,7 +557,7 @@ export async function runLoop(
         [error],
         "Unverified write. Inspect SynthV and its Undo history before retrying.",
       );
-    if (control.current !== control.baseline) {
+    if (!matchesValue(control.current, control.baseline)) {
       try {
         await control.set(control.baseline);
         options.emit({ event: "restored", value: control.current });
