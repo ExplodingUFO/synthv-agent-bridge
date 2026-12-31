@@ -2,6 +2,12 @@
 
 All notable changes will be documented in this file.
 
+## 0.10.0 - Unreleased
+
+- Add two project state queries and six [project file commands](docs/actions.md#project-files). The source build now has 89 actions across 31 queries, 49 commands and 9 UI actions.
+- Open documents on macOS with a PID-targeted document event and verify the full path through the Bridge.
+- Preview opening, creating, saving or closing a project with a fresh project ID. Create a trial copy with SynthV’s Save As and keep the copy open. These commands have no Undo or automatic retry.
+
 ## 0.9.2 - Unreleased
 
 - Reacquire automation curves after opening Undo and before each lane edit. Check identity and the original curve again and skip empty clear operations.

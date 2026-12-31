@@ -31,6 +31,7 @@ import {
 } from "../v3-command-kernel.js";
 import { optionalCommandPolicy } from "../v3-command-policy.js";
 import { acquireChannelLock } from "./channel-lock.js";
+import { runTransitionProbe } from "./project-transition.js";
 import { IpcReceipts } from "./receipts.js";
 import { IpcBudget } from "./request-context.js";
 import { SerialExecutor } from "./serial-executor.js";
@@ -154,6 +155,18 @@ export class FileIpcClient {
     action: BridgeAction,
     payload: Record<string, unknown> = {},
   ): Promise<T> {
+    const probe = runTransitionProbe(this.paths, action, async () => {
+      // The normal queue may already be waiting for our transition lock.
+      const budget = this.requestBudget();
+      const snapshot = await this.getStatus();
+      const token = snapshot.status?.sessionToken;
+      if (snapshot.errorCode) throw new BridgeError("Invalid bridge heartbeat.", snapshot.errorCode);
+      if (!snapshot.connected || !token?.trim()) {
+        throw new BridgeError("SynthV has no active session.", "BRIDGE_NOT_CONNECTED");
+      }
+      return this.sendSerial<T>("get_project_info", payload, budget, token, { transitionProbe: true });
+    });
+    if (probe) return probe;
     payload = commandPayload(payload);
     const budget = this.requestBudget();
     const queuedAtMs = Date.now();
@@ -177,7 +190,7 @@ export class FileIpcClient {
           throw new BridgeError("A live v3 executor is required to reload.", "BRIDGE_NOT_CONNECTED");
         if (Object.keys(payload).length)
           throw new BridgeError("Reload takes no arguments.", "INVALID_ARGUMENT");
-        return this.sendSerial<T>(action, {}, budget, token, build);
+        return this.sendSerial<T>(action, {}, budget, token, { expectedBuild: build });
       }
       return this.sendSerial<T>(action, payload, budget, token);
     });
@@ -206,8 +219,9 @@ export class FileIpcClient {
     payload: Record<string, unknown>,
     budget: IpcBudget,
     token: string | undefined,
-    expectedBuild: string = EXECUTOR_BUILD_ID,
+    options: { expectedBuild?: string; transitionProbe?: true } = {},
   ): Promise<T> {
+    const expectedBuild = options.expectedBuild ?? EXECUTOR_BUILD_ID;
     const category = optionalCommandPolicy(action)?.category;
     const write = payload._preview !== true &&
       (category === "edit" || category === "delete" || category === "transaction");
@@ -229,13 +243,14 @@ export class FileIpcClient {
     const { directory, requestFile, processingFile } = this.paths;
     await fs.mkdir(directory, { recursive: true });
     const lockStart = Date.now();
-    const release = await acquireChannelLock(this.config, requestId, budget);
+    const release = options.transitionProbe ? undefined
+      : await acquireChannelLock(this.config, requestId, budget);
 
     try {
       traceStage("ipcLocked", { action, durationMs: Date.now() - lockStart });
       await this.checkSession(budget, token, expectedBuild);
       const receipts = token ? new IpcReceipts(directory, token) : undefined;
-      await this.prepareChannel(token, receipts);
+      await this.prepareChannel(options.transitionProbe ? undefined : token, receipts);
       const writer = write ? receipts : undefined;
       const raw = JSON.stringify(envelope) + "\n";
       // Persist correlation before Lua can claim the request, even if we exit.
@@ -267,7 +282,7 @@ export class FileIpcClient {
         throw new BridgeUnavailableError("Unable to read the SynthV response.", details);
       }
     } finally {
-      await release().catch(() => undefined);
+      await release?.().catch(() => undefined);
     }
   }
 

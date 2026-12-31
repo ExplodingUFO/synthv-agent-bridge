@@ -2,16 +2,14 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中之一调用，没有一个是
-独立的 MCP 工具。需要某个动作的参数结构时，用 `sv_describe` 加 `action` 名称
-获取当前版本，不要把结构抄进提示词。
+0.10.0 源码版通过 6 个 MCP 工具提供 89 个动作，包括 31 个查询、49 个命令和 9 个界面动作。用 `sv_describe` 加 `action` 名称获取当前参数结构。
 
 | 工具 | 执行内容 |
 |---|---|
 | `sv_status` | 用 `operation` 指定 `bridge`、`host`（含编辑范围）、`ping`、`reload`、`diagnostics`、`receipt`（带 `traceId`）或 `stopWrites`（停止工程写入和本地导出，直至 MCP 重启）。 |
 | `sv_describe` | 列出动作，或用 `action` 获取参数结构。传入 `contextId` 查看模式、目标和守卫范围。 |
 | `sv_query` | 顶层 `fields` 选取结果字段，`noteFields` 选取音符列，始终保留 `noteIndex`。 |
-| `sv_command` | 编辑或删除。顶层 `preview: true` 只预检，不写入、不产生撤销记录。正式提交会重新预检。 |
+| `sv_command` | 管理工程、编辑内容或导出文件。顶层 `preview: true` 只预检，不写入、不产生撤销记录。正式提交会重新预检。 |
 | `sv_ui` | 界面动作。 |
 | `sv_review` | `operation: "status"`，读取可选侧栏的状态。 |
 
@@ -37,6 +35,8 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 | 动作 | 用途 |
 |---|---|
+| `get_project_state` | 传 `{}` 立即读取当前工程状态。 |
+| `wait_project_ready` | 传 `{filePath?, timeoutMs?}` 等待工程就绪，可指定目标文件，默认等待 15 秒。 |
 | `get_project_info` | 工程文件、计时、播放、宿主和当前编辑器位置。 |
 | `get_script_data` | 分页列出 `synthv-agent-bridge.*` 公开键或读取单个值（JSON 上限 16 KiB）。内部 Retake 标识不对外开放。 |
 | `list_tracks` | 分页列出轨道摘要，包括音符组数、音符数和混音器状态。 |
@@ -66,6 +66,25 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `plan_vocal_iteration` | 给出单参数上下界、分辨率、单步上限和带方向的试探步长。先传基准，再传最多 31 次实测值。每个目标传一个带符号的残差（测量值减目标值）。返回归一化误差、最佳试验值、下一步或停止原因。 |
 | `analyze_audio_window` | 传本地 WAV 绝对路径、`rightsConfirmed: true` 和工程秒数区间 `[startSeconds, endSeconds)`。局部渲染用 `fileStartSeconds` 标注文件起点。返回 SHA-256 指纹、电平、频谱主峰和最多 8 个时间窗摘要。用 `spectrum: {offset: 0, limit: 128}` 读取平均频谱的 dBFS 频点，按 `nextOffset` 翻页并传回 `expectedFileFingerprint`。 |
 | `inspect_score_file` | 不改动 SynthV 地预览本地 MusicXML 或 MIDI 文件，并返回其 SHA-256 守卫。 |
+
+### 工程文件操作
+
+两个状态查询均返回 `{ready, reason?, projectId?, fileName, dirty, native?}`。确认 `ready` 为真后，将最新的 `projectId` 填入 `args.expectedProjectId`。下列六个 `sv_command` 动作都必填此项。用顶层 `preview: true` 预检，可选的 `args.timeoutMs` 控制回读等待时间，默认 15 秒。
+
+打开、另存为和创建试验副本时，须在 `args.filePath` 传入本地 `.svp` 绝对路径。打开、新建、关闭工程和创建试验副本都要求当前工程没有未保存的修改（`dirty: false`）。
+
+| 动作 | SynthV 中的效果 |
+|---|---|
+| `open_project` | 打开 `filePath` 指定的已有文件。 |
+| `new_project` | 切换到空白工程。 |
+| `close_project` | 关闭当前工程并停留在空白工程。macOS 没有“关闭”菜单项，使用“新建”切换。 |
+| `save_project` | 原地保存，仅适用于已有文件名的工程。 |
+| `save_project_as` | 另存到新的 `filePath`，允许有未保存的修改，禁止覆盖已有文件。 |
+| `create_trial_project` | 从已保存且无变更的工程出发，用 SynthV 的“另存为”写入新的 `filePath`，并停留在副本。 |
+
+**这些操作无法撤销，也不会自动重试。** 切换或超时后，重新读取工程状态并获取新的编辑 Context。驱动不会自动确认丢弃修改或覆盖文件。
+
+macOS 的 `open_project` 直接将工程交给指定的 SynthV 进程，无需 Finder 或打开面板。辅助功能负责核验窗口状态，另存为和创建试唱副本会使用 SynthV 的保存面板。Windows UIA 仅经模拟验证。Linux 可选用 AT-SPI，仅支持 `inspect`、`new`、`close` 和 `save`。多实例须分别使用独立的 IPC 目录，并在各自的 MCP 服务环境中将 `SYNTHV_AGENT_PROJECT_PID` 设为对应的 SynthV 进程 ID。
 
 ### 编辑（`sv_command`）
 
@@ -141,7 +160,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 ## Context 与守卫
 
-写入前必须证明目标自读取以来没有被改动过。
+编辑工程内容前必须证明目标自读取以来没有被改动过。
 
 - 用 `sv_query` 加 `contextMode: "writeIntent"` 读取，结果里会带一个
   `contextId`。它把定位信息和指纹保存在 MCP 服务器的内存中。
@@ -212,7 +231,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 这两种情况都会在写入前失败，所以 Context 复用过头只会多一次被拒绝的调用，不会
 改错东西。
 
-**撤销。** 实际工程修改使用一条 SynthV 撤销记录。本地 WAV 导出不创建工程撤销记录。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
+**撤销。** 编辑工程内容使用一条 SynthV 撤销记录。工程文件操作和本地 WAV 导出不创建撤销记录。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
 **编辑 → 撤销**，再重新读取或重试。
 
 ## 分页与紧凑响应

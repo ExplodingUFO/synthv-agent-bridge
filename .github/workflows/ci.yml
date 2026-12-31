@@ -104,11 +104,14 @@ jobs:
           done
       - name: Check the macOS native helper build
         if: runner.os == 'macOS'
-        run: test -x dist/native/render-macos
-      - name: Test silent rendering and tuning without a live host
+        run: test -x dist/native/render-macos && test -x dist/native/project-macos
+      - name: Test project management, silent rendering and tuning without a live host
         run: >-
           node --test dist/tests/render-windows.test.js dist/tests/render-command.test.js
           dist/tests/ipc-receipts.test.js dist/tests/ipc-lifecycle.test.js
+          dist/tests/project-driver.test.js dist/tests/project-macos.test.js dist/tests/project-windows.test.js dist/tests/project-linux.test.js
+          dist/tests/project-state.test.js dist/tests/project-transition.test.js
+          dist/tests/project-surface.test.js dist/tests/project-lifecycle.test.js
           dist/tests/phrase-trial.test.js dist/tests/phrase-trial-cli.test.js
           dist/tests/audio-acoustics.test.js dist/tests/audio-masking.test.js dist/tests/response-model.test.js
           dist/tests/tuning-fusion.test.js dist/tests/tuning-fusion-public.test.js dist/tests/phrase-discovery.test.js

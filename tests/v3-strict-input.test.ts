@@ -11,11 +11,36 @@ import { commandPayload } from "../src/command-preview.js";
 import { loadConfig } from "../src/config.js";
 import { toPublicError } from "../src/errors.js";
 import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import { LOCAL_ACTIONS } from "../src/local-actions.js";
+import { BRIDGE_ACTIONS } from "../src/protocol.js";
+import {
+  STAGE3_QUERY_ACTIONS,
+  STAGE3_VERIFIED_WRITE_ACTIONS,
+} from "../src/release-validation-v3.js";
 import { createServer } from "../src/server.js";
 import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
 import { invalidInput } from "../src/v3-input.js";
 
 type Args = Record<string, unknown>;
+
+const projectQueries = ["get_project_state", "wait_project_ready"];
+const projectCommands = [
+  "open_project", "new_project", "save_project", "save_project_as",
+  "close_project", "create_trial_project",
+];
+
+test("project lifecycle actions stay local and only reads enter Stage 3", () => {
+  const local = new Set<string>(LOCAL_ACTIONS);
+  const bridge = new Set<string>(BRIDGE_ACTIONS);
+  const reads = new Set<string>(STAGE3_QUERY_ACTIONS);
+  const writes = new Set<string>(STAGE3_VERIFIED_WRITE_ACTIONS);
+  for (const action of [...projectQueries, ...projectCommands]) {
+    assert.ok(local.has(action), action);
+    assert.equal(bridge.has(action), false, action);
+    assert.equal(reads.has(action), projectQueries.includes(action), action);
+    assert.equal(writes.has(action), false, action);
+  }
+});
 
 async function fixture(t: TestContext, actions?: string[]) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "sv-strict-"));
@@ -156,8 +181,8 @@ test("script_data binds index only for indexed metadata targets", async (t) => {
   assert.equal(sent.length, 3);
 });
 
-test("SDK discovery and one-note Context previews preserve guards and dictionaries", async (t) => {
-  const { call, sent, client } = await fixture(t);
+test("SDK discovery lists project lifecycle actions without executing them", async (t) => {
+  const { call, sent, client, status } = await fixture(t);
   const { tools } = await client.listTools();
   assert.equal(tools.length, 6);
   const command = tools.find(tool => tool.name === "sv_command")!.inputSchema;
@@ -165,7 +190,23 @@ test("SDK discovery and one-note Context previews preserve guards and dictionari
   assert.equal(command.additionalProperties, false);
   assert.equal((command.properties?.preview as Args).default, false);
   const catalog = await call("sv_describe", {});
-  assert.equal(Object.values(catalog.categories).flat().length, 81);
+  const actions = Object.values(catalog.categories).flat();
+  assert.equal(actions.length, 89);
+  assert.equal(new Set(actions).size, 89);
+  for (const action of projectQueries) {
+    assert.ok(catalog.categories.read.includes(action), action);
+  }
+  for (const action of projectCommands) {
+    const [description] = (await call("sv_describe", { action })).actions;
+    assert.equal(description.tool, "sv_command", action);
+    assert.equal(description.undoRecords, 0, action);
+  }
+  assert.equal(status.mock.callCount(), 0);
+  assert.deepEqual(sent, []);
+});
+
+test("one-note Context previews preserve guards and dictionaries", async (t) => {
+  const { call, sent } = await fixture(t);
   const page = await call("sv_query", {
     action: "get_track_notes", contextMode: "writeIntent",
     args: { trackIndex: 1, limit: 1 },

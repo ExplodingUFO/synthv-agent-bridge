@@ -2,16 +2,15 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-The MCP server registers six tools. Every SynthV action below runs through one
-of them; none is a standalone MCP tool. Ask `sv_describe` with an `action` name
-for its current schema instead of copying schemas into a prompt.
+The 0.10.0 source build exposes 89 actions through six MCP tools, with 31 queries,
+49 commands and 9 UI actions. Ask `sv_describe` with an `action` name for its current schema.
 
 | Tool | Runs |
 |---|---|
 | `sv_status` | Set `operation` to `bridge`, `host` (edit limits), `ping`, `reload`, `diagnostics`, `receipt` (with `traceId`) or `stopWrites` (blocks project writes and local exports until MCP restart). |
 | `sv_describe` | List actions or supply `action` for a schema. Inspect a `contextId` for its mode, target and guard coverage. |
 | `sv_query` | Read with top-level `fields` for root keys and `noteFields` for note columns. `noteIndex` stays visible. |
-| `sv_command` | Edit or delete. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
+| `sv_command` | Manage projects, edit content or export files. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
 | `sv_ui` | UI actions. |
 | `sv_review` | `operation: "status"` for the optional side panel. |
 
@@ -39,6 +38,8 @@ After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "d
 
 | Action | Purpose |
 |---|---|
+| `get_project_state` | Pass `{}` to read the active project immediately. |
+| `wait_project_ready` | Pass `{filePath?, timeoutMs?}` to wait for readiness, optionally for a specific file. The default wait is 15 seconds. |
 | `get_project_info` | Project file, timing, playback, host and current editor location. |
 | `get_script_data` | List public `synthv-agent-bridge.*` keys or get one value (up to 16 KiB of JSON). Internal Retake IDs stay private. |
 | `list_tracks` | A page of Track summaries with Group and note counts and mixer state. |
@@ -68,6 +69,36 @@ After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "d
 | `plan_vocal_iteration` | Provide one control's bounds, resolution, maximum step and signed probe step. Supply the baseline first, then up to 31 more measured values. Each trial contains one signed residual (measurement minus target) per goal. Returns normalized scores, the best trial and a next value or a stop reason. |
 | `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
+
+### Project files
+
+Both state queries return `{ready, reason?, projectId?, fileName, dirty, native?}`.
+When `ready` is true, use the latest `projectId` as `args.expectedProjectId` for
+all six `sv_command` actions below. Preview with top-level `preview: true`.
+Optional `args.timeoutMs` sets the readback wait (default 15 seconds).
+
+Open, Save As and trial copies require an absolute local `.svp` path in
+`args.filePath`. Open, New, Close and trial copies require `dirty: false`.
+
+| Action | Effect in SynthV |
+|---|---|
+| `open_project` | Open the existing file at `filePath`. |
+| `new_project` | Switch to a blank project. |
+| `close_project` | Leave a blank project open. On macOS this uses New because there is no Close menu item. |
+| `save_project` | Save the current project in place. It must already have a filename. |
+| `save_project_as` | Save to a new `filePath`, including any unsaved changes. Never overwrite an existing file. |
+| `create_trial_project` | Start from a saved, unchanged project. Use SynthV’s Save As with a new `filePath` and stay in the copy. |
+
+**No Undo or automatic retry.** After a switch or timeout, reread the active
+project and obtain fresh edit contexts. The driver never confirms a discard or overwrite prompt.
+
+On macOS, `open_project` sends the document directly to the selected Studio
+process. No Finder or Open dialog is involved. AX verifies window state and
+controls the Save As panel for new files and trial copies. Windows
+UIA has simulation coverage only. Optional Linux AT-SPI supports only
+`inspect`, `new`, `close` and `save`. For multiple instances, give each a separate
+IPC directory and set `SYNTHV_AGENT_PROJECT_PID` in each server environment to
+the corresponding SynthV process ID.
 
 ### Edit (`sv_command`)
 
@@ -143,7 +174,7 @@ After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "d
 
 ## Contexts and guards
 
-A write needs proof that its target has not changed since it was read.
+Content edits need proof that the target has not changed since it was read.
 
 - Read with `sv_query` and `contextMode: "writeIntent"`. The result carries a
   `contextId` that stores locators and fingerprints in the MCP server's
@@ -214,7 +245,7 @@ batches as long as every targeted note is unchanged. Read again in two cases:
 Both cases fail before writing, so reusing a Context too long costs a rejected
 call, never a wrong edit.
 
-**Undo.** A project change uses one SynthV Undo record. Local WAV exports use none. If a failure reports `undoRequired: true`, use
+**Undo.** A content edit uses one SynthV Undo record. Project file commands and local WAV exports use none. If a failure reports `undoRequired: true`, use
 **Edit → Undo** once in SynthV before reading again or retrying.
 
 ## Paging and compact responses

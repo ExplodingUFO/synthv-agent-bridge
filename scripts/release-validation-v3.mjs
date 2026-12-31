@@ -173,6 +173,8 @@ function queryArguments(action, target, scoreFile, waveFile, analysisId) {
     case "convert_pitch":
       return { pitch: 60 };
     case "get_project_info":
+    case "get_project_state":
+    case "wait_project_ready":
       return {};
     case "inspect_score_file":
       return { filePath: scoreFile, previewNoteLimit: 1 };

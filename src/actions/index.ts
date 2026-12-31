@@ -16,6 +16,7 @@ import { registerTuning } from "./tuning.js";
 import { registerAutomation } from "./automation.js";
 import { registerVocalAnalysis } from "./vocal-analysis.js";
 import { registerIteration } from "./iteration.js";
+import { registerProject } from "./project.js";
 import { registerDiction } from "./diction.js";
 import { registerListening } from "./listening.js";
 import { registerAudio } from "./audio.js";
@@ -47,6 +48,7 @@ export function createActionDefinitions(services: Services) {
   registerListening(dependencies);
   registerDiction(dependencies);
   registerIteration(dependencies);
+  registerProject(dependencies);
   registerVocalAnalysis(dependencies);
   const definitions = dependencies.actions.definitions;
   assertV3CommandPolicyCatalog(definitions);

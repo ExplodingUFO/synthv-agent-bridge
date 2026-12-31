@@ -6,7 +6,7 @@ type Details = Record<string, unknown>;
 const FAILURE_PHASES = new Set([
   "guarded", "ipcQueued", "ipcPublished", "ipcClaimed", "resolveDependencies",
   "dependentPreflight", "execute", "preflighted", "resolved", "mutated",
-  "freshRead", "projected", "readback", "renderReadback",
+  "freshRead", "projected", "readback", "renderReadback", "projectReadback",
 ]);
 
 export function isFailurePhase(value: unknown): value is string {
@@ -51,6 +51,7 @@ function publicIssue(issue: Details): Details {
 
 const FLAGS = [
   "outcomeUnknown", "partialWritePossible", "undoRequired", "undoOpened", "restored",
+  "triggered",
 ];
 const COUNTS = [
   "trackIndex", "groupIndex", "noteIndex", "failedStepIndex", "completedStepCount",

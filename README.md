@@ -108,7 +108,7 @@ For a custom script location, choose **Scripts → Open Scripts Folder** and pas
 | Compare vocals | “Align the two vocal clips. Compare pitch shape, dynamics and vibrato, and tell me how much voiced audio matched.” |
 | Export silently | “Save seconds 12–18 from the lead and harmony as separate WAVs and show their spectral peaks.” |
 
-A preview shows the proposed changes. Each applied project edit creates one SynthV Undo record. Choose the singer in SynthV and share the Vocal Mode names from its panel when editing singing styles.
+Preview changes first. Each edit to project content creates one SynthV Undo record. Choose the singer in SynthV and share the Vocal Mode names from its panel when editing singing styles.
 
 ### Silent rendering and tuning
 
@@ -144,7 +144,11 @@ The packages also include [joint Voice trials](docs/actions.md#joint-voice-trial
 
 ## MCP interface
 
-The **0.9.2 source build** exposes 81 actions through six tools on protocol v3. The downloads above install v0.8.4.
+The **0.10.0 source build** exposes 89 actions through six tools on protocol v3, with 31 queries, 49 commands and 9 UI actions. The downloads above install v0.8.4.
+
+On macOS, `open_project` sends a local `.svp` directly to the selected Studio process without opening Finder or a file picker.
+
+**Try edits on a copy.** Save your work, then ask the assistant to check the current project and preview `create_trial_project` with a new local `.svp` path. On apply, SynthV uses Save As and leaves the copy open. [Project commands](docs/actions.md#project-files) have no Undo. Check the active project again before editing.
 
 Discover up to 32 automation lanes in one phrase read, preview a local blend and check changes outside the edit. The [phrase trial runner](docs/actions.md#single-phrase-trials) compares up to eight candidates with a baseline, protects timbre and tests held-out windows. Use `analyze_vocal_acoustics` for phone-level measurements and `analyze_parameter_sensitivity` to model how a singer responds to one or two controls.
 
@@ -155,7 +159,7 @@ Use `sv_describe` to discover each action's inputs and availability.
 | `sv_status` | Check the connection, editor capabilities and command receipts |
 | `sv_describe` | Discover actions, schemas and target context |
 | `sv_query` | Read the project or analyze local audio |
-| `sv_command` | Preview edits, apply changes, render and slice WAVs |
+| `sv_command` | Manage project files, preview and apply edits, render and slice WAVs |
 | `sv_ui` | Control selection, view and playback |
 | `sv_review` | Inspect sidebar status |
 

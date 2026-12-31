@@ -36,12 +36,13 @@ import {
 import { createV3Runtime } from "./v3-surface.js";
 import { invalidInput, validateActionInput } from "./v3-input.js";
 import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
-import { commandPolicyFor } from "./v3-command-policy.js";
+import { commandPolicyFor, optionalCommandPolicy } from "./v3-command-policy.js";
 
 function runRequest(
   signal: AbortSignal,
   phase: string,
   operation: () => Promise<JsonRecord>,
+  projectCommand = false,
 ): Promise<CallToolResult> {
   return runWithIpcRequest(signal, () =>
     runWithTrace(async () => {
@@ -56,7 +57,21 @@ function runRequest(
           error instanceof BridgeError
             ? failurePhaseForCode(error.code, phase, error.details)
             : phase;
-        return jsonResult(failedOutcome(error, failurePhase), true);
+        const failure = failedOutcome(error, failurePhase);
+        if (projectCommand) {
+          failure.undoRequired = false;
+          failure.undoRecords = 0;
+          if (failure.wrote !== false) {
+            // A native operation has no IPC write receipt and cannot be replayed.
+            failure.phase = "projectReadback";
+            failure.retry = "inspect_project_state";
+            failure.recovery = {
+              tool: "sv_query",
+              arguments: { action: "get_project_state" },
+            };
+          }
+        }
+        return jsonResult(failure, true);
       }
     }),
   );
@@ -541,7 +556,7 @@ export function registerV3Facade(
       },
     },
     (input, extra) =>
-      runRequest(extra.signal, "freshRead", () => runtime.query(input)),
+      runRequest(extra.signal, "freshRead", () => runtime.query(input, extra.signal)),
   );
 
   registerTool(
@@ -549,7 +564,7 @@ export function registerV3Facade(
     {
       title: "Command SynthV",
       description:
-        "Preflight or apply an edit with one Undo boundary. Local audio export writes new files with no project changes or Undo.",
+        "Preflight or apply an edit with one Undo boundary. Native project lifecycle commands and local file exports create no host Undo record. Inspect project state before retrying a lifecycle command.",
       inputSchema: {
         action: actionSchema,
         args: argsSchema,
@@ -597,6 +612,16 @@ export function registerV3Facade(
             input.action,
             input.args,
           );
+          if (postconditionStrategy === "projectReadback") {
+            if (input.expectedEffect === "mustChange")
+              throw new BridgeError(
+                "Project lifecycle commands cannot guarantee a change.",
+                "UNSUPPORTED_HOST_CAPABILITY",
+              );
+            // The native handler verifies the project identity and executor
+            // itself. Pinning the original session would block its readback.
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
           if (postconditionStrategy !== "fileReadback")
             await assertCoherentExecutor(runtime);
           if (
@@ -638,6 +663,7 @@ export function registerV3Facade(
               )) as V3CommandDispatchResult,
           });
         },
+        optionalCommandPolicy(input.action)?.postconditionStrategy === "projectReadback",
       ),
   );
 

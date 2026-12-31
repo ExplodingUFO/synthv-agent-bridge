@@ -4,7 +4,7 @@ import type { SessionAccess } from "./access-policy.js";
 import { EXECUTOR_BUILD_ID } from "./build-info.js";
 import type { JsonRecord } from "./records.js";
 import { LOCAL_ACTIONS } from "./local-actions.js";
-import { optionalCommandPolicy } from "./v3-command-policy.js";
+import { isProjectStateQuery, optionalCommandPolicy } from "./v3-command-policy.js";
 
 export interface SidebarBuildIdentity {
   readonly state: "absent" | "stale" | "matched" | "mismatch";
@@ -28,13 +28,14 @@ export function connectionHealth(
   const unavailable = channel === "unavailable";
   const canRead = queryProjectionActionNames().some(
     (name) =>
-      BRIDGE_ACTIONS.some((action) => action === name) && access.allows(name),
+      (isProjectStateQuery(name) || BRIDGE_ACTIONS.some((action) => action === name)) &&
+      access.allows(name),
   );
   const transportReady =
     !unverifiedReload && active && matched && !busy && !unavailable;
   const readyForHostReads = transportReady && canRead;
   const readyForOfflineAnalysis = LOCAL_ACTIONS.some(
-    (name) => !optionalCommandPolicy(name) && access.allows(name),
+    (name) => !isProjectStateQuery(name) && !optionalCommandPolicy(name) && access.allows(name),
   );
   const mismatches = [];
   if (status && status.executorBuildId !== EXECUTOR_BUILD_ID)
