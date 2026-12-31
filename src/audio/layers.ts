@@ -1,8 +1,17 @@
 import { BridgeError } from "../errors.js";
 import { integratedLufs } from "./loudness.js";
-import { readWaveWindow } from "./wave.js";
+import { shortTermAtEnds } from "./masking-loudness.js";
+import { readMappedWave } from "./wave.js";
+import {
+  compareLayerWindow,
+  pairedDoubles,
+  measureLayerWindow,
+  validateLayerWindows,
+  windowMeasurement,
+  type LayerWindow,
+} from "./masking.js";
 
-const roles = [
+const originalRoles = [
   "synth",
   "dry",
   "doubles",
@@ -10,6 +19,8 @@ const roles = [
   "accompaniment",
   "mix",
 ] as const;
+const splitRoles = ["doubleLeft", "doubleRight", "lowOctave"] as const;
+const roles = [...originalRoles, ...splitRoles] as const;
 type Role = (typeof roles)[number];
 
 interface LayerSource {
@@ -20,6 +31,7 @@ interface LayerSource {
 
 export interface LayerComparison {
   layers: Partial<Record<Role, LayerSource | undefined>>;
+  windows?: LayerWindow[] | undefined;
   startSeconds: number;
   endSeconds: number;
   rightsConfirmed: true;
@@ -44,15 +56,23 @@ function section(rate: number, cutoff: number, highPass: boolean) {
   };
 }
 
-async function measureLayer(source: LayerSource, times: readonly number[]) {
+async function measureLayer(
+  source: LayerSource,
+  times: readonly number[],
+  windows: LayerWindow[],
+  role: Role,
+) {
   const { fileStartSeconds = 0 } = source;
-  const { pcm, sampleRate, fileFingerprint, startFrame, endFrame } =
-    await readWaveWindow(
-      source.filePath,
-      times[0]! - fileStartSeconds,
-      times.at(-1)! - fileStartSeconds,
-      source.expectedFileFingerprint,
-    );
+  const wave = await readMappedWave(
+    source.filePath,
+    () => ({
+      startSeconds: times[0]!,
+      endSeconds: times.at(-1)!,
+      fileStartSeconds,
+    }),
+    source.expectedFileFingerprint,
+  );
+  const { pcm, sampleRate, fileFingerprint, startFrame, endFrame } = wave;
   const loudnessLufs = integratedLufs(pcm, sampleRate);
   const hp = section(sampleRate, 2000, true);
   const lp = sampleRate > 8000 ? section(sampleRate, 4000, false) : null;
@@ -112,9 +132,20 @@ async function measureLayer(source: LayerSource, times: readonly number[]) {
   const first = active.indexOf(1);
   const last = active.lastIndexOf(1);
   const frames = endFrame - startFrame;
+  const shortTerm = shortTermAtEnds(
+    pcm,
+    sampleRate,
+    windows.map(
+      (w) =>
+        Math.round((w.endSeconds - fileStartSeconds) * sampleRate) - startFrame,
+    ),
+  );
   // A fractional final bin can round to zero samples in only one stem.
   const rightCensored = last >= 0 && offsets[last + 1] === frames;
   return {
+    windows: windows.map((w, i) =>
+      measureLayerWindow(wave, fileStartSeconds, w, gate, role, shortTerm[i]!),
+    ),
     power,
     band,
     active,
@@ -230,6 +261,8 @@ export async function compareVocalLayers(input: LayerComparison) {
       "Select a shared window of up to 30 seconds.",
       "INVALID_AUDIO_WINDOW",
     );
+  if (input.windows)
+    validateLayerWindows(input.windows, startSeconds, endSeconds);
   const times = [startSeconds];
   for (let i = 1; i * STEP_MS < 30_000; i++) {
     const t = startSeconds + (i * STEP_MS) / 1000;
@@ -239,7 +272,10 @@ export async function compareVocalLayers(input: LayerComparison) {
   times.push(endSeconds);
   const data = new Map<Role, Layer>();
   for (const role of supplied)
-    data.set(role, await measureLayer(layers[role]!, times));
+    data.set(
+      role,
+      await measureLayer(layers[role]!, times, input.windows ?? [], role),
+    );
 
   // With no lead, two supplied layers can still be compared in time.
   // The mix can be a clock reference but never stands in for a dry stem.
@@ -247,7 +283,7 @@ export async function compareVocalLayers(input: LayerComparison) {
   const reference =
     lead ??
     (supplied.length < 2 ? null : data.has("mix") ? "mix" : supplied[0]!);
-  const comparisons = [];
+  const comparisons: ReturnType<typeof compare>[] = [];
   if (data.has("synth") && data.has("dry"))
     comparisons.push(
       compare("synth", data.get("synth")!, "dry", data.get("dry")!, times),
@@ -260,7 +296,37 @@ export async function compareVocalLayers(input: LayerComparison) {
         );
     }
   }
+  // Preserve the original missing-layer vocabulary for legacy requests.
+  const reportedRoles =
+    input.windows || splitRoles.some((role) => data.has(role))
+      ? roles
+      : originalRoles;
+  const windows = input.windows?.map((w, i) => ({
+    ...w,
+    pairedDoubles: pairedDoubles(
+      data.get("doubleLeft")?.windows[i],
+      data.get("doubleRight")?.windows[i],
+    ),
+    layers: Object.fromEntries(
+      Array.from(data, ([role, item]) => [role, item.windows[i]!.summary]),
+    ),
+    comparisons: comparisons.map(({ reference, layer }) => ({
+      reference,
+      layer,
+      fileStartDeltaMs: Math.round(
+        1000 *
+          (data.get(layer)!.summary.fileStartSeconds -
+            data.get(reference)!.summary.fileStartSeconds),
+      ),
+      ...compareLayerWindow(
+        data.get(reference)!.windows[i]!,
+        data.get(layer)!.windows[i]!,
+        reference === lead && layer !== "mix" && layer !== "dry",
+      ),
+    })),
+  }));
   return {
+    ...(windows ? { windows, windowMeasurement } : {}),
     analysisVersion: 1,
     startSeconds,
     endSeconds,
@@ -281,7 +347,7 @@ export async function compareVocalLayers(input: LayerComparison) {
     layers: Object.fromEntries(
       Array.from(data, ([role, item]) => [role, item.summary]),
     ),
-    missingLayers: roles.filter((role) => !data.has(role)),
+    missingLayers: reportedRoles.filter((role) => !data.has(role)),
     inactiveLayers: supplied.filter((role) => data.get(role)!.first < 0),
     comparisons,
     rootCause: null,

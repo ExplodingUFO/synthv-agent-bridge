@@ -2,16 +2,15 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-The MCP server registers six tools. Every SynthV action below runs through one
-of them; none is a standalone MCP tool. Ask `sv_describe` with an `action` name
-for its current schema instead of copying schemas into a prompt.
+The 0.10.0 source build exposes 89 actions through six MCP tools, with 31 queries,
+49 commands and 9 UI actions. Ask `sv_describe` with an `action` name for its current schema.
 
 | Tool | Runs |
 |---|---|
-| `sv_status` | Use `bridge`, `host` (includes edit limits), `ping`, `reload`, `diagnostics`, `receipt` (with `traceId`) or `stopWrites` until MCP restart. |
+| `sv_status` | Set `operation` to `bridge`, `host` (edit limits), `ping`, `reload`, `diagnostics`, `receipt` (with `traceId`) or `stopWrites` (blocks project writes and local exports until MCP restart). |
 | `sv_describe` | List actions or supply `action` for a schema. Inspect a `contextId` for its mode, target and guard coverage. |
 | `sv_query` | Read with top-level `fields` for root keys and `noteFields` for note columns. `noteIndex` stays visible. |
-| `sv_command` | Edit or delete. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
+| `sv_command` | Manage projects, edit content or export files. Set top-level `preview: true` to preflight without writing or opening Undo. Applying runs preflight again. |
 | `sv_ui` | UI actions. |
 | `sv_review` | `operation: "status"` for the optional side panel. |
 
@@ -23,6 +22,8 @@ Conventions:
   quarter note) unless a field name says `absolute`.
 - Playback and `*Seconds` fields are seconds.
 
+**Connection recovery.** Check `sv_status` with `operation: "bridge"` for `readyForHostReads`, `readyForWrites`, `readyForOfflineAnalysis` and `connection.nextAction`. A build mismatch can still allow local WAV analysis. On a busy channel, use `waitForReadyMs` (0–10000) before retrying a read. After explicit `reload`, verify readiness and refresh contexts. For an uncertain write, check `operation: "receipt"` with `traceId` and reread the target. Never replay it automatically. Inspect pending render outputs separately.
+
 ## Catalog
 
 Two labels mark actions that are not fully verified:
@@ -31,10 +32,14 @@ Two labels mark actions that are not fully verified:
   due to native crash risk. Their schemas remain available for diagnostics.
 - **Experimental.** The action still needs its own real-host acceptance.
 
+After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "diagnostics"` and the original `traceId`. If available, `lastHostBoundary` identifies the last stage entered, including the 1-based curve index. The outcome remains unknown. Inspect the project before another write.
+
 ### Read (`sv_query`)
 
 | Action | Purpose |
 |---|---|
+| `get_project_state` | Pass `{}` to read the active project immediately. |
+| `wait_project_ready` | Pass `{filePath?, timeoutMs?}` to wait for readiness, optionally for a specific file. The default wait is 15 seconds. |
 | `get_project_info` | Project file, timing, playback, host and current editor location. |
 | `get_script_data` | List public `synthv-agent-bridge.*` keys or get one value (up to 16 KiB of JSON). Internal Retake IDs stay private. |
 | `list_tracks` | A page of Track summaries with Group and note counts and mixer state. |
@@ -44,7 +49,7 @@ Two labels mark actions that are not fully verified:
 | `get_note_phoneme_data` | User and computed phonemes, phoneset overrides and per-phoneme attributes. |
 | `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. Set `args.useArrangementSelection: true` to target the only selected vocal group even when the piano roll is focused elsewhere. |
 | `get_computed_group_data` | Computed phonemes, rap attributes and optional pitch samples. |
-| `get_note_retakes` | Take count and Bridge-tracked Take IDs. |
+| `get_note_retakes` | Read `takeCount`, `defaultTakeId` (0) and `trackedTakeIds`. The Bridge tracks only its own generated IDs. The active Take and synthesis seed remain unverified. |
 | `get_pitch_controls` | Smart Pitch points and curves. |
 | `get_automation` | A parameter's definition, interpolation and a summary or closed range of points. |
 | `sample_automation` | Curve values at given positions, native or linear. |
@@ -56,13 +61,44 @@ Two labels mark actions that are not fully verified:
 | `resolve_vocal_timeline` | Map selected notes, explicit indices or an offline `score` through the project tempo map and Group offset to video seconds and integer `source` frames. |
 | `analyze_sung_diction` | Supply `lead` and optional `reference`. Estimate voicing and frication on a 2–5 ms grid with one neighbor each side. Use `responseMode: "full"` for intervals and evidence. Page with `offset` and `limit`. |
 | `plan_diction_trial` | Supply `analysisId`, `writeScope` and explicit phoneme deltas. Inspect the baseline, individual and combined changes including original values and neighboring notes. |
-| `compare_vocal_layers` | Pass a timeline window and available `layers` from synth, dry, doubles, effects, accompaniment and mix. Inspect delays, band overlap, tails and missing sources. |
+| `analyze_vocal_acoustics` | Measure authorized local WAV `source` and optional `reference` at `hopMs` 5 or 10 (default). Inspect F0, bands, HNR, CPP and reliability. Page with `offset` and `limit` (0–64). Pin each `expectedFileFingerprint` after page one. |
+| `compare_vocal_layers` | Align available `layers` by `fileStartSeconds` using `synth`, `dry`, `doubles`, `doubleLeft`, `doubleRight`, `lowOctave`, `effects`, `accompaniment` or `mix`. Optional `windows` add band overlap, onset and pitch deltas, mid/side energy, phase, mono fold loss and short-term LUFS. |
 | `compare_vocal_performance` | Supply `reference` and `candidate` with independent absolute WAV paths and time windows. Choose `timeline`, `lag` or `elastic` alignment. Deltas are candidate minus reference. Check paired coverage before interpreting pitch errors, transposition and correlations. |
 | `analyze_correlations` | Compare 2–8 equally spaced, equal-length `series` with `name` and `values`. Pearson and Spearman support null observations. A positive lag in samples means the second series is later. |
-| `analyze_parameter_sensitivity` | Supply a single `parameter` and an `experiment` with `baseline` and `variants`. Each trial has a parameter `value` plus `metrics` for kind `measurements` or a `clip` for kind `renders`. Set `rightsConfirmed: true` inside a render experiment. Hold other conditions fixed. |
+| `analyze_parameter_sensitivity` | Supply `parameter` and `experiment`. For `experiment.kind` of `measurements` or `renders`, compare `baseline` and `variants` using `value` with `metrics` or `clip` respectively. Renders require `experiment.rightsConfirmed: true`. Use `fitResponse` or `predictResponse` for a local model. |
 | `plan_vocal_iteration` | Provide one control's bounds, resolution, maximum step and signed probe step. Supply the baseline first, then up to 31 more measured values. Each trial contains one signed residual (measurement minus target) per goal. Returns normalized scores, the best trial and a next value or a stop reason. |
 | `analyze_audio_window` | Analyze an absolute local WAV path with `rightsConfirmed: true` and project seconds `[startSeconds, endSeconds)`. Set `fileStartSeconds` for a partial render. Return a SHA-256 fingerprint, levels, spectral peaks and up to 8 snapshots. Request `spectrum: {offset: 0, limit: 128}` for averaged dBFS bins. Follow `nextOffset` and pin `expectedFileFingerprint` on each page. |
 | `inspect_score_file` | Preview a local MusicXML or MIDI file without touching SynthV and return its SHA-256 guard. |
+
+### Project files
+
+Both state queries return `{ready, reason?, projectId?, fileName, dirty, native?}`.
+When `ready` is true, use the latest `projectId` as `args.expectedProjectId` for
+all six `sv_command` actions below. Preview with top-level `preview: true`.
+Optional `args.timeoutMs` sets the readback wait (default 15 seconds).
+
+Open, Save As and trial copies require an absolute local `.svp` path in
+`args.filePath`. Open, New, Close and trial copies require `dirty: false`.
+
+| Action | Effect in SynthV |
+|---|---|
+| `open_project` | Open the existing file at `filePath`. |
+| `new_project` | Switch to a blank project. |
+| `close_project` | Leave a blank project open. On macOS this uses New because there is no Close menu item. |
+| `save_project` | Save the current project in place. It must already have a filename. |
+| `save_project_as` | Save to a new `filePath`, including any unsaved changes. Never overwrite an existing file. |
+| `create_trial_project` | Start from a saved, unchanged project. Use SynthV’s Save As with a new `filePath` and stay in the copy. |
+
+**No Undo or automatic retry.** After a switch or timeout, reread the active
+project and obtain fresh edit contexts. The driver never confirms a discard or overwrite prompt.
+
+On macOS, `open_project` sends the document directly to the selected Studio
+process. No Finder or Open dialog is involved. AX verifies window state and
+controls the Save As panel for new files and trial copies. Windows
+UIA has simulation coverage only. Optional Linux AT-SPI supports only
+`inspect`, `new`, `close` and `save`. For multiple instances, give each a separate
+IPC directory and set `SYNTHV_AGENT_PROJECT_PID` in each server environment to
+the corresponding SynthV process ID.
 
 ### Edit (`sv_command`)
 
@@ -138,7 +174,7 @@ Two labels mark actions that are not fully verified:
 
 ## Contexts and guards
 
-A write needs proof that its target has not changed since it was read.
+Content edits need proof that the target has not changed since it was read.
 
 - Read with `sv_query` and `contextMode: "writeIntent"`. The result carries a
   `contextId` that stores locators and fingerprints in the MCP server's
@@ -193,6 +229,10 @@ every linked occurrence on purpose, pass:
 - `sharedGroupPolicy: "allowAllReferences"`;
 - the fresh `expectedReferenceCount`.
 
+**Curve fusion.** For `apply_group_tuning`, use `clearMode: "range"` and `fusion` on every automation. Set `fusion.mode` to `replace`, `add` (deltas) or `blend` (incoming `weight` 0–1). Supply increasing Group-local points. Use `rangeBegin`/`rangeEnd` or, with full curve guards, derive bounds from `fusion.projectSeconds` (`start`, `end`) or `fusion.noteIndex`. A `phonemeIndex` also needs the note and caller-estimated bounds.
+
+Preview with `writeIntent` and top-level `preview: true`. Inspect `impact.references` and `impact.curveReports` for scope and clamping. Optional `fadeIn`/`fadeOut` use blicks. `clamp`, `maxRatePerSecond` and `maxError` constrain the result. Refresh `writeIntent` and resend the identical batch with `args.fusionRevision` from the latest `impact.fusionRevision`. Review sampled `maxOutsideDelta` after execution. A stale preview requires a new preview.
+
 **Batches.** `edit_notes` and `delete_notes` accept up to 512 items, but SynthV
 is fragile with large batches, so keep each call to about 60 notes.
 
@@ -205,7 +245,7 @@ batches as long as every targeted note is unchanged. Read again in two cases:
 Both cases fail before writing, so reusing a Context too long costs a rejected
 call, never a wrong edit.
 
-**Undo.** A project change uses one SynthV Undo record. Local WAV exports use none. If a failure reports `undoRequired: true`, use
+**Undo.** A content edit uses one SynthV Undo record. Project file commands and local WAV exports use none. If a failure reports `undoRequired: true`, use
 **Edit → Undo** once in SynthV before reading again or retrying.
 
 ## Paging and compact responses
@@ -232,6 +272,7 @@ tuning:
   prefers selected notes. Its `include` option picks from `notes`, `voice`,
   `automation`, `analysis`, `recommendations`, `pitchAnalysis`, `selection`
   and `diagnostics`; the default is `notes`, `voice` and `analysis`.
+- **Curve discovery.** Add `automation` and `automationDefinitions` to `include`. Set `args.automationParameters` to up to 32 exact IDs or `"all"` for 10 built-ins plus candidate and visible Vocal Modes. `args.vocalModeCandidates: ["Airy"]` probes `vocalMode_Airy`. The combined limit is 32. Check `automationDiscovery`, per-curve `status`, `curveState` and `groupBase`. Mode discovery is partial. Group axes and dynamic curves have separate ranges.
 - **Diagnostics.** They flag overlaps, large pitch jumps, sustained notes,
   breath-sized gaps and dense short notes without editing anything.
 - **Ranges.** `ranges` accepts up to 32 absolute ranges that share one `notes`
@@ -283,6 +324,15 @@ For the full mapping of SynthV's scripting API to these actions, see the
 [API coverage matrix](sv2-api-coverage-v3.md). Error codes are listed in
 [errors-v3.md](errors-v3.md).
 
+## Local acoustic evidence
+
+Use authorized local WAVs with `rightsConfirmed: true`. Window times are in seconds.
+
+- `analyze_vocal_acoustics` accepts up to 16 `segments` with `startSeconds`, `endSeconds` and `role`. Use `steady` once at most, `release`, `tail` or `phoneme` (requires 1-based `noteIndex` and `phonemeIndex`). Each file uses its own steady RMS or overall window RMS. For boundary estimates supply up to 16 ordered, non-overlapping `syllables` with `noteIndex` and `phones`.
+- For paired analysis set both `source` and `reference` to `kind: "solo"` with `expectedFileFingerprint` and equal sample rates. Set `offset: 0`, `limit: 0` and omit segments and syllables. Supply `pairedFeedback` with `referenceStartSeconds`, `candidateKind: "drySolo"`, `minPairs` ≥ 3 and `minVoicedCoverage` in (0, 1]. Use source-minus-reference `deltas` only when `comparison.paired.canUseForFeedback` is true.
+- `compare_vocal_layers` accepts 1–12 `windows` of at least 10 ms each, totaling at most 30 s counting overlaps. Supply `startSeconds`, `endSeconds` and optional `label` or `phoneme`. Seven-band `maskingFraction` estimates simultaneous energy overlap. Intelligibility needs separate review.
+- For `analyze_parameter_sensitivity`, set `parameter` and `experiment.kind: "fitResponse"`. Supply one `scope`, `metric`, `tolerance` and 2–128 `samples` with `value`, `measured` and `quality: "yes"`. With `interactionParameter`, include `interactionValue` on a complete grid. Training and independent in-range `holdout` errors must meet tolerance for reuse. For `predictResponse` pass the unchanged `model`, matching scope, confirmed quality and in-range values. Cross-project reuse requires matching voice evidence and strata with `singerIdentity: "userConfirmed"` on both sides.
+
 ## Silent tuning
 
 Copy [tune.example.json](tune.example.json) and supply absolute local paths.
@@ -328,13 +378,21 @@ For optional [HubertFA](https://github.com/wolfgitpr/HubertFA) v5 inference, put
 - When pitch needs review, `expression.reviewWindows` locates up to three continuous spans of at least 200 ms on both tracks. Their centered contours describe selected frames only. Keep them out of scoring and check the voice and alignment.
 - Set `timbreBaseline` to the candidate singer’s original dry take with the same timeline window and `expectedFileFingerprint`. In a tuning plan, `timbreGuard` uses `maxDistanceDb`, `maxP90Db` and `minCoverage` to limit overall and local spectral drift relative to the first render. A violation stops exploration. Reapplied winners must reproduce their improvement and pass the guard again. Spectral distance cannot establish singer identity or listener preference.
 
+### Acoustic feedback
+
+For acoustic goals set `candidateKind: "drySolo"`, `referenceKind: "solo"`, `matchScope: "sameLyrics"` and `alignment: "timeline"` at the top level for `tune` or inside `feedback` for `try-phrase`. Use equal-duration aligned windows, a top-level `timbreGuard` and native verification of effects bypass. Desktop rendering is unsupported. Require at least three pairs or frames and positive coverage via `minPairs` and `minVoicedCoverage` or `minUsableFrames` and `minUsableCoverage`, respectively.
+
+Metrics include `hnrDeltaDb`, `cppDeltaDb`, `aperiodicityDelta`, `tiltDeltaDbPerOctave` and `h1MinusH2DeltaDb`. Conflicts, low coverage or review flags block automatic use. After reapplying an acoustic winner, `tune` remeasures it and attempts guarded restoration if outside tolerance.
+
 ### Single phrase trials
 
 Copy [the example](phrase.example.json) to `phrase.json`. Set absolute paths to the original and an independent experiment. Open the experiment, stop playback and set the render directory and dry vocal suffix. Set both confirmations to `true` after checking rights and isolation. The example assumes three quarter notes at 120 BPM. Replace the example values with measurements from your group.
 
-- Select a 1-based `firstNote` through `lastNote` in one group. Include neighbors in the 0.4–30 second window. Both candidates specify absolute values from `allowed` for detune in cents, existing phoneme offsets in seconds, strength or linear loudness. Curve positions use group-local blicks. Interior points are replaced and boundary values are pinned.
-- Run `npm run try-phrase -- --config phrase.json` to preview both edits and their inverses. Add `--trial` for three renders and a blind export. Each of the two probes and two restorations creates one Undo record. Allow eight writes including exports. Check target and neighbor `evidence` for `insufficient` flags. Listen with `blind.manifestFile` before checking labels in `blind.revealFile`.
-- The trial leaves the original in place. To accept one candidate in the same experiment and session, run `npm run try-phrase -- --config phrase.json --commit --baseline <baselineId> --candidate <candidateId>`. This creates one final Undo record. For uncertain writes, look up `traceId` with `sv_status` operation `receipt` and read the target again. The `support` level of `diagnostics` can include timing, stage, error code and the correlated receipt. Up to 100 project write receipts persist within one session and build.
+- Select 1-based `firstNote` through `lastNote` in one group. Include neighbors in a 0.4–30 s window. Supply 1–8 distinct absolute `candidates`. Limit edits with `allowed` to detune, existing phoneme offsets and strength, `loudness` or `automations`. Only interior points in group-local `automationRange` (blicks) change. Boundaries, PIT and gender stay fixed. Voicing requires `voicingIssueConfirmed: true`. Each `expectedRetakes` entry checks `noteIndex`, `takeCount` and `trackedTakeIds`. The active Take, seed and singer cannot be verified.
+- Preview edits and inverses with `npm run try-phrase -- --config phrase.json`. Add `--trial` for one baseline render plus one per candidate. For N > 2 set `renderBudget` to N+1 through 9. A full run uses `1 + 3N + ceil(N/2)` writes including blind exports. Each probe and restoration creates one Undo record. Before each probe authorization must have more than `timeoutMs + 60000` ms left.
+- After restoration inspect `candidateEvaluated`, target and neighbor `evidence` and `blindTests` (baseline plus one or two candidates). Optional `feedback` uses a fingerprinted `reference`, `referenceStartSeconds`, `metric`, `target`, `tolerance` and optional `stopOnTarget`. A `dryBaseline` applies only to the target and requires `timbreGuard`. Check `holdouts` against `maxRmsDeltaDb`. The `recommendation` is advisory.
+- Use `--trial --checkpoint <voice-take-export-id>` with an ID covering voice version, Take and render settings. Repeat with `--resume` to recheck the same-session baseline and file fingerprints. Only confirmed restorations qualify for cached rescoring. Never replay an uncertain write.
+- A new trial invalidates prior approval. Only a fresh candidate with `commitEligible: true` can be accepted once in the same session and copy via `npm run try-phrase -- --config phrase.json --commit --baseline <baselineId> --candidate <candidateId>`.
 
 ### Joint Voice trials
 

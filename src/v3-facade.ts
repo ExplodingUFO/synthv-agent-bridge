@@ -1,3 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  connectionHealth,
+  type SidebarBuildIdentity,
+} from "./connection-health.js";
 import { type JsonRecord, asRecord } from "./records.js";
 import { V3_INCLUDE_VALUES } from "./phrase-projection.js";
 import { assertActionCategory } from "./action-catalog.js";
@@ -14,7 +19,7 @@ import { BUILD_IDENTITY, EXECUTOR_BUILD_ID } from "./build-info.js";
 import { BridgeError, sessionChangedError } from "./errors.js";
 import { isFailurePhase } from "./public-error-details.js";
 import { AudioReceipts } from "./audio/receipts.js";
-import { lookupIpcReceipt } from "./ipc/receipts.js";
+import { lookupIpcReceipt, readTuningBoundary } from "./ipc/receipts.js";
 import { pinIpcSession, runWithIpcRequest } from "./ipc/request-context.js";
 import type { GuardTokenStore } from "./guard-token-store.js";
 import {
@@ -31,12 +36,13 @@ import {
 import { createV3Runtime } from "./v3-surface.js";
 import { invalidInput, validateActionInput } from "./v3-input.js";
 import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
-import { commandPolicyFor } from "./v3-command-policy.js";
+import { commandPolicyFor, optionalCommandPolicy } from "./v3-command-policy.js";
 
 function runRequest(
   signal: AbortSignal,
   phase: string,
   operation: () => Promise<JsonRecord>,
+  projectCommand = false,
 ): Promise<CallToolResult> {
   return runWithIpcRequest(signal, () =>
     runWithTrace(async () => {
@@ -51,19 +57,27 @@ function runRequest(
           error instanceof BridgeError
             ? failurePhaseForCode(error.code, phase, error.details)
             : phase;
-        return jsonResult(failedOutcome(error, failurePhase), true);
+        const failure = failedOutcome(error, failurePhase);
+        if (projectCommand) {
+          failure.undoRequired = false;
+          failure.undoRecords = 0;
+          if (failure.wrote !== false) {
+            // A native operation has no IPC write receipt and cannot be replayed.
+            failure.phase = "projectReadback";
+            failure.retry = "inspect_project_state";
+            failure.recovery = {
+              tool: "sv_query",
+              arguments: { action: "get_project_state" },
+            };
+          }
+        }
+        return jsonResult(failure, true);
       }
     }),
   );
 }
 
 type RegisterTool = McpServer["registerTool"];
-
-interface SidebarBuildIdentity {
-  readonly state: "absent" | "stale" | "matched" | "mismatch";
-  readonly buildId?: string;
-  readonly ageMs?: number;
-}
 
 function jsonResult(value: unknown, isError = false): CallToolResult {
   return {
@@ -109,13 +123,20 @@ function withBuildIdentity(
   heartbeat: JsonRecord,
 ): JsonRecord {
   const root = asRecord(value, "status result");
-  const executorBuildId = executorBuildIdFromStatus(root);
-  const executorMatched =
-    executorBuildId === EXECUTOR_BUILD_ID &&
-    executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
+  const executorBuildId = executorBuildIdFromStatus(heartbeat);
+  const executorMatched = executorBuildId === EXECUTOR_BUILD_ID;
+  const health = connectionHealth(
+    heartbeat,
+    sidebar,
+    access,
+    executorMatched,
+    activeSession(heartbeat) !== undefined,
+    root.reloadVerified === false,
+  );
   return {
     traceId: traceIdForCurrentOperation(),
     ...root,
+    ...health,
     build: BUILD_IDENTITY,
     access: access.describe(),
     coherence: {
@@ -129,10 +150,7 @@ function withBuildIdentity(
       actualExecutorBuildId: executorBuildId ?? null,
       sidebar,
       sidebarRequiredForWrites: false,
-      writesAllowed:
-        access.writesAllowed &&
-        executorMatched &&
-        activeSession(heartbeat) !== undefined,
+      writesAllowed: health.readyForWrites,
     },
   };
 }
@@ -234,6 +252,7 @@ export function registerV3Facade(
   getSidebarBuildIdentity: () => Promise<SidebarBuildIdentity> = async () => ({
     state: "absent",
   }),
+  ipcDirectory?: string,
 ): void {
   function registerTool<S extends z.ZodRawShape>(
     name: string,
@@ -251,9 +270,9 @@ export function registerV3Facade(
     const contract = z.strictObject(config.inputSchema);
     // SDK validation otherwise strips unknown fields or replies with plain text
     // before the traced handler runs. Publish the exact contract for tools/list.
-    const inputSchema = z.looseObject({}).meta(
-      z.toJSONSchema(contract, { io: "input", target: "draft-7" }),
-    );
+    const inputSchema = z
+      .looseObject({})
+      .meta(z.toJSONSchema(contract, { io: "input", target: "draft-7" }));
     registerSdkTool(name, { ...config, inputSchema }, (raw, extra) => {
       const result = contract.safeParse(raw);
       if (!result.success)
@@ -282,7 +301,11 @@ export function registerV3Facade(
   async function projectReceipt(traceId: string) {
     const heartbeat = await runtime.status("bridge");
     if (executorBuildIdFromStatus(heartbeat) !== EXECUTOR_BUILD_ID) return;
-    return lookupIpcReceipt(traceId, heartbeat.ipcDirectory, activeSession(heartbeat));
+    return lookupIpcReceipt(
+      traceId,
+      heartbeat.ipcDirectory,
+      activeSession(heartbeat),
+    );
   }
 
   registerTool(
@@ -290,7 +313,7 @@ export function registerV3Facade(
     {
       title: "SynthV Status",
       description:
-        "Read build status or host editCapabilities, ping, reload, inspect diagnostics, or check a receipt by traceId. stopWrites cancels queued edits and disables project writes and local audio exports until MCP restart.",
+        "Check host, write and offline readiness. Explicit reload replaces the executor and checks the next heartbeat. Inspect diagnostics or a receipt by traceId. stopWrites cancels queued edits and disables project writes and local audio exports until MCP restart.",
       inputSchema: {
         operation: z
           .enum([
@@ -303,6 +326,15 @@ export function registerV3Facade(
             "stopWrites",
           ])
           .default("bridge"),
+        waitForReadyMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(10000)
+          .optional()
+          .describe(
+            "bridge only. Wait for a fresh matching heartbeat and idle channel, without sending a host command.",
+          ),
         level: z.enum(["support", "debug"]).default("support"),
         traceId: z.string().min(8).max(64).optional(),
         limit: z.number().int().min(1).max(20).default(5),
@@ -315,19 +347,28 @@ export function registerV3Facade(
     },
     (input, extra) =>
       runRequest(extra.signal, "freshRead", async () => {
+        if (input.waitForReadyMs !== undefined && input.operation !== "bridge")
+          throw new BridgeError(
+            "waitForReadyMs is only valid with bridge.",
+            "INVALID_ARGUMENT",
+          );
         if (input.operation === "stopWrites") {
           access.stopWrites();
           return { access: access.describe() };
         }
         if (input.operation === "diagnostics") {
-          // The support projection may include only the bounded IPC receipt.
-          // Audio receipts can include local file names and are never shared.
-          const receipt = input.level === "support" && input.traceId
-            ? await projectReceipt(input.traceId)
+          const lastHostBoundary = ipcDirectory
+            ? await readTuningBoundary(ipcDirectory, input.traceId)
             : undefined;
+          // Audio receipts can include local file names and are never shared.
+          const receipt =
+            input.level === "support" && input.traceId
+              ? await projectReceipt(input.traceId)
+              : undefined;
           return {
             build: BUILD_IDENTITY,
             ...(receipt && { receipt }),
+            ...(lastHostBoundary && { lastHostBoundary }),
             observability: traceDiagnostics({
               level: input.level,
               ...(input.traceId ? { traceId: input.traceId } : {}),
@@ -352,7 +393,30 @@ export function registerV3Facade(
             },
           };
         }
-        const root = await runtime.status(input.operation);
+        let root = await runtime.status(input.operation);
+        if (input.operation === "bridge" && input.waitForReadyMs) {
+          const end = performance.now() + input.waitForReadyMs;
+          let reset = root.sessionReset;
+          while (
+            !root.errorCode &&
+            performance.now() < end &&
+            (!activeSession(root) ||
+              executorBuildIdFromStatus(root) !== EXECUTOR_BUILD_ID ||
+              (root.channel && root.channel !== "idle"))
+          ) {
+            await delay(Math.min(100, end - performance.now()), undefined, {
+              signal: extra.signal,
+            }).catch(() => {
+              throw new BridgeError(
+                "Readiness wait cancelled.",
+                "BRIDGE_CANCELLED",
+              );
+            });
+            root = await runtime.status("bridge");
+            reset ??= root.sessionReset;
+          }
+          if (reset) root = { ...root, sessionReset: reset };
+        }
         if (root.errorCode === "PROTOCOL_MISMATCH") {
           throw new BridgeError(
             "The bridge heartbeat must use protocol v3.",
@@ -395,6 +459,36 @@ export function registerV3Facade(
         }
         const heartbeat =
           input.operation === "bridge" ? root : await runtime.status("bridge");
+        if (input.operation === "host" || input.operation === "ping") {
+          const status = heartbeat.status as JsonRecord | undefined;
+          if (
+            (root.sessionToken !== undefined &&
+              root.sessionToken !== activeSession(heartbeat)) ||
+            (root.projectFile !== undefined &&
+              status?.projectFile !== undefined &&
+              root.projectFile !== status.projectFile)
+          ) {
+            throw sessionChangedError();
+          }
+          if (
+            root.executorBuildId !== undefined &&
+            root.executorBuildId !== executorBuildIdFromStatus(heartbeat)
+          )
+            throw new BridgeError(
+              "Heartbeat and host builds disagree.",
+              "BUILD_MISMATCH",
+            );
+        }
+        if (input.operation === "reload") {
+          const verified =
+            root.sessionChangeObserved === true &&
+            activeSession(heartbeat) === root.sessionToken &&
+            !!root.sessionToken &&
+            executorBuildIdFromStatus(heartbeat) === EXECUTOR_BUILD_ID;
+          root.reloadVerified = verified;
+          if (!verified)
+            root.requiredAction = "rescan_and_start_matching_bridge";
+        }
         return withBuildIdentity(
           root,
           await getSidebarBuildIdentity(),
@@ -462,7 +556,7 @@ export function registerV3Facade(
       },
     },
     (input, extra) =>
-      runRequest(extra.signal, "freshRead", () => runtime.query(input)),
+      runRequest(extra.signal, "freshRead", () => runtime.query(input, extra.signal)),
   );
 
   registerTool(
@@ -470,7 +564,7 @@ export function registerV3Facade(
     {
       title: "Command SynthV",
       description:
-        "Preflight or apply an edit with one Undo boundary. Local audio export writes new files with no project changes or Undo.",
+        "Preflight or apply an edit with one Undo boundary. Native project lifecycle commands and local file exports create no host Undo record. Inspect project state before retrying a lifecycle command.",
       inputSchema: {
         action: actionSchema,
         args: argsSchema,
@@ -518,6 +612,16 @@ export function registerV3Facade(
             input.action,
             input.args,
           );
+          if (postconditionStrategy === "projectReadback") {
+            if (input.expectedEffect === "mustChange")
+              throw new BridgeError(
+                "Project lifecycle commands cannot guarantee a change.",
+                "UNSUPPORTED_HOST_CAPABILITY",
+              );
+            // The native handler verifies the project identity and executor
+            // itself. Pinning the original session would block its readback.
+            return runtime.localCommand(input, input.preview, extra.signal);
+          }
           if (postconditionStrategy !== "fileReadback")
             await assertCoherentExecutor(runtime);
           if (
@@ -559,6 +663,7 @@ export function registerV3Facade(
               )) as V3CommandDispatchResult,
           });
         },
+        optionalCommandPolicy(input.action)?.postconditionStrategy === "projectReadback",
       ),
   );
 

@@ -1,5 +1,47 @@
-import { type JsonRecord } from "./records.js";
+import { asRecord, type JsonRecord } from "./records.js";
 import { BridgeProtocolError } from "./errors.js";
+import { compactPhraseContextGuards } from "./compact-results.js";
+import type { GuardTokenStore } from "./guard-token-store.js";
+
+// The legacy compactor requires a fingerprint for every successful curve.
+// Keep that check, but never grant a Guard to a failed or inventory-only row.
+export function compactPhraseDiscovery(
+  result: unknown,
+  store: GuardTokenStore,
+  includeGuards: boolean,
+): unknown {
+  const root = asRecord(result, "result");
+  if (!Array.isArray(root.automation)) {
+    throw new BridgeProtocolError("result.automation must be an array");
+  }
+  const rows = root.automation.map((item) =>
+    asRecord(item, "result.automation[]"),
+  );
+  const guarded = rows.filter((row) => {
+    if (row.guardToken !== undefined) {
+      throw new BridgeProtocolError("Unexpected host automation Guard Token");
+    }
+    if (includeGuards && (row.status === undefined || row.status === "ok")) {
+      return true;
+    }
+    if (row.fingerprint !== undefined) {
+      throw new BridgeProtocolError(
+        "Unexpected fingerprint on unguarded automation",
+      );
+    }
+    return false;
+  });
+  const compact = asRecord(
+    compactPhraseContextGuards({ ...root, automation: guarded }, store),
+    "result",
+  );
+  const curves = compact.automation as JsonRecord[];
+  let index = 0;
+  compact.automation = rows.map((row) =>
+    row === guarded[index] ? curves[index++] : row,
+  );
+  return compact;
+}
 
 export const V3_INCLUDE_VALUES = [
   "notes",
@@ -44,6 +86,14 @@ export function normalizePhraseReadInclude(
 ): readonly V3IncludeValue[] {
   const nestedValue = args.include;
   if (nestedValue === undefined) {
+    if (
+      topLevelInclude === undefined &&
+      (args.automationParameters === "all" ||
+        args.vocalModeCandidates !== undefined ||
+        (Array.isArray(args.automationParameters) && args.automationParameters.length > 8))
+    ) {
+      return ["automation", "automationDefinitions"];
+    }
     return topLevelInclude ?? DEFAULT_PHRASE_INCLUDE;
   }
   if (

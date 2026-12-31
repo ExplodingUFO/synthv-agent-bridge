@@ -212,6 +212,9 @@ export function describeActionTool(
     ...(policy && writes
       ? {
           affects: policy.targetAggregates,
+          ...(policy.postconditionStrategy === "projectReadback"
+            ? { undoRecords: 0, supportsMustChange: false, automaticReplay: false }
+            : {}),
           ...(policy.postconditionStrategy === "trialReadback"
             ? {
                 requiresRenderPanel: true,

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { acousticsRequest } from "../src/actions/acoustics.js";
+import { analyzeVocalAcoustics } from "../src/audio/acoustics.js";
 import { silence } from "./fixtures/pcm.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -792,4 +795,237 @@ test("confirming a current joint winner reserves only its render and recovery", 
   assert.ok("reason" in r);
   assert.equal(r.reason, "converged");
   assert.equal(f.held, 1);
+});
+
+test("acoustic goals require reliable paired evidence and a confirmed dry render", async () => {
+  for (const failure of [
+    "none",
+    "weak",
+    "conflict",
+    "review",
+    "changed",
+    "octave",
+    "pitchReview",
+    "fewPitchPairs",
+    "alignment",
+    "fx",
+    "lostEvidence",
+    "noAdmission",
+    "replay",
+  ]) {
+    const f = protectedFixture();
+    const plan = {
+      ...f.config,
+      matchScope: "sameLyrics",
+      referenceKind: "solo",
+      candidateKind: "drySolo",
+      reference: { ...f.config.reference, startSeconds: 2, endSeconds: 2.1 },
+      goals: [...f.config.goals, { metric: "hnrDeltaDb", tolerance: 0.1 }],
+    };
+    const config = loopSchema.parse(plan);
+    for (const invalid of [
+      { referenceKind: "layered" },
+      { candidateKind: undefined },
+      { driver: "desktop" },
+      { timbreGuard: undefined },
+      { minVoicedCoverage: 0 },
+    ])
+      assert.equal(
+        loopSchema.safeParse({ ...plan, ...invalid }).success,
+        false,
+      );
+    const service = f.service(() => ({}));
+    let calls = 0;
+    const call: Call = async (tool, input) => {
+      if (input.action === "analyze_vocal_acoustics") {
+        calls++;
+        const {
+          source,
+          reference,
+          pairedFeedback,
+          limit,
+          startSeconds,
+          endSeconds,
+        } = acousticsRequest.parse(input.args);
+        assert.equal(limit, 0);
+        assert.equal(pairedFeedback?.referenceStartSeconds, 2);
+        assert.equal(reference?.expectedFileFingerprint, "a".repeat(64));
+        assert.equal(
+          source.expectedFileFingerprint,
+          String(f.state.renders).repeat(64),
+        );
+        const side = { kind: "solo", frameCount: 10, warnings: [] };
+        return {
+          requiresReview:
+            failure === "review" || (failure === "lostEvidence" && calls > 1),
+          startSeconds,
+          endSeconds,
+          reference: {
+            ...side,
+            fileFingerprint: reference.expectedFileFingerprint,
+          },
+          source: {
+            ...side,
+            warnings: failure === "conflict" ? ["stereoPitchConflict"] : [],
+            fileFingerprint:
+              failure === "changed"
+                ? "unexpected"
+                : source.expectedFileFingerprint,
+          },
+          comparison: {
+            direction: "sourceMinusReference",
+            paired: {
+              referenceStartSeconds: 2,
+              usablePairs: failure === "weak" ? 1 : 9,
+              coverage: 0.9,
+              canUseForFeedback: failure !== "noAdmission",
+              deltas: {
+                hnrDeltaDb:
+                  3 +
+                  f.state.gain +
+                  (failure === "replay" && calls === 4 ? 1 : 0),
+              },
+            },
+          },
+        };
+      }
+      const r = (await service(tool, input)) as Record<string, unknown>;
+      if (input.action === "render_audio")
+        return { ...r, bypassEffects: failure !== "fx" };
+      if (input.action !== "compare_vocal_performance") return r;
+      return {
+        ...r,
+        quality: {
+          timeAlignment: failure === "alignment" ? "review" : "consistent",
+          voiceReliability:
+            failure === "octave" ? "octaveMismatchCandidate" : "consistent",
+          canUseFor: {
+            pitch: failure === "pitchReview" ? "review" : "yes",
+            diction: "yes",
+            dynamics: "yes",
+            rhythm: "yes",
+          },
+        },
+        rawAndFiltered: {
+          transposeSemitones: null,
+          filtered: {
+            pitchPairs: failure === "fewPitchPairs" ? 1 : 9,
+            coverage: 0.9,
+            pitchOffsetCents: 0,
+            pitchMaeCents: 0,
+            pitchRmseCents: 0,
+          },
+        },
+      };
+    };
+    if (failure === "replay") {
+      await assert.rejects(
+        runLoop(config, call, f.options),
+        /did not reproduce/,
+      );
+      assert.deepEqual(f.state.writes, [-1, -3, 0]);
+      continue;
+    }
+    if (failure === "changed" || failure === "fx") {
+      await assert.rejects(
+        runLoop(config, call, f.options),
+        failure === "fx" ? /effect bypass/ : /another file/,
+      );
+    } else {
+      const result = await runLoop(config, call, f.options);
+      assert.ok("trials" in result);
+      assert.equal(
+        result.reason,
+        failure === "none" ? "converged" : "referenceReview",
+        failure,
+      );
+      if (failure === "none") {
+        assert.equal(calls, f.state.renders);
+        assert.ok(result.confirmation);
+        assert.equal(result.trials[0]!.metrics.hnrDeltaDb, 3);
+      }
+    }
+    if (failure !== "none")
+      assert.deepEqual(
+        f.state.writes,
+        failure === "lostEvidence" ? [-1, 0] : [],
+        failure,
+      );
+  }
+});
+
+test("paired waveform statistics respect relative clocks, common frames and clipping", async (t) => {
+  const root = await mkdtemp(
+    path.join(await realpath(os.tmpdir()), "paired-voice-"),
+  );
+  t.after(() => rm(root, { recursive: true, force: true }));
+  async function clip(
+    name: string,
+    start: number,
+    active: (t: number) => boolean,
+    clipped = false,
+  ) {
+    const filePath = path.join(root, name + ".wav");
+    const wav = silence(1, 16000);
+    for (let i = 0; i < 8000; i++) {
+      const phase = (2 * Math.PI * 200 * i) / 8000;
+      if (active(i / 8000))
+        wav.writeInt16LE(
+          Math.round(
+            10000 * Math.sin(phase) +
+              5000 * Math.sin(2 * phase) +
+              2000 * Math.sin(3 * phase),
+          ),
+          44 + 2 * (i + start * 8000),
+        );
+    }
+    if (clipped) wav.writeInt16LE(32767, 44 + 2 * (3200 + start * 8000));
+    await writeFile(filePath, wav);
+    return {
+      filePath,
+      kind: "solo",
+      expectedFileFingerprint: createHash("sha256").update(wav).digest("hex"),
+    };
+  }
+  const compare = async (source: object, reference: object) =>
+    analyzeVocalAcoustics(
+      acousticsRequest.parse({
+        source,
+        reference,
+        startSeconds: 0.25,
+        endSeconds: 1.25,
+        rightsConfirmed: true,
+        limit: 0,
+        pairedFeedback: {
+          referenceStartSeconds: 1,
+          candidateKind: "drySolo",
+          minPairs: 3,
+          minVoicedCoverage: 0.25,
+        },
+      }),
+    );
+  const ref = await clip("ref", 1, () => true);
+  const clean = await compare(await clip("clean", 0.25, () => true), ref);
+  assert.equal(clean.requiresReview, false);
+  assert.equal(clean.comparison?.paired?.deltas.hnrDeltaDb, 0);
+  assert.ok(clean.comparison!.paired!.usablePairs > 70);
+  assert.deepEqual(clean.source.frames, []);
+  assert.deepEqual(clean.reference!.frames, []);
+  const split = await compare(
+    await clip("early", 0.25, (s) => s < 0.4),
+    await clip("late", 1, (s) => s > 0.6),
+  );
+  assert.ok(
+    split.source.reliableSummary.usableFrames >= 25 &&
+      split.reference!.reliableSummary.usableFrames >= 25,
+  );
+  assert.equal(split.comparison!.paired!.usablePairs, 0);
+  assert.equal(split.requiresReview, true);
+  assert.equal(split.comparison!.paired!.deltas.cppDeltaDb, null);
+  const clipped = await compare(
+    await clip("rail", 0.25, () => true, true),
+    ref,
+  );
+  assert.equal(clipped.requiresReview, true);
+  assert.ok(clipped.comparison!.paired!.reasons.includes("possibleClipping"));
 });

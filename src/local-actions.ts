@@ -1,9 +1,17 @@
 /**
  * Internal MCP actions executed by the Node process instead of the SynthV Lua
- * bridge. They still appear through the compact v3 action catalog, but must
- * never be sent over the file-IPC protocol.
+ * bridge. The action names never cross file IPC. A local handler may still
+ * use existing Bridge reads to verify a native host operation.
  */
 export const LOCAL_ACTIONS = [
+  "get_project_state",
+  "wait_project_ready",
+  "open_project",
+  "new_project",
+  "save_project",
+  "save_project_as",
+  "close_project",
+  "create_trial_project",
   "analyze_audio_window",
   "detect_vocal_pitch",
   "compare_vocal_performance",
@@ -11,6 +19,7 @@ export const LOCAL_ACTIONS = [
   "analyze_parameter_sensitivity",
   "plan_vocal_iteration",
   "resolve_vocal_timeline",
+  "analyze_vocal_acoustics",
   "analyze_sung_diction",
   "plan_diction_trial",
   "compare_vocal_layers",

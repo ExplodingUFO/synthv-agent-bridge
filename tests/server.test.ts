@@ -85,7 +85,7 @@ test("server close is idempotent and stops Sidebar after transport failure", asy
     loadConfig({}, directory).paths.sidebarClientStatusFile,
     "utf8",
   );
-  assert.match(status, /state=stopped/u);
+  assert.match(status, /state=running/u, "closing a server must not mark other sessions offline");
 });
 
 test("v3 exposes six semantic tools under a 6 KB metadata budget", async () => {
@@ -340,7 +340,7 @@ test("same-Group tuning is one prevalidated Lua undo record", async () => {
   assert.match(handler, /guard = function\(state\)/);
   assert.match(
     handler,
-    /preflight = function\(state\)\s+return preparePlan\(state\)/,
+    /preflight = function\(state\)\s+local plan = preparePlan\(state\)\s+bindFusion\(state, payload\)\s+return plan/,
   );
   assert.match(handler, /executeCommandPipeline/);
   assert.match(handler, /snapshotPitchControlContent/);

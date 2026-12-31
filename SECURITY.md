@@ -50,10 +50,24 @@ application directory is saved next to the backups.
   an external operator's files. The server cannot restrict this operator.
   Keep the project and panel unchanged during a run. After a crash, verify
   that no process owns a reported lock and no export is running before removing it.
-- A command preview opens no Undo record. A project change uses one Undo record.
+- A command preview opens no Undo record. A content edit uses one Undo record.
   A partial change can require manual Undo. Transactions are disabled.
 - The optional side panel shows connection status and can request a Bridge
   reload. It has no editing or approval controls.
+
+## Project files
+
+The [six project commands](docs/actions.md#project-files) control SynthV through
+desktop accessibility APIs. On macOS, Open sends the document URL to the verified
+Studio PID directly. Only SynthV reads or writes the contents of `.svp`
+files. For multiple instances, isolate each IPC directory and set
+`SYNTHV_AGENT_PROJECT_PID` to the matching process ID in each server environment.
+
+Use the latest `projectId` as `expectedProjectId` for preview and execution.
+Open, New, Close and trial copies require a clean project. Save As can preserve
+unsaved edits in a new file. Save As and trial copies reject existing paths. There is no
+Undo or automatic retry. If a dialog appears or a command times out, check
+SynthV and reread the project state before issuing another command.
 
 ## Per-process limits
 

@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.8.4"
+local BRIDGE_VERSION = "0.10.0"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -444,7 +444,10 @@ local INSTALL_FILE = PREFIX .. ".install.json"
 local SESSION_FILE = PREFIX .. ".session.json"
 
 math.randomseed(os.time() + math.floor(os.clock() * 1000000))
-local SESSION_TOKEN = string.format("%d-%d-%06d", os.time(), math.floor(os.clock() * 1000000), math.random(0, 999999))
+function runtimeState.newSessionToken()
+    return string.format("%d-%d-%06d", os.time(), math.floor(os.clock() * 1000000), math.random(0, 999999))
+end
+local SESSION_TOKEN = runtimeState.newSessionToken()
 
 local function fileExists(filePath)
     local file = io.open(filePath, "rb")
@@ -754,13 +757,21 @@ local function copyHostInfo()
     return result
 end
 
+function runtimeState.readProjectFile()
+    local name = safeCall(function() return SV:getProject():getFileName() end)
+    -- An empty string is a valid unsaved project. A failed read is not.
+    if type(name) == "string" then return name end
+end
+
 local function currentProjectFile()
-    return safeCall(function()
-        return SV:getProject():getFileName() or ""
-    end, "")
+    -- Report the same observation that established the published token.
+    return runtimeState.sessionProject or ""
 end
 
 local function writeStatus(state, message)
+    if state == "running" and runtimeState.sessionProject == nil then
+        state, message = "error", "PROJECT_UNAVAILABLE"
+    end
     local status = {
         protocolVersion = PROTOCOL_VERSION,
         protocolVersions = json.array({
@@ -1016,7 +1027,11 @@ local function executeCommandPipeline(specification)
         return result
     end
 
+    local traceTuning = specification.action == "apply_group_tuning"
+        and not transactionMode and not runtimeState.preview
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "undo.before") end
     createUndoRecord(state.project)
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "mutation.before") end
     local mutationOk, mutationError = pcall(
         specification.mutate,
         state,
@@ -1027,6 +1042,7 @@ local function executeCommandPipeline(specification)
     end
     recordLuaStage("mutated")
 
+    if traceTuning then runtimeState.writeCrashBreadcrumb(specification.action, "verification.before") end
     local verificationOk, resultOrError = pcall(function()
         return receipt(specification.verify(state, plan))
     end)
@@ -3882,14 +3898,25 @@ end
 
 local SCRIPT_DATA_PREFIX = "synthv-agent-bridge."
 
+function runtimeState.retireSelectionObservers()
+    runtimeState.selectionObserverToken = nil
+    runtimeState.selectionObserversActive = false
+    runtimeState.latestSelectionEvent = nil
+end
+
 local function registerSelectionObservers()
-    if runtimeState.selectionObserversRegistered then
+    -- Never accumulate registrations across reloads. After retirement the
+    -- existing get_selection fallback reads the host even for equal revisions.
+    if runtimeState.selectionObserversRegistered or runtimeState.sessionProject == nil then
         return
     end
+    local registration = SESSION_TOKEN
+    runtimeState.selectionObserverToken = registration
     local function attach(selection, source)
         if not selection then return false end
         local selectedOk, selectedResult = pcall(function()
             return selection:registerSelectionCallback(function(selectionType, isSelected)
+                if runtimeState.selectionObserverToken ~= registration then return end
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -3902,6 +3929,7 @@ local function registerSelectionObservers()
         end)
         local clearedOk, clearedResult = pcall(function()
             return selection:registerClearCallback(function(selectionType)
+                if runtimeState.selectionObserverToken ~= registration then return end
                 runtimeState.selectionRevision = runtimeState.selectionRevision + 1
                 runtimeState.latestSelectionEvent = {
                     source = source,
@@ -6120,80 +6148,213 @@ local function serializePhraseVoice(reference, trackIndex, groupIndex)
     }
 end
 
-local function summarizePhraseAutomationRange(automation, window)
+local function summarizePhraseAutomationRange(automation, points, window)
     if not window then return { included = false } end
     local beginPosition, endPosition = window.beginGroupPosition, window.endGroupPosition
-    local rawPoints = automation:getPoints(beginPosition, endPosition)
-    local middlePosition = math.floor((beginPosition + endPosition) / 2)
-    local startValue = automation:get(beginPosition)
-    local middleValue = automation:get(middlePosition)
-    local endValue = automation:get(endPosition)
-    local minimumValue = math.min(startValue, middleValue, endValue)
-    local maximumValue = math.max(startValue, middleValue, endValue)
-    for index = 1, #rawPoints do
-        minimumValue = math.min(minimumValue, rawPoints[index][2])
-        maximumValue = math.max(maximumValue, rawPoints[index][2])
+    -- Both bounds are inclusive. Search the same ordered snapshot used for
+    -- the Guard, so disjoint ranges never require another full curve read.
+    local first, high = 1, #points + 1
+    while first < high do
+        local mid = (first + high) // 2
+        local point = points[mid]
+        if (point.position or point[1]) < beginPosition then first = mid + 1 else high = mid end
+    end
+    local function neighbor(point)
+        if not point then return JSON_NULL end
+        return { position = point.position or point[1], value = point.value or point[2] }
+    end
+    local function sample(position)
+        local value = automation:get(position)
+        if value == nil then raiseBridgeError("COMPUTATION_PENDING", "Sample unavailable") end
+        return requireFiniteNumber(value, "automation sample")
+    end
+    local startValue = sample(beginPosition)
+    local middleValue = sample(math.floor((beginPosition + endPosition) / 2))
+    local endValue = sample(endPosition)
+    local minimum = math.min(startValue, middleValue, endValue)
+    local maximum = math.max(startValue, middleValue, endValue)
+    local after = first
+    while after <= #points do
+        local point = points[after]
+        if (point.position or point[1]) > endPosition then break end
+        local value = point.value or point[2]
+        minimum = math.min(minimum, value)
+        maximum = math.max(maximum, value)
+        after = after + 1
     end
     return {
-        pointCountInRange = #rawPoints,
+        pointCountInRange = after - first,
+        beginPosition = beginPosition,
+        endPosition = endPosition,
+        previousPoint = neighbor(points[first - 1]),
+        nextPoint = neighbor(points[after]),
         samples = {
             start = roundedMetric(startValue),
             middle = roundedMetric(middleValue),
             ending = roundedMetric(endValue)
         },
-        minimum = roundedMetric(minimumValue),
-        maximum = roundedMetric(maximumValue),
-        range = roundedMetric(maximumValue - minimumValue)
+        minimum = roundedMetric(minimum),
+        maximum = roundedMetric(maximum),
+        range = roundedMetric(maximum - minimum)
     }
 end
 
-local function readPhraseAutomation(group, parameters, includes, windows, multiRange)
+local function readPhraseAutomation(project, reference, group, payload, includes, windows, multiRange, hasWindow)
     local summaries = json.array()
     local definitions = includes.automationDefinitions and json.array() or nil
-    local seen = {}
+    local all = payload.automationParameters == "all"
+    local parameters = all and CLONE_STATE.automationParameters
+        or (isProvided(payload.automationParameters)
+            and requireArray(payload.automationParameters, "automationParameters", 0, 32)
+            or { "loudness", "tension", "breathiness" })
+    local guards = optionalBoolean(payload.includeAutomationGuards, "includeAutomationGuards") ~= false
+    local names, sources = {}, {}
+    local function add(id, source)
+        if sources[id] then
+            if source == "explicit" then
+                raiseBridgeError("INVALID_ARGUMENT", "automationParameters contains a duplicate", { parameter = id })
+            end
+            return
+        end
+        if #names == 32 then
+            raiseBridgeError("INVALID_ARGUMENT", "Request at most 32 distinct automation curves including candidates")
+        end
+        names[#names + 1], sources[id] = id, source
+    end
     for index, name in ipairs(parameters) do
-        local parameter = requireString(name, "automationParameters[" .. index .. "]", false)
-        if seen[parameter] then
-            raiseBridgeError("INVALID_ARGUMENT", "automationParameters contains a duplicate", {
-                parameter = parameter
-            })
-        end
-        seen[parameter] = true
-        local definition
-        if includes.automation and windows then
-            local curve, serialized = serializeAutomation(group, parameter)
-            definition = serialized.definition
-            local summary
-            if multiRange then
-                summary = { ranges = json.array() }
-                for rangeIndex, window in ipairs(windows) do
-                    local range = summarizePhraseAutomationRange(curve, window)
-                    range.rangeIndex = rangeIndex
-                    summary.ranges[rangeIndex] = range
-                end
-            else
-                summary = summarizePhraseAutomationRange(curve, windows[1])
-            end
-            summary.parameter = serialized.parameter
-            summary.interpolation = serialized.interpolation
-            summary.fingerprint = serialized.fingerprint
-            summary.totalPointCount = serialized.pointCount
-            summaries[index] = summary
-        elseif definitions then
-            -- Definitions alone need neither the full curve nor a write guard.
-            local curve = safeCall(function() return group:getParameter(parameter) end)
-            if not curve then
-                raiseBridgeError("PARAMETER_NOT_FOUND", "SynthV does not expose this automation parameter", {
-                    parameter = parameter
-                })
-            end
-            definition = curve:getDefinition()
-        end
-        if definitions then
-            definitions[index] = { parameter = parameter, definition = definition }
+        add(requireString(name, "automationParameters[" .. index .. "]", false), all and "builtIn" or "explicit")
+    end
+    if isProvided(payload.vocalModeCandidates) then
+        for index, name in ipairs(requireArray(payload.vocalModeCandidates, "vocalModeCandidates", 0, 32)) do
+            add("vocalMode_" .. requireString(name, "vocalModeCandidates[" .. index .. "]", false), "candidate")
         end
     end
-    return summaries, definitions
+    if #names == 0 then return summaries, definitions end
+    local voice = safeCall(function() return reference:getVoice() end)
+    local modes = type(voice) == "table" and voice.vocalModeParams
+    local visibleTruncated = false
+    if all and type(modes) == "table" then
+        local visible = {}
+        for name in pairs(modes) do
+            if type(name) == "string" and name ~= "" then visible[#visible + 1] = "vocalMode_" .. name end
+        end
+        table.sort(visible)
+        for _, id in ipairs(visible) do
+            if #names < 32 then add(id, "groupVoice")
+            elseif not sources[id] then visibleTruncated = true end
+        end
+    end
+    local count = countGroupReferences(project, group)
+    local discovery = {
+        referenceCount = count, shared = count > 1,
+        vocalModeEnumeration = "partial", visibleModesTruncated = visibleTruncated,
+        groupBaseSource = "NoteGroupReference.getVoice", groupRangeSource = "bridgePreflight",
+        readSource = "NoteGroup.getParameter / Automation.getDefinition",
+        writeSource = "Automation.getDefinition.range / bridgePreflight",
+        writeVerified = false, effectiveValue = "unknown"
+    }
+    local function groupBase(id)
+        local spec = GROUP_VOICE_PARAMETERS[id]
+        if spec then
+            return { layer = "groupVoice", range = { spec.minimum, spec.maximum },
+                value = type(voice) == "table" and sanitizeForJson(voice[spec.hostKey]) or JSON_NULL }
+        end
+        local name = id:match("^vocalMode_(.+)$")
+        if not name then return JSON_NULL end
+        local axes = type(modes) == "table" and modes[name]
+        local range = HOST_2_3.vocalModeRange
+        return { layer = "groupVocalMode", name = name, axisRange = { range.minimum, range.maximum },
+            axes = type(axes) == "table" and {
+                pitch = sanitizeForJson(axes.pitch), timbre = sanitizeForJson(axes.timbre),
+                pronunciation = sanitizeForJson(axes.pronunciation)
+            } or JSON_NULL }
+    end
+    local function read(id)
+        local curve, definition, points, interpolation, fingerprint
+        if includes.automation and guards and hasWindow then
+            local serialized
+            curve, serialized = serializeAutomation(group, id)
+            definition, points = serialized.definition, serialized.points
+            interpolation, fingerprint = serialized.interpolation, serialized.fingerprint
+            if serialized.parameter ~= id then raiseBridgeError("PARAMETER_NOT_FOUND", "Curve ID mismatch") end
+        else
+            curve = group:getParameter(id)
+            if not curve then raiseBridgeError("PARAMETER_NOT_FOUND", "Curve unavailable") end
+            definition = curve:getDefinition()
+            if includes.automation then
+                if curve:getType() ~= id then raiseBridgeError("PARAMETER_NOT_FOUND", "Curve ID mismatch") end
+                points, interpolation = curve:getAllPoints(), curve:getInterpolationMethod()
+            end
+        end
+        if not definition then raiseBridgeError("COMPUTATION_PENDING", "Definition unavailable") end
+        if definition.typeName and definition.typeName ~= id then
+            raiseBridgeError("PARAMETER_NOT_FOUND", "Definition ID mismatch")
+        end
+        requireAutomationDefinitionRange(definition, "definition.range", id)
+        local info = {
+            parameter = id, canonicalId = id, source = sources[id], layer = "automation",
+            status = "ok", definition = sanitizeForJson(definition),
+            unit = type(definition.unit) == "string" and definition.unit or "unknown",
+            groupBase = groupBase(id)
+        }
+        if not includes.automation then return info end
+        if type(points) ~= "table" or type(interpolation) ~= "string" then
+            raiseBridgeError("COMPUTATION_PENDING", "Curve data unavailable")
+        end
+        local constant, previous, initial = true
+        for _, point in ipairs(points) do
+            local position = requireFiniteNumber(point.position or point[1], "point position")
+            local value = requireFiniteNumber(point.value or point[2], "point value")
+            if previous and position < previous then raiseBridgeError("INVALID_ARGUMENT", "Unsorted points") end
+            previous, initial = position, initial or value
+            if value ~= initial then constant = false end
+        end
+        local summary
+        if multiRange then
+            summary = { ranges = json.array() }
+            for index, window in ipairs(windows) do
+                local range = summarizePhraseAutomationRange(curve, points, window)
+                range.rangeIndex = index
+                summary.ranges[index] = range
+            end
+        else
+            summary = summarizePhraseAutomationRange(curve, points, windows[1])
+        end
+        summary.parameter, summary.interpolation = id, interpolation
+        summary.status = hasWindow and "ok" or "noWindow"
+        summary.fingerprint, summary.totalPointCount = fingerprint, #points
+        summary.curveState = #points == 0 and "empty" or constant and "constant" or "varying"
+        if not definitions then
+            summary.canonicalId, summary.source, summary.layer = id, sources[id], info.layer
+            summary.groupBase, summary.unit = info.groupBase, info.unit
+        end
+        return info, summary
+    end
+    for index, id in ipairs(names) do
+        local ok, info, summary = pcall(read, id)
+        if not ok then
+            local code = type(info) == "table" and info.code
+            local cause = type(info) == "table" and type(info.details) == "table" and info.details.cause or info
+            local message = tostring(cause):lower()
+            local status = "readError"
+            if code == "PERMISSION_DENIED" or message:find("permission denied", 1, true)
+                or message:find("access denied", 1, true) then
+                status, code = "permissionDenied", "PERMISSION_DENIED"
+            elseif code == "COMPUTATION_PENDING" or message:find("pending", 1, true) then
+                status, code = "pending", "COMPUTATION_PENDING"
+            elseif code == "PARAMETER_NOT_FOUND" or code == "UNSUPPORTED_HOST_CAPABILITY"
+                or message:find("parameter not found", 1, true) then
+                status, code = "unsupported", code or "PARAMETER_NOT_FOUND"
+            else
+                code = "AUTOMATION_READ_FAILED"
+            end
+            info = { parameter = id, source = sources[id], layer = "automation", status = status, code = code }
+            summary = info
+        end
+        if definitions then definitions[index] = info end
+        if includes.automation then summaries[index] = summary end
+    end
+    return summaries, definitions, discovery
 end
 
 -- Host arrays can be short while computation is in progress. A returned
@@ -6897,12 +7058,12 @@ function handlers.get_phrase_context(payload)
     end
     noteData.automation = json.array()
     if includes.automation or includes.automationDefinitions then
-        local parameters = isProvided(phrasePayload.automationParameters)
-            and requireArray(phrasePayload.automationParameters, "automationParameters", 0, 8)
-            or { "loudness", "tension", "breathiness" }
-        noteData.automation, noteData.automationDefinitions = readPhraseAutomation(
-            group, parameters, includes, beginPosition and windows, hasMultipleRanges
+        noteData.automation, noteData.automationDefinitions, noteData.automationDiscovery = readPhraseAutomation(
+            project, reference, group, phrasePayload, includes, windows, hasMultipleRanges, beginPosition ~= nil
         )
+        if noteData.automationDiscovery then
+            noteData.referenceCount = noteData.automationDiscovery.referenceCount
+        end
     end
 
     local pitchAnalysisFrames = includes.pitchAnalysis
@@ -7034,7 +7195,9 @@ function handlers.get_selection(payload)
     local result = {
         current = locateReference(reference),
         selectionRevision = revision,
-        latestSelectionEvent = valueOrNull(runtimeState.latestSelectionEvent),
+        -- Older executors may have registered unguarded callbacks before reload.
+        latestSelectionEvent = runtimeState.selectionObserversActive
+            and valueOrNull(runtimeState.latestSelectionEvent) or JSON_NULL,
         selectionObserversActive = runtimeState.selectionObserversActive == true,
         pianoRollHasUnfinishedEdits = unfinishedEdits(selection),
         arrangementHasUnfinishedEdits = unfinishedEdits(arrangement),
@@ -10427,6 +10590,36 @@ function handlers.sample_automation(payload)
     }
 end
 
+-- Automation wrappers belong to the host. Do not carry one across an Undo
+-- boundary or a previous lane mutation. Recheck the exact preflight snapshot.
+function writes.acquireCurve(payload, state, name, before)
+    local _, _, trackIndex, _, group, groupIndex = resolveGroup(payload)
+    if trackIndex ~= state.trackIndex or groupIndex ~= state.groupIndex
+        or group:getUUID() ~= state.groupUuid then
+        raiseBridgeError("SYNTHV_SESSION_CHANGED", "The target Group changed during the edit")
+    end
+    local curve, snapshot = serializeAutomation(group, name)
+    validateExpectedFingerprint(snapshot.fingerprint, before.fingerprint,
+        "STALE_AUTOMATION", "The automation curve changed during the edit")
+    return curve
+end
+
+function writes.clearCurve(curve, update)
+    local points = update.before.points
+    if #points == 0 or update.clearMode == "none" then return end
+    if update.clearMode == "all" then
+        curve:removeAll()
+    elseif update.clearMode == "range" then
+        for _, point in ipairs(points) do
+            if point.position > update.rangeEnd then return end
+            if point.position >= update.rangeBegin then
+                removeAutomationClosedRange(curve, update.rangeBegin, update.rangeEnd)
+                return
+            end
+        end
+    end
+end
+
 function handlers.simplify_automation(payload)
     payload = requireObject(payload, "payload")
     return executeCommandPipeline({
@@ -10490,7 +10683,6 @@ function handlers.simplify_automation(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 before = before,
                 beginPosition = beginPosition,
@@ -10526,13 +10718,14 @@ function handlers.simplify_automation(payload)
             return result
         end,
         mutate = function(state, _plan)
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
             if state.threshold == nil then
-                state.automation:simplify(
+                curve:simplify(
                     state.beginPosition,
                     state.endPosition
                 )
             else
-                state.automation:simplify(
+                curve:simplify(
                     state.beginPosition,
                     state.endPosition,
                     state.threshold
@@ -10681,7 +10874,6 @@ function handlers.set_automation_points(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 mode = mode,
                 before = before,
@@ -10720,23 +10912,16 @@ function handlers.set_automation_points(payload)
             }
         end,
         mutate = function(state, _plan)
-            if state.clearMode == "all" then
-                state.automation:removeAll()
-            elseif state.clearMode == "range" then
-                removeAutomationClosedRange(
-                    state.automation,
-                    state.rangeBegin,
-                    state.rangeEnd
-                )
-            end
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
+            writes.clearCurve(curve, state)
             for index = 1, #state.prepared do
-                state.automation:add(
+                curve:add(
                     state.prepared[index].position,
                     state.prepared[index].value
                 )
             end
             if state.interpolationChanged then
-                state.automation:setInterpolationMethod(
+                curve:setInterpolationMethod(
                     state.interpolationMethod
                 )
             end
@@ -10852,7 +11037,6 @@ function handlers.clear_automation(payload)
                 groupIndex = groupIndex,
                 groupUuid = group:getUUID(),
                 group = group,
-                automation = automation,
                 parameterName = parameterName,
                 before = before,
                 rangeBegin = rangeBegin,
@@ -10884,15 +11068,8 @@ function handlers.clear_automation(payload)
             return result
         end,
         mutate = function(state, _plan)
-            if state.rangeBegin then
-                removeAutomationClosedRange(
-                    state.automation,
-                    state.rangeBegin,
-                    state.rangeEnd
-                )
-            else
-                state.automation:removeAll()
-            end
+            local curve = writes.acquireCurve(payload, state, state.parameterName, state.before)
+            writes.clearCurve(curve, state)
         end,
         verify = function(state, plan)
             local _project, _track, trackIndex, _reference, group, groupIndex =
@@ -11027,6 +11204,495 @@ runtimeState.groupVoiceChecksSatisfied = function(
     return ok
 end
 
+do
+-- Keep one exact, session-local preview. A digest of the curve alone would
+-- miss moved references, changed tempo, and changed note/phone targets.
+local lastFusion, fusionSerial = nil, 0
+-- Keep the last verified result per target. Editing another lane must not
+-- re-arm an additive envelope. Bound retained state to one maximum-size batch.
+local verifiedFusion, recentTargets = {}, {}
+function runtimeState.clearFusion()
+    lastFusion, verifiedFusion, recentTargets = nil, {}, {}
+end
+local function rememberFusion(observed)
+    for _, result in ipairs(observed) do
+        local key = result.key
+        if verifiedFusion[key] then
+            for index, prior in ipairs(recentTargets) do
+                if prior == key then table.remove(recentTargets, index) break end
+            end
+        end
+        recentTargets[#recentTargets + 1] = key
+        verifiedFusion[key] = result
+        if #recentTargets > 32 then
+            verifiedFusion[table.remove(recentTargets, 1)] = nil
+        end
+    end
+end
+
+local function resolveFusionRange(state, input)
+    local first, last = input.rangeBegin, input.rangeEnd
+    local options = requireObject(input.fusion, "fusion")
+    local derive = first == nil and last == nil
+    if options.projectSeconds ~= nil then
+        local axis, offset = state.project:getTimeAxis(), state.reference:getTimeOffset()
+        local seconds = requireObject(options.projectSeconds, "fusion.projectSeconds")
+        local function position(value)
+            return math.floor(axis:getBlickFromSeconds(
+                requireFiniteNumber(value, "projectSeconds", 0)
+            ) + 0.5) - offset
+        end
+        local begin, finish = position(seconds.start), position(seconds["end"])
+        if not derive and (begin ~= first or finish ~= last) then
+            raiseBridgeError("CONTEXT_SCOPE_MISMATCH", "Project seconds disagree with the guarded Group range")
+        end
+        first, last = begin, finish
+    elseif derive and options.noteIndex ~= nil and options.phonemeIndex == nil then
+        local index = requireInteger(options.noteIndex, "fusion.noteIndex", 1, state.group:getNumNotes())
+        local note = state.group:getNote(index)
+        first, last = note:getOnset(), note:getEnd()
+    end
+    return requireInteger(first, "rangeBegin", 0), requireInteger(last, "rangeEnd", first)
+end
+
+local function fusionTarget(state, options, report)
+    local axis, offset = state.axis, state.offset
+    local first, last = report.rangeBegin, report.rangeEnd
+    report.startSeconds = axis:getSecondsFromBlick(first + offset)
+    report.endSeconds = axis:getSecondsFromBlick(last + offset)
+    local affected = json.array()
+    for index, bounds in ipairs(state.noteBounds) do
+        if bounds[1] < last and bounds[2] > first then
+            affected[#affected + 1] = index
+            if #affected > 512 then
+                raiseBridgeError("INVALID_ARGUMENT", "Split fusion into ranges of at most 512 notes")
+            end
+        end
+    end
+    report.noteIndices = affected
+    if options.noteIndex ~= nil or options.phonemeIndex ~= nil then
+        local index = requireInteger(options.noteIndex, "fusion.noteIndex", 1, state.group:getNumNotes())
+        local note = state.group:getNote(index)
+        if first < note:getOnset() or last > note:getEnd() then
+            raiseBridgeError("CONTEXT_SCOPE_MISMATCH", "Fusion range extends beyond the requested note")
+        end
+        if options.phonemeIndex ~= nil then
+            state.computedPhones = state.computedPhones or SV:getPhonemesForGroup(state.reference)
+            local phones = state.computedPhones
+            local sequence = phones and phones[index]
+            if type(sequence) ~= "string" or not sequence:find("%S") then
+                raiseBridgeError("UNSUPPORTED_HOST_CAPABILITY", "Computed phonemes unavailable for this note")
+            end
+            local _, count = sequence:gsub("%S+", "")
+            report.phonemeIndex = requireInteger(options.phonemeIndex, "fusion.phonemeIndex", 1, count)
+            report.boundarySource = "callerEstimate"
+            state.fusionEvidence.phones[tostring(index)] = sequence
+        end
+    end
+end
+
+local function prepareFusion(state, input, automation, before, minimum, maximum, first, last)
+    local options = requireObject(input.fusion, "fusion")
+    if input.clearMode ~= "range" or last - first < 4 or #input.points == 0
+        or last >= 9007199254740991 or input.interpolationMethod ~= nil then
+        raiseBridgeError("INVALID_ARGUMENT", "Fusion requires points, a range of at least four blicks and unchanged interpolation")
+    end
+    local mode = options.mode
+    local weight = 1
+    if mode == "blend" then
+        weight = requireFiniteNumber(options.weight, "fusion.weight", 0, 1)
+    elseif (mode ~= "replace" and mode ~= "add") or options.weight ~= nil then
+        raiseBridgeError("INVALID_ARGUMENT", "Expected replace, add or weighted blend")
+    end
+    local fadeIn = optionalInteger(options.fadeIn, "fusion.fadeIn", 0, last - first, 0)
+    local fadeOut = optionalInteger(options.fadeOut, "fusion.fadeOut", 0, last - first, 0)
+    if fadeIn + fadeOut > last - first then
+        raiseBridgeError("INVALID_ARGUMENT", "Fusion transitions overlap")
+    end
+    local low, high = minimum, maximum
+    if options.clamp ~= nil then
+        local bounds = requireObject(options.clamp, "fusion.clamp")
+        low = requireFiniteNumber(bounds.min, "clamp.min", minimum, maximum)
+        high = requireFiniteNumber(bounds.max, "clamp.max", low, maximum)
+    end
+    local maxRate = options.maxRatePerSecond
+    if maxRate ~= nil and requireFiniteNumber(maxRate, "fusion.maxRatePerSecond", 0) == 0 then
+        raiseBridgeError("INVALID_ARGUMENT", "Fusion rate must be positive")
+    end
+    local tolerance = options.maxError
+    if tolerance ~= nil then requireFiniteNumber(tolerance, "fusion.maxError", 0) end
+
+    if not state.fusionEvidence then
+        state.axis = state.project:getTimeAxis()
+        state.offset = state.reference:getTimeOffset()
+        state.curveReports = json.array()
+        state.noteBounds = {}
+        state.fusionEvidence = {
+            reference = makeReferenceFingerprint(state.reference),
+            file = state.project:getFileName(),
+            tempo = sanitizeForJson(state.axis:getAllTempoMarks()),
+            references = json.array(),
+            definitions = {}, phones = {}, notes = json.array(), alreadyApplied = {}
+        }
+        local references = state.fusionEvidence.references
+        visitGroupReferences(state.project, function(uuid, ref, track, group)
+            if uuid == state.groupUuid then
+                references[#references + 1] = {
+                    trackIndex = track, groupIndex = group, timeOffset = ref:getTimeOffset()
+                }
+            end
+        end)
+        for i = 1, state.group:getNumNotes() do
+            local note = state.group:getNote(i)
+            state.noteBounds[i] = { note:getOnset(), note:getEnd() }
+            state.fusionEvidence.notes[i] = makeNoteFingerprint(state.groupUuid, i, note)
+        end
+    end
+    local report = {
+        parameter = before.parameter, mode = mode,
+        rangeBegin = first, rangeEnd = last, interpolation = before.interpolation,
+        beforeCount = before.pointCount, clampedCount = 0, clampedPositions = json.array(),
+        referenceCount = #state.fusionEvidence.references
+    }
+    state.curveReports[#state.curveReports + 1] = report
+    state.fusionEvidence.definitions[before.parameter] = sanitizeForJson(before.definition)
+    fusionTarget(state, options, report)
+    -- Keep identity independent of the request summary and the changing
+    -- private Guard. Match against the exact host result, including float32
+    -- normalization. Undo or a manual curve change invalidates this match.
+    local key = json.encode({
+        file = state.fusionEvidence.file, group = state.groupUuid, parameter = before.parameter
+    })
+    local configuration = json.encode({ first = first, last = last, options = options, points = input.points })
+    local prior = verifiedFusion[key]
+    local repeated = prior ~= nil and prior.configuration == configuration
+        and prior.fingerprint == before.fingerprint
+    report.alreadyApplied = repeated
+    state.fusionEvidence.alreadyApplied[before.parameter] = repeated
+
+    -- The knots are a union, so adding a sparse envelope never discards
+    -- existing interior structure. Explicit pins retain both edge tangents.
+    local knots, previous, following, outerLeft, outerRight = {}
+    local function knot(position)
+        if position >= first and position <= last then knots[position] = true end
+    end
+    knot(first)
+    knot(first + 1)
+    knot(first + math.max(2, fadeIn))
+    knot(last - math.max(2, fadeOut))
+    knot(last - 1)
+    knot(last)
+    local incoming = input.points
+    for i, point in ipairs(incoming) do
+        requireObject(point, "fusion point")
+        local position = requireInteger(point.position, "position", first, last)
+        requireFiniteNumber(point.value, "value")
+        if i > 1 and position <= incoming[i - 1].position then
+            raiseBridgeError("INVALID_ARGUMENT", "Fusion points must increase strictly")
+        end
+        knot(position)
+    end
+    for _, point in ipairs(before.points) do
+        if point.position < first then outerLeft, previous = previous, point.position
+        elseif point.position > last then
+            if not following then following = point.position
+            elseif not outerRight then outerRight = point.position end
+        else knot(point.position) end
+    end
+    for _, mark in ipairs(state.fusionEvidence.tempo) do knot(mark.position - state.offset) end
+
+    local function baseline(x)
+        return requireFiniteNumber(automation:get(x), "Automation.get")
+    end
+    local function target(x, base)
+        local left, right = 1, #incoming
+        while left < right do
+            local mid = (left + right) // 2
+            if incoming[mid].position < x then left = mid + 1 else right = mid end
+        end
+        local b, a = incoming[left], incoming[left - 1]
+        local value = b.value
+        if a and x < b.position then
+            value = a.value + (b.value - a.value) * ((x - a.position) / (b.position - a.position))
+        end
+        if mode == "add" then value = base + (value * 1.0)
+        elseif mode == "blend" then value = base + weight * (value - base) end
+        return requireFiniteNumber(value, "fusion target")
+    end
+    local function desired(x, base)
+        if repeated or x <= first + 1 or x >= last - 1 or weight == 0 then return base, false end
+        local value = target(x, base)
+        local limited = value
+        if options.clamp then limited = math.max(low, math.min(high, value)) end
+        local alpha = math.min(1, (x - first - 1) / math.max(1, fadeIn - 1),
+            (last - x - 1) / math.max(1, fadeOut - 1))
+        return requireFiniteNumber(alpha == 1 and limited or base + alpha * (limited - base), "fusion result", minimum, maximum),
+            limited ~= value
+    end
+
+    local sorted = {}
+    for x in pairs(knots) do sorted[#sorted + 1] = x end
+    table.sort(sorted)
+    -- On each linear span, clipping adds up to two breakpoints. Include
+    -- both integer neighbours when the threshold is crossed between blicks.
+    if options.clamp and not repeated and weight ~= 0 then
+        local a = sorted[1]
+        local va = target(a, baseline(a))
+        for i = 2, #sorted do
+            local b = sorted[i]
+            local vb = target(b, baseline(b))
+            if va ~= vb then
+                for _, limit in ipairs({ low, high }) do
+                    if limit > math.min(va, vb) and limit < math.max(va, vb) then
+                        local x = a + (b - a) * ((limit - va) / (vb - va))
+                        knot(math.floor(x))
+                        knot(math.ceil(x))
+                    end
+                end
+            end
+            a, va = b, vb
+        end
+        sorted = {}
+        for x in pairs(knots) do sorted[#sorted + 1] = x end
+        table.sort(sorted)
+    end
+    local points, samples, outside = {}, {}, {}
+    local function sample(x)
+        local base = baseline(x)
+        local value, clamped = desired(x, base)
+        return { position = x, base = base, value = value, clamped = clamped,
+            seconds = state.axis:getSecondsFromBlick(x + state.offset) }
+    end
+    local function emit(p)
+        if #points >= 10000 then
+            raiseBridgeError("INVALID_ARGUMENT", "Fusion exceeded 10000 expanded points; split the range")
+        end
+        if p.clamped then
+            report.clampedCount = report.clampedCount + 1
+            if report.clampedCount <= 16 then
+                report.clampedPositions[report.clampedCount] = p.position
+            end
+        end
+        requireFiniteNumber(p.value, "fusion point", minimum, maximum)
+        points[#points + 1] = { position = p.position, value = p.value }
+        samples[#samples + 1] = p
+    end
+    local nonlinear = before.interpolation:lower() ~= "linear"
+    local function segment(a, b)
+        local width = b.position - a.position
+        if width > 1 then
+            -- Symmetric easing can agree with a chord at its midpoint.
+            local divisions = math.min(width, nonlinear and 4 or 2)
+            local probes = {}
+            for i = 1, divisions - 1 do
+                local probe = sample(a.position + (width * i) // divisions)
+                local predicted = repeated and probe.base or a.value + (b.value - a.value) *
+                    ((probe.position - a.position) / width)
+                if tolerance and math.abs(predicted - probe.value) > tolerance then
+                    local mid = sample(a.position + width // 2)
+                    segment(a, mid)
+                    segment(mid, b)
+                    return
+                end
+                probe.predicted = predicted
+                probes[i] = probe
+            end
+            for _, probe in ipairs(probes) do samples[#samples + 1] = probe end
+        end
+        emit(b)
+    end
+    emit(sample(first))
+    for i = 2, #sorted do segment(samples[#samples], sample(sorted[i])) end
+
+    -- Verify a second grid independent of the subdivision knots. This also
+    -- covers every integer coordinate in short windows. Merge in time order
+    -- so the rate check sees the additional samples on both sides.
+    local divisions = math.min(128, last - first)
+    local merged, cursor, segmentIndex = {}, 1, 1
+    for i = 1, divisions - 1 do
+        local x = first + math.floor((last - first) * (i / divisions) + 0.5)
+        while samples[cursor].position < x do
+            merged[#merged + 1] = samples[cursor]
+            cursor = cursor + 1
+        end
+        if samples[cursor].position ~= x then
+            while points[segmentIndex + 1].position < x do segmentIndex = segmentIndex + 1 end
+            local a, b = points[segmentIndex], points[segmentIndex + 1]
+            local p = sample(x)
+            p.predicted = repeated and p.base or a.value + (b.value - a.value) *
+                ((x - a.position) / (b.position - a.position))
+            if tolerance and math.abs(p.predicted - p.value) > tolerance then
+                raiseBridgeError("INVALID_ARGUMENT", "Fusion exceeds maxError on the independent grid",
+                    { position = x })
+            end
+            merged[#merged + 1] = p
+        end
+    end
+    for i = cursor, #samples do merged[#merged + 1] = samples[i] end
+    samples = merged
+
+    local unchanged = true
+    report.plannedMaxDelta = 0
+    report.plannedMaxRate = 0
+    for i, p in ipairs(samples) do
+        local predicted = p.predicted or p.value
+        report.plannedMaxDelta = math.max(report.plannedMaxDelta, math.abs(predicted - p.base))
+        if p.value ~= p.base then unchanged = false end
+        if i > 1 then
+            local a = samples[i - 1]
+            local delta = math.abs(predicted - (a.predicted or a.value))
+            if p.seconds <= a.seconds then
+                raiseBridgeError("INVALID_ARGUMENT", "Fusion positions cannot be distinguished in project seconds")
+            end
+            report.plannedMaxRate = math.max(report.plannedMaxRate, delta / (p.seconds - a.seconds))
+            if maxRate and report.plannedMaxRate > maxRate then
+                raiseBridgeError("INVALID_ARGUMENT", "Fusion exceeds maxRatePerSecond", { position = p.position })
+            end
+        end
+    end
+    if unchanged then
+        points = {}
+        for _, p in ipairs(before.points) do
+            if p.position >= first and p.position <= last then points[#points + 1] = p end
+        end
+    end
+
+    local probed = {}
+    local function probe(x)
+        if x >= 0 and not probed[x] and (x < first or x > last) then
+            probed[x] = true
+            outside[#outside + 1] = { position = x, base = baseline(x) }
+        end
+    end
+    local function outsideSpan(a, b)
+        local divisions = math.min(nonlinear and 128 or 8, b - a)
+        if divisions <= 0 then return end
+        for i = 0, divisions do
+            probe(a + math.floor((b - a) * (i / divisions) + 0.5))
+        end
+    end
+    local left = previous or 0
+    local right = following or math.min(9007199254740991, last + (last - first))
+    outsideSpan(left, first)
+    outsideSpan(last, right)
+    probe(first - 1)
+    probe(last + 1)
+    report.insideSamples = #samples
+    report.plannedPointCount = #points
+    report.boundaryCheck = "sampled"
+    if nonlinear then
+        -- Moving a tangent at a neighbour can also change its far segment.
+        if previous then outsideSpan(outerLeft or 0, previous) end
+        if following then
+            outsideSpan(following, outerRight or math.min(9007199254740991, following + (last - first)))
+        end
+        report.possibleImpact = { rangeBegin = outerLeft or 0, rangeEnd = outerRight or JSON_NULL }
+    end
+    report.outsideSamples = #outside
+    return points, {
+        report = report, samples = samples, outside = outside, tolerance = tolerance, nonlinear = nonlinear,
+        maxRate = maxRate, minimum = minimum, maximum = maximum,
+        definition = json.encode(sanitizeForJson(before.definition)), configuration = configuration, key = key
+    }
+end
+
+local function verifyFusion(fusion, automation, after)
+    local report = fusion.report
+    -- The preview already identifies the affected notes and references.
+    -- Keep the verified receipt bounded independently of the note count.
+    report.noteIndices, report.possibleImpact = nil, nil
+    report.plannedMaxRate, report.plannedMaxDelta, report.plannedPointCount = nil, nil, nil
+    report.startSeconds, report.endSeconds, report.referenceCount = nil, nil, nil
+    local function mismatch(reason, position)
+        raiseBridgeError("HOST_POSTCONDITION_FAILED", reason, {
+            parameter = report.parameter, position = position,
+            maxOutsideDelta = report.maxOutsideDelta, maxError = report.maxError
+        })
+    end
+    if after.parameter ~= report.parameter or after.interpolation ~= report.interpolation
+        or json.encode(sanitizeForJson(after.definition)) ~= fusion.definition then
+        mismatch("Automation type, interpolation or definition changed")
+    end
+    report.afterCount = after.pointCount
+    report.maxOutsideDelta, report.maxInsideDelta, report.maxError = 0, 0, 0
+    report.maxRatePerSecond = 0
+    local function read(position)
+        local value = automation:get(position)
+        if type(value) ~= "number" or value ~= value or math.abs(value) == math.huge then
+            mismatch("Invalid Automation sample", position)
+        end
+        return value
+    end
+    for _, p in ipairs(fusion.outside) do
+        local delta = math.abs(read(p.position) - p.base)
+        report.maxOutsideDelta = math.max(report.maxOutsideDelta, delta)
+        if delta > 1e-7 * math.max(1, math.abs(p.base)) then
+            mismatch("Automation changed outside the fusion range", p.position)
+        end
+    end
+    local previous, seconds
+    for _, p in ipairs(fusion.samples) do
+        local actual = read(p.position)
+        if actual < fusion.minimum or actual > fusion.maximum then
+            mismatch("Fusion readback exceeded the host definition range", p.position)
+        end
+        local delta = math.abs(actual - p.value)
+        report.min = math.min(report.min or actual, actual)
+        report.max = math.max(report.max or actual, actual)
+        report.maxError = math.max(report.maxError, delta)
+        report.maxInsideDelta = math.max(report.maxInsideDelta, math.abs(actual - p.base))
+        local pin = p.position <= report.rangeBegin + 1 or p.position >= report.rangeEnd - 1
+        local predicted = p.predicted or p.value
+        local rounding = 2e-7 * math.max(1, math.abs(report.min), math.abs(report.max), math.abs(predicted))
+        if (fusion.tolerance and delta > fusion.tolerance)
+            or (not fusion.nonlinear and math.abs(actual - predicted) > rounding)
+            or (not p.predicted and delta > rounding)
+            or (pin and delta > 1e-7 * math.max(1, math.abs(p.base))) then
+            mismatch("Fusion readback exceeded the allowed error", p.position)
+        end
+        if previous and actual ~= previous then
+            if p.seconds <= seconds then mismatch("Invalid Automation sample timing", p.position) end
+            local rate = math.abs(actual - previous) / (p.seconds - seconds)
+            report.maxRatePerSecond = math.max(report.maxRatePerSecond, rate)
+            if fusion.maxRate and rate > fusion.maxRate then
+                mismatch("Fusion readback exceeded maxRatePerSecond", p.position)
+            end
+        end
+        previous, seconds = actual, p.seconds
+    end
+end
+
+local function bindFusion(state, payload)
+    if not state.fusionEvidence then
+        if payload.fusionRevision ~= nil then
+            raiseBridgeError("INVALID_ARGUMENT", "fusionRevision requires fusion")
+        end
+        return
+    end
+    if payload.groupUuid ~= state.groupUuid then
+        raiseBridgeError("CONTEXT_SCOPE_MISMATCH", "Fusion requires an exact Group target")
+    end
+    local batch = {}
+    for key, value in pairs(payload) do
+        if key ~= "fusionRevision" then batch[key] = value end
+    end
+    local snapshot = json.encode({ batch = batch, evidence = state.fusionEvidence })
+    if runtimeState.preview then
+        fusionSerial = fusionSerial + 1
+        local revision = runtimeState.currentRequestTraceId .. "-" .. tostring(fusionSerial)
+        lastFusion = { revision = revision, snapshot = snapshot }
+        runtimeState.preview.impact.references = state.fusionEvidence.references
+        runtimeState.preview.impact.fusionRevision = revision
+        runtimeState.preview.impact.curveReports = state.curveReports
+    elseif not lastFusion or payload.fusionRevision ~= lastFusion.revision
+        or snapshot ~= lastFusion.snapshot then
+        raiseBridgeError("STALE_AUTOMATION", "Fusion needs a matching fresh preview of this exact batch",
+            { requiredAction = "preview_again", undoRequired = false })
+    elseif transactionMode ~= "validate" then
+        lastFusion = nil
+    end
+end
+
 function handlers.apply_group_tuning(payload)
     payload = requireObject(payload, "payload")
     local summary = requireString(payload.summary, "summary", false)
@@ -11034,21 +11700,25 @@ function handlers.apply_group_tuning(payload)
         raiseBridgeError("INVALID_ARGUMENT", "summary must be at most 1000 bytes")
     end
 
-    local function applyPreparedAutomation(target, update)
-        if update.clearMode == "all" then
-            target:removeAll()
-        elseif update.clearMode == "range" then
-            removeAutomationClosedRange(
-                target,
-                update.rangeBegin,
-                update.rangeEnd
-            )
+    local function checkpoint(index, stage)
+        if not transactionMode and not runtimeState.preview then
+            runtimeState.writeCrashBreadcrumb("apply_group_tuning",
+                "automation." .. index .. "." .. stage .. ".before")
         end
-        for pointIndex = 1, #update.points do
-            target:add(
-                update.points[pointIndex].position,
-                update.points[pointIndex].value
-            )
+    end
+
+    local function applyPreparedAutomation(state, update, index)
+        checkpoint(index, "acquire")
+        local target = writes.acquireCurve(payload, state, update.parameter, update.before)
+        if update.clearMode ~= "none" and update.before.pointCount > 0 then
+            checkpoint(index, "clear")
+            writes.clearCurve(target, update)
+        end
+        if #update.points > 0 then
+            checkpoint(index, "add")
+            for _, point in ipairs(update.points) do
+                target:add(point.position, point.value)
+            end
         end
     end
 
@@ -11203,6 +11873,12 @@ function handlers.apply_group_tuning(payload)
     local effectiveAutomationCount = 0
     if isProvided(payload.automations) then
         local automations = requireArray(payload.automations, "automations", 1, 32)
+        local protected = requireObject(automations[1], "automations[1]").fusion ~= nil
+        for i = 2, #automations do
+            if (requireObject(automations[i], "automations[]").fusion ~= nil) ~= protected then
+                raiseBridgeError("INVALID_ARGUMENT", "Fusion must protect every automation in the batch")
+            end
+        end
         local seenParameters = {}
         for index = 1, #automations do
             local path = "automations[" .. index .. "]"
@@ -11242,7 +11918,9 @@ function handlers.apply_group_tuning(payload)
             end
             local rangeBegin = nil
             local rangeEnd = nil
-            if clearMode == "range" then
+            if clearMode == "range" and input.fusion ~= nil then
+                rangeBegin, rangeEnd = resolveFusionRange(state, input)
+            elseif clearMode == "range" then
                 rangeBegin =
                     requireInteger(input.rangeBegin, path .. ".rangeBegin", 0)
                 rangeEnd = requireInteger(
@@ -11274,26 +11952,25 @@ function handlers.apply_group_tuning(payload)
                     parameterName
                 )
             end
-            local points = {}
-            for pointIndex = 1, #rawPoints do
-                local pointPath =
-                    path .. ".points[" .. pointIndex .. "]"
-                local point = requireObject(rawPoints[pointIndex], pointPath)
-                points[#points + 1] = {
-                    position =
-                        requireInteger(point.position, pointPath .. ".position", 0),
-                    value = requireFiniteNumber(
-                        point.value,
-                        pointPath .. ".value",
-                        minimum,
-                        maximum
-                    )
-                }
+            local points, fusion = {}, nil
+            if input.fusion ~= nil then
+                points, fusion = prepareFusion(
+                    state, input, automation, before, minimum, maximum, rangeBegin, rangeEnd
+                )
+            else
+                for pointIndex = 1, #rawPoints do
+                    local pointPath = path .. ".points[" .. pointIndex .. "]"
+                    local point = requireObject(rawPoints[pointIndex], pointPath)
+                    points[#points + 1] = {
+                        position = requireInteger(point.position, pointPath .. ".position", 0),
+                        value = requireFiniteNumber(point.value, pointPath .. ".value", minimum, maximum)
+                    }
+                end
             end
-
             local prepared = {
                 parameter = parameterName,
-                automation = automation,
+                fusion = fusion,
+                before = before,
                 clearMode = clearMode,
                 rangeBegin = rangeBegin,
                 rangeEnd = rangeEnd,
@@ -11315,6 +11992,7 @@ function handlers.apply_group_tuning(payload)
                 effectiveAutomationCount =
                     effectiveAutomationCount + 1
             end
+            if fusion then fusion.report.changed = prepared.effective end
             preparedAutomations[#preparedAutomations + 1] = prepared
         end
     end
@@ -11566,13 +12244,24 @@ function handlers.apply_group_tuning(payload)
             )
         end,
         preflight = function(state)
-            return preparePlan(state)
+            local plan = preparePlan(state)
+            bindFusion(state, payload)
+            return plan
         end,
         alreadySatisfied = function(state, plan)
+            if not runtimeState.preview then
+                for _, update in ipairs(state.preparedAutomations) do
+                    if update.fusion then
+                        local curve = writes.acquireCurve(payload, state, update.parameter, update.before)
+                        verifyFusion(update.fusion, curve, update.before)
+                    end
+                end
+            end
             return {
                 trackIndex = state.trackIndex,
                 groupIndex = state.groupIndex,
                 groupUuid = state.groupUuid,
+                curveReports = state.curveReports,
                 summary = plan.summary,
                 changedCount = 0,
                 voiceChanged = false,
@@ -11620,10 +12309,7 @@ function handlers.apply_group_tuning(payload)
             for index = 1, #state.preparedAutomations do
                 local prepared = state.preparedAutomations[index]
                 if prepared.effective then
-                    applyPreparedAutomation(
-                        prepared.automation,
-                        prepared
-                    )
+                    applyPreparedAutomation(state, prepared, index)
                 end
             end
 
@@ -11685,20 +12371,27 @@ function handlers.apply_group_tuning(payload)
                 )
             end
 
+            local observedFusion = {}
             for index = 1, #plan.automationExpectations do
                 local prepared = plan.automationExpectations[index]
+                checkpoint(index, "verify")
+                local fusion = state.preparedAutomations[index].fusion
                 local currentAutomation, serialized =
                     serializeAutomation(
                         currentGroup,
                         prepared.parameter
                     )
-                verifyPreparedAutomation(
-                    currentAutomation,
-                    prepared.clearMode,
-                    prepared.rangeBegin,
-                    prepared.rangeEnd,
-                    prepared.points
-                )
+                -- Fusion verifies every control against this snapshot below,
+                -- then reads native samples. Avoid fetching the full lane twice.
+                if not fusion then
+                    verifyPreparedAutomation(
+                        currentAutomation,
+                        prepared.clearMode,
+                        prepared.rangeBegin,
+                        prepared.rangeEnd,
+                        prepared.points
+                    )
+                end
                 if not runtimeState.automationPointsEqual(
                     prepared.expectedPoints,
                     serialized.points
@@ -11714,6 +12407,12 @@ function handlers.apply_group_tuning(payload)
                                 #serialized.points
                         }
                     )
+                end
+                if fusion then
+                    verifyFusion(fusion, currentAutomation, serialized)
+                    observedFusion[#observedFusion + 1] = {
+                        key = fusion.key, configuration = fusion.configuration, fingerprint = serialized.fingerprint
+                    }
                 end
             end
 
@@ -11755,11 +12454,13 @@ function handlers.apply_group_tuning(payload)
                     }
                 end
             end
+            if state.curveReports then rememberFusion(observedFusion) end
             return {
                 trackIndex = currentTrackIndex,
                 groupIndex = currentGroupIndex,
                 groupUuid = currentGroup:getUUID(),
                 postNoteGuards = postNoteGuards,
+                curveReports = state.curveReports,
                 summary = plan.summary,
                 changedCount = plan.changedCount,
                 voiceChanged = plan.voiceEffective,
@@ -11773,6 +12474,7 @@ function handlers.apply_group_tuning(payload)
             }
         end
     })
+end
 end
 
 function handlers.get_editor_view(payload)
@@ -12161,6 +12863,9 @@ end
 do
 -- Local to this executor load. A reload must never restore an earlier session.
 local audition, auditionRevision = nil, 0
+function runtimeState.clearAudition()
+    audition = nil
+end
 
 local function playbackWindow(payload)
     local first = requireFiniteNumber(payload.timeSeconds, "timeSeconds", 0)
@@ -12912,6 +13617,32 @@ function handlers.rollback_transaction(payload)
     }
 end
 
+-- A saved copy may retain the same group UUIDs and note fingerprints.
+-- Rotate before dispatch, even if the next periodic heartbeat is not due yet.
+function runtimeState.observeProject(heartbeat)
+    local name = runtimeState.readProjectFile()
+    -- Keep polling through a host transition, but never dispatch (including
+    -- previews) until a successful read establishes a new session.
+    if name == runtimeState.sessionProject and not runtimeState.sessionDirty then
+        return name ~= nil or heartbeat == true
+    end
+    if not ownsSession() then return false end
+    runtimeState.sessionDirty = true
+    runtimeState.retireSelectionObservers()
+    local old = SESSION_TOKEN
+    SESSION_TOKEN = runtimeState.newSessionToken()
+    if not writeSessionFile() then
+        SESSION_TOKEN = old
+        return false
+    end
+    runtimeState.sessionProject = name
+    runtimeState.sessionDirty = false
+    runtimeState.rollbackTransactions = {}
+    runtimeState.clearFusion()
+    runtimeState.clearAudition()
+    return writeStatus("running") and (name ~= nil or heartbeat == true)
+end
+
 local function validateRequest(request)
     request = requireObject(request, "request")
     if request.v ~= PROTOCOL_VERSION then
@@ -12948,7 +13679,8 @@ local function validateRequest(request)
     -- outlive its publisher's last heartbeat check, even on an identical build.
     local expectedSession = payload._expectedSessionToken
     payload._expectedSessionToken = nil
-    if (expectedSession ~= nil and expectedSession ~= SESSION_TOKEN) or not ownsSession() then
+    if not runtimeState.observeProject()
+        or (expectedSession ~= nil and expectedSession ~= SESSION_TOKEN) or not ownsSession() then
         raiseBridgeError("SYNTHV_SESSION_CHANGED", "The SynthV Bridge session changed", {
             requiredAction = "read_target_again",
             undoRequired = false
@@ -13076,10 +13808,13 @@ local function processRequestFile()
         requestId = validatedRequestId
         traceId = validatedTraceId
         runtimeState.currentRequestTraceId = validatedTraceId
-        processedAction = action
         if optionalBoolean(payload._preview, "_preview") then
             payload._preview = nil
             return runtimeState.previewCommand(action, payload)
+        end
+        processedAction = action
+        if action == "apply_group_tuning" then
+            runtimeState.writeCrashBreadcrumb(action, "preflight.before")
         end
         validateSharedGroupWriteSafety(action, payload)
         local result = handler(payload)
@@ -13115,7 +13850,8 @@ local function processRequestFile()
         return false
     end
     local published = writeResponse(requestId, traceId, ok, resultOrError, telemetry)
-    if processedAction == "clone_group_reference"
+    if processedAction == "apply_group_tuning"
+        or processedAction == "clone_group_reference"
         or processedAction == "apply_transaction"
         or processedAction == "rollback_transaction" then
         removeFile(PREFIX .. ".crash-breadcrumb.json")
@@ -13170,6 +13906,7 @@ local function stopBridge(message)
         return
     end
     stopped = true
+    runtimeState.retireSelectionObservers()
     if ownsSession() then
         writeStatus("stopped", message)
         removeFile(SESSION_FILE)
@@ -13209,6 +13946,10 @@ local function poll()
             stopBridge("A newer SynthV Agent Bridge session replaced this one.")
             return
         end
+        if not runtimeState.observeProject(true) then
+            stopBridge("Unable to establish the new project session.")
+            return
+        end
         local wrote, statusError = writeStatus("running")
         if not wrote then
             stopBridge("Unable to write heartbeat: " .. tostring(statusError))
@@ -13224,7 +13965,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 20,
+        versionNumber = 24,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end
@@ -13241,6 +13982,9 @@ function main()
     removeFile(PROCESSING_FILE)
     -- The next publisher reconciles any late response under its channel lock.
 
+    runtimeState.retireSelectionObservers()
+    runtimeState.sessionProject = runtimeState.readProjectFile()
+    runtimeState.sessionDirty = false
     local sessionOk, sessionError = writeSessionFile()
     if not sessionOk then
         SV:showMessageBox(SCRIPT_NAME, "Unable to start bridge session: " .. tostring(sessionError))

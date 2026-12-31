@@ -1,8 +1,12 @@
 import { z } from "zod";
 import type { ActionDependencies } from "./index.js";
 import { BridgeProtocolError } from "../errors.js";
-import { exportLeadSeparation, exportListeningTest } from "../audio/listening.js";
+import {
+  exportLeadSeparation,
+  exportListeningTest,
+} from "../audio/listening.js";
 import { compareVocalLayers } from "../audio/layers.js";
+import { MAX_LAYER_WINDOWS } from "../audio/masking.js";
 import {
   audioWindow,
   readSource,
@@ -122,9 +126,23 @@ export function registerListening({ actions }: ActionDependencies) {
     {
       title: "Compare synchronous vocal layers",
       description:
-        "Compare local WAV energy, timing, 2–4 kHz overlap and tails on a declared common timeline. Supply any available layers. Missing and inactive layers are reported. These measurements do not establish causes.",
+        "Compare local WAV timing, energy, overlap and tails. Optional word or phoneme windows add band masking evidence, onset balance, pitch, lag, stereo phase and mono fold loss. No automatic alignment or intelligibility verdict.",
       inputSchema: z.strictObject({
         ...audioWindow,
+        windows: z
+          .array(
+            z.strictObject({
+              ...timelineWindow,
+              label: z.string().trim().min(1).max(80).optional(),
+              phoneme: z.string().trim().min(1).max(40).optional(),
+            }),
+          )
+          .min(1)
+          .max(MAX_LAYER_WINDOWS)
+          .optional()
+          .describe(
+            "Caller-labeled intervals inside the selection on the same timeline. Minimum 10 ms each, up to 30 s in total including overlaps.",
+          ),
         layers: z
           .strictObject({
             synth: readSource.optional().describe("Raw synthesized lead."),
@@ -134,6 +152,9 @@ export function registerListening({ actions }: ActionDependencies) {
             doubles: readSource
               .optional()
               .describe("Vocal doubles or backing vocals."),
+            doubleLeft: readSource.optional().describe("Left vocal double."),
+            doubleRight: readSource.optional().describe("Right vocal double."),
+            lowOctave: readSource.optional().describe("Lower octave vocal."),
             effects: readSource
               .optional()
               .describe("Isolated spatial effects return."),

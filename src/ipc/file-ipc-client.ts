@@ -31,11 +31,13 @@ import {
 } from "../v3-command-kernel.js";
 import { optionalCommandPolicy } from "../v3-command-policy.js";
 import { acquireChannelLock } from "./channel-lock.js";
+import { runTransitionProbe } from "./project-transition.js";
 import { IpcReceipts } from "./receipts.js";
 import { IpcBudget } from "./request-context.js";
 import { SerialExecutor } from "./serial-executor.js";
 
 export interface BridgeStatusSnapshot {
+  readonly channel?: "idle" | "pending" | "claimed" | "unavailable";
   readonly connected: boolean;
   readonly fresh: boolean;
   readonly ageMs: number | null;
@@ -76,8 +78,20 @@ export class FileIpcClient {
     return this.config.paths;
   }
 
-  public async getStatus(): Promise<BridgeStatusSnapshot> {
-    return this.readHeartbeat(true);
+  public async getStatus(inspectChannel = false): Promise<BridgeStatusSnapshot> {
+    if (!inspectChannel) return this.readHeartbeat(true);
+    const [snapshot, channel] = await Promise.all([
+      this.readHeartbeat(true),
+      this.channelState().catch(() => "unavailable" as const),
+    ]);
+    return { ...snapshot, channel };
+  }
+
+  private async channelState() {
+    const { requestFile, processingFile } = this.paths;
+    if (await fileAgeMs(requestFile) !== null) return "pending" as const;
+    if (await fileAgeMs(processingFile) !== null) return "claimed" as const;
+    return "idle" as const;
   }
 
   private async readHeartbeat(retryMissing: boolean): Promise<BridgeStatusSnapshot> {
@@ -141,12 +155,24 @@ export class FileIpcClient {
     action: BridgeAction,
     payload: Record<string, unknown> = {},
   ): Promise<T> {
+    const probe = runTransitionProbe(this.paths, action, async () => {
+      // The normal queue may already be waiting for our transition lock.
+      const budget = this.requestBudget();
+      const snapshot = await this.getStatus();
+      const token = snapshot.status?.sessionToken;
+      if (snapshot.errorCode) throw new BridgeError("Invalid bridge heartbeat.", snapshot.errorCode);
+      if (!snapshot.connected || !token?.trim()) {
+        throw new BridgeError("SynthV has no active session.", "BRIDGE_NOT_CONNECTED");
+      }
+      return this.sendSerial<T>("get_project_info", payload, budget, token, { transitionProbe: true });
+    });
+    if (probe) return probe;
     payload = commandPayload(payload);
     const budget = this.requestBudget();
     const queuedAtMs = Date.now();
     // Standalone file clients have no facade observation. Capture their
     // heartbeat now, not after a previous request has left the queue.
-    const initial = budget.session ? undefined : this.getStatus();
+    const initial = budget.session && action !== "reload_bridge" ? undefined : this.getStatus();
     traceStage("ipcQueued", { action });
     return this.serialExecutor.run(budget, async () => {
       traceStage("ipcDequeued", { action, durationMs: Date.now() - queuedAtMs });
@@ -156,11 +182,21 @@ export class FileIpcClient {
       if (snapshot?.status && (!snapshot.connected || !token)) {
         throw new BridgeError("SynthV has no active session.", "BRIDGE_NOT_CONNECTED");
       }
+      // An explicit reload is acknowledged by the OLD executor. Bind that one
+      // empty request to its observed build and session, never a caller-supplied ID.
+      if (action === "reload_bridge") {
+        const build = snapshot?.status?.executorBuildId;
+        if (!build || !token || !snapshot?.connected)
+          throw new BridgeError("A live v3 executor is required to reload.", "BRIDGE_NOT_CONNECTED");
+        if (Object.keys(payload).length)
+          throw new BridgeError("Reload takes no arguments.", "INVALID_ARGUMENT");
+        return this.sendSerial<T>(action, {}, budget, token, { expectedBuild: build });
+      }
       return this.sendSerial<T>(action, payload, budget, token);
     });
   }
 
-  private async checkSession(budget: IpcBudget, token: string | undefined): Promise<void> {
+  private async checkSession(budget: IpcBudget, token: string | undefined, expectedBuild: string = EXECUTOR_BUILD_ID): Promise<void> {
     budget.check();
     if (!budget.session && !token) return;
     const snapshot = await this.getStatus();
@@ -170,7 +206,7 @@ export class FileIpcClient {
       if (token) throw sessionChangedError();
       throw new BridgeError("SynthV has no active session.", "BRIDGE_NOT_CONNECTED");
     }
-    if (snapshot.status.executorBuildId !== EXECUTOR_BUILD_ID) {
+    if (snapshot.status.executorBuildId !== expectedBuild) {
       throw new BridgeError("The active executor build changed.", "BUILD_MISMATCH", {
         requiredAction: "reinstall_or_reload_bridge",
       });
@@ -183,7 +219,9 @@ export class FileIpcClient {
     payload: Record<string, unknown>,
     budget: IpcBudget,
     token: string | undefined,
+    options: { expectedBuild?: string; transitionProbe?: true } = {},
   ): Promise<T> {
+    const expectedBuild = options.expectedBuild ?? EXECUTOR_BUILD_ID;
     const category = optionalCommandPolicy(action)?.category;
     const write = payload._preview !== true &&
       (category === "edit" || category === "delete" || category === "transaction");
@@ -196,7 +234,7 @@ export class FileIpcClient {
       v: PROTOCOL_VERSION,
       id: randomBytes(12).toString("base64url"),
       t: currentTraceId() ?? `tr_${randomBytes(12).toString("base64url")}`,
-      b: EXECUTOR_BUILD_ID,
+      b: expectedBuild,
       a: action,
       p: { ...payload, _expectedSessionToken: token },
     };
@@ -205,19 +243,20 @@ export class FileIpcClient {
     const { directory, requestFile, processingFile } = this.paths;
     await fs.mkdir(directory, { recursive: true });
     const lockStart = Date.now();
-    const release = await acquireChannelLock(this.config, requestId, budget);
+    const release = options.transitionProbe ? undefined
+      : await acquireChannelLock(this.config, requestId, budget);
 
     try {
       traceStage("ipcLocked", { action, durationMs: Date.now() - lockStart });
-      await this.checkSession(budget, token);
+      await this.checkSession(budget, token, expectedBuild);
       const receipts = token ? new IpcReceipts(directory, token) : undefined;
-      await this.prepareChannel(token, receipts);
+      await this.prepareChannel(options.transitionProbe ? undefined : token, receipts);
       const writer = write ? receipts : undefined;
       const raw = JSON.stringify(envelope) + "\n";
       // Persist correlation before Lua can claim the request, even if we exit.
       await writer?.reserve(request);
       try {
-        await this.publish(requestFile, raw, budget, token);
+        await this.publish(requestFile, raw, budget, token, expectedBuild);
       } catch (error) {
         await writer?.interrupt(request, "withdrawn").catch(() => undefined);
         throw error;
@@ -243,7 +282,7 @@ export class FileIpcClient {
         throw new BridgeUnavailableError("Unable to read the SynthV response.", details);
       }
     } finally {
-      await release().catch(() => undefined);
+      await release?.().catch(() => undefined);
     }
   }
 
@@ -278,6 +317,7 @@ export class FileIpcClient {
     raw: string,
     budget: IpcBudget,
     token: string | undefined,
+    expectedBuild: string,
   ): Promise<void> {
     const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
     try {
@@ -288,7 +328,7 @@ export class FileIpcClient {
       } finally {
         await handle.close();
       }
-      await this.checkSession(budget, token);
+      await this.checkSession(budget, token, expectedBuild);
       budget.check();
       await fs.rename(temporary, destination);
     } catch (error) {
@@ -332,7 +372,7 @@ export class FileIpcClient {
       if (response.traceId !== request.traceId) {
         throw new BridgeProtocolError("SynthV bridge returned a mismatched trace identifier.");
       }
-      if (response.executorBuildId !== EXECUTOR_BUILD_ID) {
+      if (response.executorBuildId !== request.expectedExecutorBuildId) {
         throw new BridgeProtocolError("SynthV executor build does not match the MCP server build.");
       }
       if (write) await receipts?.recordResponse(response);

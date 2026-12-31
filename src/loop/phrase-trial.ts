@@ -1,9 +1,13 @@
+import { openCheckpoint, type TrialCheckpoint } from "./phrase-checkpoint.js";
+import { canConfirm, phraseConfirmations } from "./phrase-confirmation.js";
+import { createAssessment } from "./phrase-assessment.js";
 import { z } from "zod";
 import { digest } from "../diction/phrase.js";
 import { BridgeError } from "../errors.js";
 import { type Call, requireState } from "./contract.js";
 import {
   compileVariant,
+  trialParameters,
   curveRead,
   phraseRead,
   phraseTrialSchema,
@@ -28,6 +32,8 @@ type Mode =
 export type PhraseTrialOptions = Mode & {
   signal?: AbortSignal;
   expectedIdentity?: string;
+  checkpoint?: TrialCheckpoint;
+  confirmationDirectory?: string;
   emit?: (event: Record<string, unknown>) => void;
 };
 const handle = z.string().min(1);
@@ -39,7 +45,10 @@ const status = z.object({
     writesAllowed: z.boolean(),
   }),
   access: z
-    .object({ remainingWrites: z.number().int().nonnegative().optional() })
+    .object({
+      remainingWrites: z.number().int().nonnegative().optional(),
+      writesExpireAtMs: z.number().int().nonnegative().optional(),
+    })
     .optional(),
   status: z.object({
     sessionToken: handle,
@@ -123,15 +132,15 @@ const wav = z.object({
   sampleRate: z.number().positive(),
   channels: z.number().positive(),
 });
-const comparison = z.object({
-  summary: z.record(z.string(), z.unknown()),
-  quality: z.object({
-    canUseFor: z.record(
-      z.enum(["pitch", "rhythm", "diction", "dynamics"]),
-      z.enum(["yes", "no", "review"]),
-    ),
-  }),
-  timbre: z.looseObject({ baselineFingerprint: handle, reliable: z.boolean() }),
+const takeRead = z.object({
+  ...locator,
+  noteIndex: count.positive(),
+  takeCount: count,
+  defaultTakeId: z.literal(0),
+  trackedTakeIds: z
+    .array(count.positive())
+    .refine((ids) => new Set(ids).size === ids.length),
+  contextId: handle,
 });
 // Strip only non-state envelope fields. The selected projections below are strict.
 function projection(response: unknown) {
@@ -169,7 +178,14 @@ const failure = z.object({
   recovery: z
     .object({
       tool: z.literal("sv_status"),
-      arguments: z.object({ operation: z.literal("receipt"), traceId: trace }),
+      arguments: z.discriminatedUnion("operation", [
+        z.object({ operation: z.literal("receipt"), traceId: trace }),
+        z.object({
+          operation: z.literal("bridge"),
+          waitForReadyMs: count.optional(),
+        }),
+      ]),
+      nextAction: z.literal("verify_readiness_then_refresh_target").optional(),
     })
     .optional(),
   error: z
@@ -234,6 +250,10 @@ export async function runPhraseTrial(
 ) {
   const call: Call = async (...args) => checkedPayload(await invoke(...args));
   const plan = phraseTrialSchema.parse(input);
+  requireState(
+    !options.checkpoint || options.mode === "trial",
+    "Checkpoints are only available for trial runs.",
+  );
   const {
     trackIndex,
     groupIndex,
@@ -246,6 +266,7 @@ export async function runPhraseTrial(
     rightsConfirmed,
   } = plan;
   const where = { trackIndex, groupIndex };
+  const parameters = trialParameters(plan.candidates);
   const window = { startSeconds, endSeconds };
   const undoRecords = { trial: 0, restore: 0, commit: 0 };
   const active = () => {
@@ -262,12 +283,25 @@ export async function runPhraseTrial(
   if (options.mode === "original") return { outcome: "original", undoRecords };
   const readStatus = async () =>
     status.parse(await call("sv_status", { operation: "bridge" }));
-  const initial = (await readStatus()).status;
-  async function check(budget = 0) {
+  const firstStatus = await readStatus();
+  const initial = firstStatus.status;
+  let expiresAt = firstStatus.access?.writesExpireAtMs ?? Infinity;
+  const renderTimeout = timeoutMs + 30_000;
+  // Reserve the entire render call plus time for guarded restore preflight.
+  // Never apply this margin to the restore itself.
+  const recoveryWindow = renderTimeout + 30_000;
+  function checkExpiry(requiredMs: number) {
+    requireState(
+      expiresAt - Date.now() > requiredMs,
+      "Write authorization expires too soon for safe recovery.",
+    );
+  }
+  async function check(budget = 0, requiredMs = 0) {
     const host = project.parse(
       await call("sv_query", { action: "get_project_info", args: {} }),
     );
     const now = await readStatus();
+    expiresAt = Math.min(expiresAt, now.access?.writesExpireAtMs ?? Infinity);
     requireState(
       (await projectIdentity(plan)) === identity,
       "Project file identity changed.",
@@ -278,6 +312,7 @@ export async function runPhraseTrial(
         digest(initial) === digest(now.status),
       "Experiment, session or executor changed.",
     );
+    if (budget) checkExpiry(requiredMs);
     requireState(
       !budget ||
         (now.coherence.writesAllowed &&
@@ -331,7 +366,7 @@ export async function runPhraseTrial(
         limit: 72,
         rangeMatch: "overlap",
         preferSelectedNotes: false,
-        automationParameters: ["loudness"],
+        automationParameters: parameters,
       },
     });
     const { traceId, ...body } = z
@@ -371,61 +406,110 @@ export async function runPhraseTrial(
         other.source === "get_track_notes" &&
         other.targetId === context.targetId &&
         context.pitchControls === phrase.pitchControls.length &&
-        context.parameters.length === 1 &&
-        context.parameters[0] === "loudness",
+        context.parameters.length === parameters.length &&
+        parameters.every((p) => context.parameters.includes(p)),
       "Unverified group or incomplete phrase guards.",
     );
     const range = phrase.coordinates.sampledRange;
     const left = Math.max(0, range.beginGroupPosition),
       right = range.endGroupPosition;
-    const parameter = "loudness";
-    const curve = curveRead.parse(
-      await query(
-        "get_automation",
-        { ...where, parameter, rangeBegin: left, rangeEnd: right },
-        Object.keys(curveRead.shape),
-      ),
-    );
-    requireState(
-      curve.trackIndex === trackIndex &&
-        curve.groupIndex === groupIndex &&
-        left <= rangeBegin &&
-        right >= rangeEnd &&
-        curve.returnedRange.beginPosition === left &&
-        curve.returnedRange.endPosition === right &&
-        curve.pointCount === curve.points.length &&
-        curve.totalPointCount >= curve.pointCount &&
-        curve.points.every(
-          (p, i) =>
-            p.position >= left &&
-            p.position <= right &&
-            p.position > (curve.points[i - 1]?.position ?? -1),
+    const retakes: PhraseState["retakes"] = [];
+    for (const { noteIndex, retakeCount: takeCount } of raw.lock.locked) {
+      const pin = plan.expectedRetakes?.find((r) => r.noteIndex === noteIndex);
+      if (!pin && !takeCount) {
+        retakes.push({ noteIndex, takeCount });
+        continue;
+      }
+      const take = takeRead.parse(
+        await call("sv_query", {
+          action: "get_note_retakes",
+          args: { ...where, noteIndex },
+          contextMode: "writeIntent",
+          dense: "never",
+        }),
+      );
+      const { context: takeContext } = z
+        .object({
+          context: contextRead.extend({
+            source: z.literal("get_note_retakes"),
+            notes: z.literal(1),
+          }),
+        })
+        .parse(await call("sv_describe", { contextId: take.contextId }));
+      const evidence = {
+        noteIndex,
+        takeCount,
+        trackedTakeIds: take.trackedTakeIds,
+      };
+      requireState(
+        take.trackIndex === trackIndex &&
+          take.groupIndex === groupIndex &&
+          take.noteIndex === noteIndex &&
+          take.takeCount === takeCount &&
+          takeContext.targetId === context.targetId &&
+          takeContext.trackIndex === trackIndex &&
+          takeContext.groupIndex === groupIndex &&
+          (!pin || digest(pin) === digest(evidence)),
+        "Retake evidence changed.",
+      );
+      retakes.push(evidence);
+    }
+    const lanes: PhraseState["lanes"] = {};
+    for (const parameter of parameters) {
+      const curve = curveRead.parse(
+        await query(
+          "get_automation",
+          { ...where, parameter, rangeBegin: left, rangeEnd: right },
+          Object.keys(curveRead.shape),
         ),
-      "Incomplete curve read.",
-    );
-    const sampled = samplesRead.parse(
-      await query(
-        "sample_automation",
-        { ...where, parameter, positions: [rangeBegin, rangeEnd] },
-        Object.keys(samplesRead.shape),
-      ),
-    );
-    requireState(
-      sampled.trackIndex === trackIndex && sampled.groupIndex === groupIndex,
-      "Wrong boundary target.",
-    );
-    const boundaries = sampled.samples;
-    requireState(
-      boundaries[0].position === rangeBegin &&
-        boundaries[1].position === rangeEnd,
-      "Invalid boundary samples.",
-    );
+      );
+      requireState(
+        curve.parameter === parameter &&
+          (curve.definition.typeName === undefined ||
+            curve.definition.typeName === parameter) &&
+          curve.trackIndex === trackIndex &&
+          curve.groupIndex === groupIndex &&
+          left <= rangeBegin &&
+          right >= rangeEnd &&
+          curve.returnedRange.beginPosition === left &&
+          curve.returnedRange.endPosition === right &&
+          curve.pointCount === curve.points.length &&
+          curve.totalPointCount >= curve.pointCount &&
+          curve.points.every(
+            (p, i) =>
+              p.position >= left &&
+              p.position <= right &&
+              p.position > (curve.points[i - 1]?.position ?? -1),
+          ),
+        "Incomplete curve read.",
+      );
+      const sampled = samplesRead.parse(
+        await query(
+          "sample_automation",
+          { ...where, parameter, positions: [rangeBegin, rangeEnd] },
+          Object.keys(samplesRead.shape),
+        ),
+      );
+      requireState(
+        sampled.parameter === parameter &&
+          sampled.trackIndex === trackIndex &&
+          sampled.groupIndex === groupIndex,
+        "Wrong boundary target.",
+      );
+      const boundaries = sampled.samples;
+      requireState(
+        boundaries[0].position === rangeBegin &&
+          boundaries[1].position === rangeEnd,
+        "Invalid boundary samples.",
+      );
+      lanes[parameter] = { curve, boundaries };
+    }
     await check();
     return {
       state: {
         phrase,
-        curve,
-        boundaries,
+        lanes,
+        retakes,
         locked: digest({
           identity,
           initial,
@@ -446,8 +530,8 @@ export async function runPhraseTrial(
     candidateId: digest({ plan, baselineId, index: i + 1 }),
   }));
   requireState(
-    digest(variants[0]!.expected) !== digest(variants[1]!.expected),
-    "Provide two distinct candidates.",
+    new Set(variants.map((v) => digest(v.expected))).size === variants.length,
+    "Provide distinct candidates.",
   );
   const verify = async (state: PhraseState) => {
     const current = await read();
@@ -458,6 +542,19 @@ export async function runPhraseTrial(
     return current.contextId;
   };
   type Variant = (typeof variants)[number];
+  const confirmations = phraseConfirmations(
+    identity,
+    options.confirmationDirectory,
+  );
+  const binding = (v: Variant) =>
+    digest({
+      plan,
+      baselineId,
+      candidateId: v.candidateId,
+      apply: v.apply,
+      expected: v.expected,
+    });
+  if (options.mode === "trial") await confirmations.clear();
   async function prepare(
     v: Variant,
     from: PhraseState,
@@ -480,7 +577,7 @@ export async function runPhraseTrial(
         target.groupIndex === groupIndex &&
         (impact.requestedItems ?? 0) === v.impact.noteIndices.length &&
         impact.notes <= v.impact.noteIndices.length &&
-        impact.automations <= Number(!!v.impact.loudness) &&
+        impact.automations <= v.impact.automations.length &&
         plannedChanges === impact.notes + impact.automations,
       "Unexpected tuning preview scope.",
     );
@@ -496,7 +593,8 @@ export async function runPhraseTrial(
     // Recheck the protected neighbors after preflight, retaining the original
     // Context so hidden changes to the write target still invalidate its guard.
     await verify(from);
-    await check(stage === "trial" ? 3 : 1);
+    if (stage === "trial") await check(3, recoveryWindow);
+    else await check(1);
     if (!restoring) active();
     let result: unknown;
     let confirmed = false;
@@ -548,6 +646,11 @@ export async function runPhraseTrial(
       v && options.baselineId === baselineId,
       "Confirm the exact baseline and candidate.",
     );
+    active();
+    requireState(
+      await confirmations.consume(binding(v)),
+      "Confirm a measured, restored and eligible candidate from the latest trial.",
+    );
     await write(v, "commit", original);
     return {
       outcome: "committed",
@@ -580,23 +683,70 @@ export async function runPhraseTrial(
   const settings = preview
     .extend(panel.shape)
     .parse(await call("sv_command", { ...renderRequest, preview: true }));
+  requireState(
+    (!plan.dryBaseline && !plan.feedback?.candidateKind) ||
+      settings.bypassEffects === true,
+    "Dry baseline comparison and dry solo feedback require bypassed effects.",
+  );
   const impacts = variants.map(({ label, impact }) => ({ label, ...impact }));
   await verify(original);
   active();
+  const budget = {
+    renders: 1 + variants.length,
+    listeningTests: Math.ceil(variants.length / 2),
+    writes: 1 + 3 * variants.length + Math.ceil(variants.length / 2),
+  };
+  const controls = {
+    retakes: original.retakes,
+    activeTake: "unverified",
+    seed: "unverified",
+    singerIdentity: "unverified",
+    guardedParameters: parameters,
+    renderStrategy: "fullThenCrop",
+    bypassEffects: settings.bypassEffects,
+    bypassGain: settings.bypassGain,
+    requestedWindow: window,
+    trackIdentity: "unverified",
+  };
   if (options.mode === "preview")
-    return { outcome: "preview", baselineId, impacts, undoRecords };
+    return {
+      outcome: "preview",
+      baselineId,
+      impacts,
+      undoRecords,
+      budget,
+      controls,
+    };
+  const journal = options.checkpoint
+    ? await openCheckpoint(
+        options.checkpoint,
+        plan,
+        baselineId,
+        controls,
+        variants.map((v) => v.candidateId),
+        active,
+      )
+    : undefined;
   const files: z.output<typeof wav>[] = [];
+  let reused = 0;
   async function render() {
     active();
+    requireState(files.length < budget.renders, "Render budget exhausted.");
     const rendered = panel.extend({
+      renderStrategy: z.literal("fullThenCrop").optional(),
+      verifiedWindow: z
+        .object({
+          startSeconds: z.literal(startSeconds),
+          endSeconds: z.literal(endSeconds),
+        })
+        .optional(),
       verified: z.literal(true),
       files: z.array(wav).length(1),
     });
-    let result: z.output<typeof rendered>;
+    let response: unknown;
     try {
-      result = rendered.parse(
-        await call("sv_command", renderRequest, timeoutMs + 30000),
-      );
+      response = await call("sv_command", renderRequest, renderTimeout);
+      z.object({ verified: z.literal(true) }).parse(response);
     } catch (cause) {
       if (
         cause instanceof TrialFailure &&
@@ -615,9 +765,13 @@ export async function runPhraseTrial(
         cause,
       );
     }
+    // A completed export with the wrong window or file is unsuitable
+    // for analysis, but no longer races restoration.
+    const result = rendered.parse(response);
     const file = result.files[0]!;
     requireState(
-      result.bypassGain === settings.bypassGain &&
+      (plan.dryBaseline === undefined || result.bypassEffects === true) &&
+        result.bypassGain === settings.bypassGain &&
         result.bypassEffects === settings.bypassEffects &&
         files.every(
           (f) =>
@@ -630,129 +784,182 @@ export async function runPhraseTrial(
     files.push(file);
     active();
   }
-  await check(8);
+  const cachedCount = journal?.cached.length ?? 0;
+  await check(
+    budget.writes - 3 * cachedCount,
+    cachedCount < variants.length ? recoveryWindow : renderTimeout,
+  );
   await render();
-  for (const v of variants) {
+  await journal?.baseline(files[0]!);
+  await verify(original);
+  const source = (file: z.output<typeof wav>, label: string) => ({
+    filePath: file.filePath,
+    expectedFileFingerprint: file.fileFingerprint,
+    label,
+  });
+  const sources = [source(files[0]!, "original")];
+  const assessment = await createAssessment(
+    plan,
+    original,
+    sources[0]!,
+    call,
+    active,
+  );
+  const completed = [];
+  const eligible: string[] = [];
+  let stopReason = "completed";
+  for (const [i, v] of variants.entries()) {
     active();
-    const current = await write(v, "trial", original);
-    // A confirmed failure or cancellation before/after export permits one guarded
-    // restore. Never race a pending native render or retry an uncertain write.
-    let renderFailure: unknown;
-    try {
-      await render();
-    } catch (cause) {
-      if (cause instanceof TrialFailure && cause.report.outcomeUnknown)
-        throw cause;
-      renderFailure = cause;
+    const cached = journal?.cached[i];
+    if (cached) {
+      await verify(original);
+      files.push(cached);
+      reused++;
+      options.emit?.({ event: "reused", label: v.label });
+    } else {
+      checkExpiry(recoveryWindow);
+      await journal?.start(i);
+      options.emit?.({
+        event: "trialStarting",
+        baselineId,
+        label: v.label,
+      });
+      const current = await write(v, "trial", original);
+      // A confirmed failure or cancellation before/after export permits one guarded
+      // restore. Never race a pending native render or retry an uncertain write.
+      let renderFailure: unknown;
+      try {
+        // The write readback refreshed the deadline. Skip export and restore
+        // immediately if the time available has shrunk during the write.
+        checkExpiry(recoveryWindow);
+        await render();
+      } catch (cause) {
+        if (cause instanceof TrialFailure && cause.report.outcomeUnknown)
+          throw cause;
+        renderFailure = cause;
+      }
+      try {
+        await write(v, "restore", current);
+      } catch (cause) {
+        throw new TrialFailure(
+          "Unsafe or unverified restore. Inspect the experiment. No Undo attempted.",
+          {
+            ...(cause instanceof TrialFailure ? cause.report : {}),
+            stage: "restore",
+            undoRecords,
+            restored: false,
+          },
+          cause,
+        );
+      }
+      if (!renderFailure) await journal?.restored(i, files.at(-1)!);
+      options.emit?.({
+        event: "restored",
+        label: v.label,
+        undoRecords: { ...undoRecords },
+      });
+      if (renderFailure) throw renderFailure;
     }
-    try {
-      await write(v, "restore", current);
-    } catch (cause) {
-      throw new TrialFailure(
-        "Unsafe or unverified restore. Inspect the experiment. No Undo attempted.",
-        {
-          ...(cause instanceof TrialFailure ? cause.report : {}),
-          stage: "restore",
-          undoRecords,
-          restored: false,
-        },
-        cause,
-      );
-    }
-    if (renderFailure) throw renderFailure;
-    options.emit?.({
-      event: "restored",
+    const audio = source(files.at(-1)!, v.label);
+    sources.push(audio);
+    const evidenceStart = assessment.evidence.length;
+    const evaluation = await assessment.evaluate(audio);
+    // Checkpoint WAVs can be remeasured, but a caller-controlled journal
+    // alone cannot attest that this process verified a guarded restoration.
+    const commitEligible = !cached && canConfirm(evaluation);
+    if (commitEligible) eligible.push(binding(v));
+    completed.push({
+      commitEligible,
       label: v.label,
+      candidateId: v.candidateId,
+      impact: v.impact,
+      evaluation,
+    });
+    options.emit?.({
+      event: "candidateEvaluated",
+      baselineId,
+      label: v.label,
+      candidateId: v.candidateId,
+      reused: !!cached,
+      restored: true,
+      fileFingerprint: audio.expectedFileFingerprint,
+      evaluation: structuredClone(evaluation),
+      evidence: structuredClone(assessment.evidence.slice(evidenceStart)),
       undoRecords: { ...undoRecords },
     });
-  }
-  const sources = files.map(({ filePath, fileFingerprint }, i) => ({
-    filePath,
-    expectedFileFingerprint: fileFingerprint,
-    label: i ? variants[i - 1]!.label : "original",
-  }));
-  const target = targetRange(plan, original.phrase);
-  const windows = [
-    { role: "before", startSeconds, endSeconds: target.startSeconds },
-    {
-      role: "target",
-      startSeconds: target.startSeconds,
-      endSeconds: target.endSeconds,
-    },
-    { role: "after", startSeconds: target.endSeconds, endSeconds },
-  ].filter((w) => w.endSeconds > w.startSeconds);
-  const evidence = [];
-  for (const { label, ...source } of sources.slice(1)) {
-    for (const { role, ...span } of windows) {
-      active();
-      const { label: _, ...base } = sources[0]!;
-      const reference = { ...base, ...span };
-      const result = comparison.parse(
-        await call("sv_query", {
-          action: "compare_vocal_performance",
-          args: {
-            reference,
-            candidate: { ...source, ...span },
-            timbreBaseline: reference,
-            rightsConfirmed,
-            quality: true,
-            matchScope: "sameLyrics",
-            alignment: "timeline",
-          },
-        }),
-      );
-      requireState(
-        result.timbre.baselineFingerprint === base.expectedFileFingerprint,
-        "Timbre baseline changed.",
-      );
-      evidence.push({
-        label,
-        role,
-        ...span,
-        ...result,
-        insufficient:
-          !result.timbre.reliable ||
-          Object.values(result.quality.canUseFor).some((x) => x !== "yes"),
-      });
+    if (evaluation.stop) {
+      stopReason = "targetReached";
+      break;
     }
   }
-  const listening = {
-    action: "export_listening_test",
-    args: {
-      ...window,
-      outputDirectory,
-      rightsConfirmed,
-      sources,
-      blind: true,
-    },
-  };
+  // Keep ties and unscored trials with the baseline. Ranking is advisory:
+  // only an explicitly chosen candidate ID may be committed.
+  const winner = completed.reduce<(typeof completed)[number] | undefined>(
+    (best, row) =>
+      (row.evaluation.improvement ?? 0) > (best?.evaluation.improvement ?? 0)
+        ? row
+        : best,
+    undefined,
+  );
+  const blindTests = [];
+  for (let i = 1; i < sources.length; i += 2) {
+    const batch = [sources[0]!, ...sources.slice(i, i + 2)];
+    const listening = {
+      action: "export_listening_test",
+      args: {
+        ...window,
+        outputDirectory,
+        rightsConfirmed,
+        sources: batch,
+        blind: true,
+      },
+    };
+    active();
+    preview.parse(await call("sv_command", { ...listening, preview: true }));
+    await verify(original);
+    await check(1);
+    active();
+    const blind = z
+      .object({
+        verified: z.literal(true),
+        blind: z.literal(true),
+        manifestFile: handle,
+        revealFile: handle,
+        loudnessSpreadLu: z.number().nonnegative().max(0.3),
+      })
+      .parse(await call("sv_command", listening));
+    blindTests.push({ ...blind, labels: batch.map((s) => s.label) });
+    await verify(original);
+    active();
+  }
   active();
-  preview.parse(await call("sv_command", { ...listening, preview: true }));
-  await verify(original);
-  await check(1);
-  active();
-  const blind = z
-    .object({
-      verified: z.literal(true),
-      blind: z.literal(true),
-      manifestFile: handle,
-      revealFile: handle,
-      loudnessSpreadLu: z.number().max(0.3),
-    })
-    .parse(await call("sv_command", listening));
-  await verify(original);
-  active();
+  await confirmations.issue(eligible);
   return {
     outcome: "restored",
     baselineId,
     undoRecords,
-    blind,
+    controls,
+    verifiedWindow: window,
+    budget,
+    renders: files.length - reused,
+    checkpointId: journal?.id,
+    reused,
+    sources,
+    stopReason,
+    blind: blindTests[0]!,
+    blindTests,
     outputDirectory,
-    evidence,
-    candidates: variants.map(({ label, candidateId, impact }) => ({
-      label,
-      candidateId,
-      impact,
-    })),
+    evidence: assessment.evidence,
+    baselineFeedback: assessment.baselineFeedback,
+    recommendation: !plan.feedback
+      ? undefined
+      : winner
+        ? {
+            label: winner.label,
+            candidateId: winner.candidateId,
+            improvement: winner.evaluation.improvement,
+          }
+        : { label: "original", candidateId: null },
+    candidates: completed,
   };
 }

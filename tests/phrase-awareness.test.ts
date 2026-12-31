@@ -629,9 +629,13 @@ curve:add(3*SV.QUARTER,1)
     }
     // Fail closed if the loop ever introduces another external audio operation.
     if (name === "sv_query") {
+      if (input.action === "get_phrase_context") {
+        assert.deepEqual((input.args as { automationParameters: string[] }).automationParameters,
+          ["loudness", "pitchDelta", "gender"]);
+      }
       assert.ok([
         "get_project_info", "get_group_voice", "get_track_mixer", "get_phrase_context",
-        "get_track_notes", "get_automation", "sample_automation",
+        "get_track_notes", "get_automation", "sample_automation", "get_note_retakes",
       ].includes(String(input.action)));
     }
     if (name === "sv_command") assert.equal(input.action, "apply_group_tuning");
@@ -650,8 +654,20 @@ curve:add(3*SV.QUARTER,1)
   await assert.rejects(runPhraseTrial({ ...plan, rightsConfirmed: false }, invoke, options), /rightsConfirmed/);
   await assert.rejects(runPhraseTrial(plan, invoke, { ...options, expectedIdentity: "stale" }), /identity changed/);
   assert.equal(writes.length + renders, 0);
-  const trial = await runPhraseTrial(plan, invoke, options);
+  const evaluations: unknown[] = [];
+  const trial = await runPhraseTrial(plan, invoke, {
+    ...options,
+    emit: event => {
+      if (event.event === "candidateEvaluated") {
+        assert.equal(event.restored, true);
+        assert.deepEqual(writes.at(-1), baseline);
+        evaluations.push(event.label);
+      }
+    },
+  });
+  assert.deepEqual(evaluations, ["candidate-1", "candidate-2"]);
   assert.equal(trial.outcome, "restored");
+  assert.deepEqual(trial.controls?.guardedParameters, ["loudness", "pitchDelta", "gender"]);
   assert.deepEqual(trial.undoRecords, { trial: 2, restore: 2, commit: 0 });
   assert.deepEqual(writes, [first, baseline, second, baseline]);
   assert.equal(renders, 3);

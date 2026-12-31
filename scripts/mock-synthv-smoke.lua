@@ -1052,6 +1052,16 @@ function SV:showOkCancelBox(_,_) return true end
 function SV:showYesNoCancelBox(_,_) return "yes" end
 function SV:showCustomDialog(form) return form end
 
+if arg and arg[1] == "project-lifecycle" then
+    for _, target in ipairs({selection, arrangementSelection}) do
+        function target:registerSelectionCallback(callback)
+            assert(not self.onSelect, "duplicate selection observer")
+            self.onSelect = callback
+        end
+        function target:registerClearCallback(callback) self.onClear = callback end
+    end
+end
+
 debug=nil
 dofile(assert(os.getenv("BRIDGE_SCRIPT")))
 main()
@@ -1149,6 +1159,147 @@ local function callExpectError(action,payload,errorCode)
     assert(response:find('"e":',1,true),action.." unexpectedly succeeded: "..response)
     assert(response:find('"code":"'..errorCode..'"',1,true),action.." returned the wrong error: "..response)
     return response
+end
+
+if arg and arg[1] == "project-lifecycle" then
+    local function token() return extractJsonString(call("ping","{}"), "sessionToken") end
+    local function preview(id)
+        return '{"name":"preview","_preview":true,"_expectedSessionToken":"'..id..'"}'
+    end
+    local original = token()
+    selection.onSelect("notes", true)
+    assert(call("get_selection","{}"):find('"selectionRevision":1',1,true))
+    function project:getFileName() return "" end
+    callExpectError("add_track", preview(original), "SYNTHV_SESSION_CHANGED")
+    local unsaved = token()
+    assert(unsaved ~= original and token() == unsaved)
+    assert(call("add_track", preview(unsaved)):find('"preview":true',1,true))
+    selection.onSelect("notes", false)
+    arrangementSelection.onClear("groups")
+    local result = call("get_selection",'{"sinceRevision":1}')
+    assert(result:find('"selectionRevision":1',1,true),result)
+    assert(result:find('"latestSelectionEvent":null',1,true),result)
+    assert(result:find('"selectionObserversActive":false',1,true),result)
+    assert(result:find('"selectedNoteCount":0',1,true),result)
+    function project:getFileName() error("temporary project transition") end
+    local now = os.time()
+    os.time = function() return now + 2 end
+    scheduled() -- force a heartbeat while the project is unavailable
+    local status = assert(io.open(statusFile, "rb"))
+    local unavailable = status:read("*a")
+    assert(extractJsonString(unavailable, "state") == "error")
+    assert(extractJsonString(unavailable, "message") == "PROJECT_UNAVAILABLE")
+    local transitional = extractJsonString(unavailable, "sessionToken")
+    status:close()
+    assert(transitional ~= unsaved and scheduled)
+    callExpectError("add_track", preview(unsaved), "SYNTHV_SESSION_CHANGED")
+    callExpectError("add_track", preview(transitional), "SYNTHV_SESSION_CHANGED")
+    callExpectError("ping","{}", "SYNTHV_SESSION_CHANGED")
+    function project:getFileName() return "" end
+    callExpectError("add_track", preview(transitional), "SYNTHV_SESSION_CHANGED")
+    callExpectError("add_track", preview(unsaved), "SYNTHV_SESSION_CHANGED")
+    local recovered = token()
+    assert(recovered ~= unsaved and project.undo == 0)
+    callWrite("add_track",'{"name":"unsaved","_expectedSessionToken":"'..recovered..'"}')
+    call("reload_bridge","{}")
+    assert(token() ~= recovered)
+    selection.onClear("notes")
+    assert(call("get_selection","{}"):find('"latestSelectionEvent":null',1,true))
+    assert(io.open(prefix..".stop", "wb")):close()
+    scheduled()
+    assert(not scheduled, "stop must not rearm polling")
+    print("CASE:project-lifecycle")
+    return
+end
+
+-- Isolated discovery fixture. Only the lane definitions and counts mirror
+-- observed metadata. Positions and values below are entirely synthetic.
+if arg and arg[1] == "phrase-discovery" then
+    local oldSession = extractJsonString(call("ping","{}"), "sessionToken")
+    function project:getFileName() return "copy.svp" end
+    callExpectError("ping",'{"_expectedSessionToken":"'..oldSession..'"}',"SYNTHV_SESSION_CHANGED")
+    assert(extractJsonString(call("ping","{}"), "sessionToken") ~= oldSession)
+    local ref = project.tracks[1].refs[1]
+    local group = ref.group
+    local undo = project.undo
+    project.tracks[1]:addGroupReference(makeReference(group, false))
+    ref.voice.paramTension = 0.00800000037997961
+    ref.voice.vocalModeParams = {Airy={pitch=1,timbre=2,pronunciation=3}}
+    local specs = {
+        pitchDelta={-1200,1200,0,18619,612}, vibratoEnv={0,2,1},
+        loudness={-48,24,0,6618,178}, tension={-2,2,0}, breathiness={-2,2,0},
+        voicing={0,1,1}, gender={-2,2,0}, toneShift={-800,800,0},
+        mouthOpening={-1,1,0}, rapIntonation={0,1,0},
+    }
+    for _, name in ipairs({"Airy","Bright","Firm","Soft","Powerful"}) do
+        specs["vocalMode_"..name]={-150,150,0}
+    end
+    local first, last = SV.QUARTER // 2, SV.QUARTER
+    local fullReads = 0
+    function group:getParameter(id)
+        if id == "denied" then error("permission denied") end
+        if id == "pending" then
+            local curve = makeAutomation(id)
+            function curve:get() return nil end
+            return curve
+        end
+        if id == "constant" then
+            local curve = makeAutomation(id)
+            curve.points[first-1], curve.points[last+1] = 0.5, 0.5
+            return curve
+        end
+        local spec = specs[id]
+        if not spec then return nil end
+        local curve = makeAutomation(id)
+        function curve:getDefinition()
+            return {typeName=id, displayName=id:gsub("^vocalMode_",""),
+                range={spec[1],spec[2]}, defaultValue=spec[3]}
+        end
+        function curve:getInterpolationMethod()
+            return (id == "rapIntonation" or id:match("^vocalMode_")) and "cubic" or "linear"
+        end
+        function curve:getAllPoints()
+            fullReads = fullReads + 1
+            if not spec[4] then return {} end
+            local points = {{first-1,0}}
+            for i=1,spec[5] do
+                points[#points+1] = {first+(last-first)*(i-1)//(spec[5]-1), (i-1)/(spec[5]-1)}
+            end
+            for i=1,spec[4]-#points do points[#points+1] = {last+i,1} end
+            return points
+        end
+        function curve:get(position)
+            if spec[4] then return (position-first)/(last-first) end
+            return spec[3]
+        end
+        function curve:getPoints() error("redundant range fetch") end
+        return curve
+    end
+    local prefix = '{"trackIndex":1,"groupIndex":1,"startSeconds":0.25,"endSeconds":0.5,'
+    local inventory = call("get_phrase_context", prefix ..
+        '"include":["automation","automationDefinitions"],"automationParameters":"all",'..
+        '"includeAutomationGuards":false,"vocalModeCandidates":["Airy","Bright","Firm","Soft","Powerful","Missing"]}')
+    assert(fullReads == 15 and #inventory < 20000, "inventory should use one snapshot per available lane")
+    print(inventory)
+    print(call("get_phrase_context", prefix ..
+        '"include":["automationDefinitions"],"automationParameters":["pitchDelta","Airy"]}'))
+    assert(fullReads == 15, "definition-only reads should not fetch points")
+    print(call("get_phrase_context", prefix ..
+        '"include":["automation"],"automationParameters":["tension","Airy","pending","denied","constant","vocalMode_Airy"]}'))
+    local names = {}
+    for i=1,32 do names[i] = '"unknown' .. i .. '"' end
+    local batch = prefix .. '"include":["automationDefinitions"],"automationParameters":[' .. table.concat(names,",")
+    local _, failed = call("get_phrase_context", batch .. ']}'):gsub('"status":"unsupported"', '')
+    assert(failed == 32)
+    callExpectError("get_phrase_context", batch .. ',"excess"]}', "INVALID_ARGUMENT")
+    callExpectError("get_phrase_context", batch .. '],"vocalModeCandidates":["Airy"]}', "INVALID_ARGUMENT")
+    local outside = call("get_phrase_context",
+        '{"trackIndex":1,"groupIndex":1,"include":["automation"],"automationParameters":["constant"]}')
+    assert(outside:find('"status":"noWindow"',1,true) and not outside:find('"fingerprint"',1,true))
+    callExpectError("get_phrase_context", prefix ..
+        '"include":["automation"],"automationParameters":["tension","tension"]}',"INVALID_ARGUMENT")
+    assert(project.undo == undo)
+    return
 end
 
 local function curveTarget(parameter,trackIndex,groupIndex)

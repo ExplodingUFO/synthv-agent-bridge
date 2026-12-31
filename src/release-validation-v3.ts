@@ -1,6 +1,8 @@
 export const STAGE3_QUERY_ACTIONS = [
   "convert_pitch",
   "get_project_info",
+  "get_project_state",
+  "wait_project_ready",
   "inspect_score_file",
   "analyze_audio_window",
   "detect_vocal_pitch",
@@ -9,6 +11,7 @@ export const STAGE3_QUERY_ACTIONS = [
   "analyze_parameter_sensitivity",
   "plan_vocal_iteration",
   "resolve_vocal_timeline",
+  "analyze_vocal_acoustics",
   "analyze_sung_diction",
   "plan_diction_trial",
   "compare_vocal_layers",
@@ -29,6 +32,8 @@ export const STAGE3_QUERY_ACTIONS = [
   "get_track_mixer",
 ] as const;
 
+// Project lifecycle commands create no host Undo record and must stay out
+// of this reversible write matrix.
 export const STAGE3_VERIFIED_WRITE_ACTIONS = [
   "set_time_axis",
   "create_note_group",

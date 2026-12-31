@@ -2,16 +2,14 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中之一调用，没有一个是
-独立的 MCP 工具。需要某个动作的参数结构时，用 `sv_describe` 加 `action` 名称
-获取当前版本，不要把结构抄进提示词。
+0.10.0 源码版通过 6 个 MCP 工具提供 89 个动作，包括 31 个查询、49 个命令和 9 个界面动作。用 `sv_describe` 加 `action` 名称获取当前参数结构。
 
 | 工具 | 执行内容 |
 |---|---|
-| `sv_status` | 用 `operation` 指定 `bridge`、`host`（含编辑范围）、`ping`、`reload`、`diagnostics`、`receipt`（带 `traceId`）或 `stopWrites`（停止工程写入至 MCP 重启）。 |
+| `sv_status` | 用 `operation` 指定 `bridge`、`host`（含编辑范围）、`ping`、`reload`、`diagnostics`、`receipt`（带 `traceId`）或 `stopWrites`（停止工程写入和本地导出，直至 MCP 重启）。 |
 | `sv_describe` | 列出动作，或用 `action` 获取参数结构。传入 `contextId` 查看模式、目标和守卫范围。 |
 | `sv_query` | 顶层 `fields` 选取结果字段，`noteFields` 选取音符列，始终保留 `noteIndex`。 |
-| `sv_command` | 编辑或删除。顶层 `preview: true` 只预检，不写入、不产生撤销记录。正式提交会重新预检。 |
+| `sv_command` | 管理工程、编辑内容或导出文件。顶层 `preview: true` 只预检，不写入、不产生撤销记录。正式提交会重新预检。 |
 | `sv_ui` | 界面动作。 |
 | `sv_review` | `operation: "status"`，读取可选侧栏的状态。 |
 
@@ -22,6 +20,8 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
   带 `absolute` 的除外。
 - 播放位置和 `*Seconds` 字段以秒为单位。
 
+**连接恢复。** 用 `sv_status` 的 `operation: "bridge"` 查看 `readyForHostReads`、`readyForWrites`、`readyForOfflineAnalysis` 和 `connection.nextAction`。构建不匹配时仍可能允许本地 WAV 分析。通道忙时可设 `waitForReadyMs`（0–10000），就绪后再试读取。显式 `reload` 后复查状态并重新获取 Context。写入结果不明时，用 `operation: "receipt"` 和 `traceId` 查回执，再重读目标，禁止自动重放。渲染结果不明时另查输出文件。
+
 ## 动作目录
 
 有两种标记表示动作尚未完全验证：
@@ -29,10 +29,14 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 - **已禁用。** 出于原生崩溃风险，运行时拒绝六个动作和引用克隆的隔离模式，保留参数结构供诊断。
 - **实验性。** 动作尚待专项真机验收。
 
+如果 `apply_group_tuning` 中断，使用 `sv_status` 的 `operation: "diagnostics"` 和原 `traceId` 检查 `lastHostBoundary`。该记录只说明最后进入的阶段，曲线序号从 1 开始。写入结果仍为未知，先核对工程再决定后续操作。
+
 ### 读取（`sv_query`）
 
 | 动作 | 用途 |
 |---|---|
+| `get_project_state` | 传 `{}` 立即读取当前工程状态。 |
+| `wait_project_ready` | 传 `{filePath?, timeoutMs?}` 等待工程就绪，可指定目标文件，默认等待 15 秒。 |
 | `get_project_info` | 工程文件、计时、播放、宿主和当前编辑器位置。 |
 | `get_script_data` | 分页列出 `synthv-agent-bridge.*` 公开键或读取单个值（JSON 上限 16 KiB）。内部 Retake 标识不对外开放。 |
 | `list_tracks` | 分页列出轨道摘要，包括音符组数、音符数和混音器状态。 |
@@ -42,7 +46,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `get_note_phoneme_data` | 用户指定和计算得出的音素、音素集覆盖，以及单个音素的属性。 |
 | `get_phrase_context` | 读取乐句音符、歌声、自动化和诊断。顶层 `include` 还支持 `coordinates`、`pitchControls`、`automationDefinitions` 和 `computationState`。指定 `args.useArrangementSelection: true` 可定位编排区唯一选中的歌声组，即使钢琴卷帘停在别处。 |
 | `get_computed_group_data` | 计算得出的音素、说唱属性和可选的音高采样。 |
-| `get_note_retakes` | 重唱（Take）数量和 Bridge 记录的 Take ID。 |
+| `get_note_retakes` | 读取 `takeCount`、`defaultTakeId`（0）和 `trackedTakeIds`。Bridge 只跟踪自己生成的 Take ID，无法核验当前激活的 Take 和合成种子。 |
 | `get_pitch_controls` | Smart Pitch 控制点和曲线。 |
 | `get_automation` | 参数定义、插值方式，以及曲线摘要或某个闭区间内的点。 |
 | `sample_automation` | 在指定位置采样曲线值，可选原生插值或线性插值。 |
@@ -54,13 +58,33 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 | `resolve_vocal_timeline` | 按当前选区、明确音符或离线 `score`，将工程速度表、组偏移、影片零点映射到 `source` 的采样帧。 |
 | `analyze_sung_diction` | 传 `lead` 和可选的 `reference`。用 2–5 ms 步长分析发声和摩擦音，默认带前后各一个字。用 `responseMode: "full"` 查看边界证据，按 `offset`、`limit` 翻页。 |
 | `plan_diction_trial` | 按 `analysisId`、`writeScope` 与指定音素生成基准、单变量和联合候选，列出原值、增量、最终值及相邻字。 |
-| `compare_vocal_layers` | 在同一窗口比较 `layers` 中的合成、干声、叠唱、空间、伴奏或混音。报告可测延迟、频带重叠和缺失分轨。 |
+| `analyze_vocal_acoustics` | 对授权的本地 WAV `source` 和可选 `reference` 按 `hopMs` 5 或 10（默认）毫秒测量 F0、频带、HNR、CPP 和可靠性。用 `offset`、`limit`（0–64）翻页，后续页固定各文件的 `expectedFileFingerprint`。 |
+| `compare_vocal_layers` | 按 `fileStartSeconds` 对齐 `layers` 中可用的 `synth`、`dry`、`doubles`、`doubleLeft`、`doubleRight`、`lowOctave`、`effects`、`accompaniment` 或 `mix`。可选 `windows` 返回分频重叠、起音与音高差、中侧能量、相位、单声道折叠损失和短时 LUFS。 |
 | `compare_vocal_performance` | 用 `reference` 和 `candidate` 分别指定含绝对路径和起止时间的片段。选择 `timeline` 原时间轴、`lag` 固定延迟或 `elastic` 局部对齐。差值方向为候选减参考。先检查有效配对数，再看移调前后误差、音高与力度相关性。 |
 | `analyze_correlations` | 传 2–8 组等长、同间隔 `series`，每组含 `name` 和 `values`。支持 Pearson 和 Spearman。正的 `lag` 表示第二组较晚，单位为采样步。缺失值用 `null`。 |
-| `analyze_parameter_sensitivity` | 指定单一 `parameter` 和 `experiment`。比较 `baseline` 与 `variants`。每次传参数 `value`，并根据 `kind` 传 `measurements` 的 `metrics` 或 `renders` 的 `clip`。后者需在实验内设 `rightsConfirmed: true`。保持其他条件一致。 |
+| `analyze_parameter_sensitivity` | 传 `parameter` 和 `experiment`。`experiment.kind` 为 `measurements` 或 `renders` 时，比较 `baseline` 和 `variants`，每项含 `value` 及相应的 `metrics` 或 `clip`。渲染样本需 `experiment.rightsConfirmed: true`。本地模型用 `fitResponse` 或 `predictResponse`。 |
 | `plan_vocal_iteration` | 给出单参数上下界、分辨率、单步上限和带方向的试探步长。先传基准，再传最多 31 次实测值。每个目标传一个带符号的残差（测量值减目标值）。返回归一化误差、最佳试验值、下一步或停止原因。 |
 | `analyze_audio_window` | 传本地 WAV 绝对路径、`rightsConfirmed: true` 和工程秒数区间 `[startSeconds, endSeconds)`。局部渲染用 `fileStartSeconds` 标注文件起点。返回 SHA-256 指纹、电平、频谱主峰和最多 8 个时间窗摘要。用 `spectrum: {offset: 0, limit: 128}` 读取平均频谱的 dBFS 频点，按 `nextOffset` 翻页并传回 `expectedFileFingerprint`。 |
 | `inspect_score_file` | 不改动 SynthV 地预览本地 MusicXML 或 MIDI 文件，并返回其 SHA-256 守卫。 |
+
+### 工程文件操作
+
+两个状态查询均返回 `{ready, reason?, projectId?, fileName, dirty, native?}`。确认 `ready` 为真后，将最新的 `projectId` 填入 `args.expectedProjectId`。下列六个 `sv_command` 动作都必填此项。用顶层 `preview: true` 预检，可选的 `args.timeoutMs` 控制回读等待时间，默认 15 秒。
+
+打开、另存为和创建试验副本时，须在 `args.filePath` 传入本地 `.svp` 绝对路径。打开、新建、关闭工程和创建试验副本都要求当前工程没有未保存的修改（`dirty: false`）。
+
+| 动作 | SynthV 中的效果 |
+|---|---|
+| `open_project` | 打开 `filePath` 指定的已有文件。 |
+| `new_project` | 切换到空白工程。 |
+| `close_project` | 关闭当前工程并停留在空白工程。macOS 没有“关闭”菜单项，使用“新建”切换。 |
+| `save_project` | 原地保存，仅适用于已有文件名的工程。 |
+| `save_project_as` | 另存到新的 `filePath`，允许有未保存的修改，禁止覆盖已有文件。 |
+| `create_trial_project` | 从已保存且无变更的工程出发，用 SynthV 的“另存为”写入新的 `filePath`，并停留在副本。 |
+
+**这些操作无法撤销，也不会自动重试。** 切换或超时后，重新读取工程状态并获取新的编辑 Context。驱动不会自动确认丢弃修改或覆盖文件。
+
+macOS 的 `open_project` 直接将工程交给指定的 SynthV 进程，无需 Finder 或打开面板。辅助功能负责核验窗口状态，另存为和创建试唱副本会使用 SynthV 的保存面板。Windows UIA 仅经模拟验证。Linux 可选用 AT-SPI，仅支持 `inspect`、`new`、`close` 和 `save`。多实例须分别使用独立的 IPC 目录，并在各自的 MCP 服务环境中将 `SYNTHV_AGENT_PROJECT_PID` 设为对应的 SynthV 进程 ID。
 
 ### 编辑（`sv_command`）
 
@@ -136,7 +160,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 
 ## Context 与守卫
 
-写入前必须证明目标自读取以来没有被改动过。
+编辑工程内容前必须证明目标自读取以来没有被改动过。
 
 - 用 `sv_query` 加 `contextMode: "writeIntent"` 读取，结果里会带一个
   `contextId`。它把定位信息和指纹保存在 MCP 服务器的内存中。
@@ -191,6 +215,10 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 - `sharedGroupPolicy: "allowAllReferences"`；
 - 最新读到的 `expectedReferenceCount`。
 
+**曲线融合。** 用 `apply_group_tuning` 时，每条自动化都要设 `clearMode: "range"` 和 `fusion`。`fusion.mode` 可选 `replace`、`add`（叠加增量）或 `blend`（新曲线的 `weight` 为 0–1）。点位按组内 blick 递增。传 `rangeBegin`、`rangeEnd`，或在持有完整曲线守卫时用 `fusion.projectSeconds`（`start`、`end`）或 `fusion.noteIndex` 推导范围。指定 `phonemeIndex` 还须提供音符编号和自行估计的边界。
+
+用 `writeIntent` 和顶层 `preview: true` 预览，检查 `impact.references` 与 `impact.curveReports` 中的影响范围及限幅情况。可选的 `fadeIn`、`fadeOut` 以 blick 计，另可用 `clamp`、`maxRatePerSecond` 和 `maxError` 约束结果。重新获取 `writeIntent`，将最近一次的 `impact.fusionRevision` 填入 `args.fusionRevision`，原样提交该批修改。执行后核对区间外采样差 `maxOutsideDelta`。预览失效须重新预览。
+
 **批量大小。** `edit_notes` 和 `delete_notes` 每次最多接受 512 项，但 SynthV 在
 大批量时不稳定，建议每次控制在 60 个音符左右。
 
@@ -203,7 +231,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 这两种情况都会在写入前失败，所以 Context 复用过头只会多一次被拒绝的调用，不会
 改错东西。
 
-**撤销。** 实际工程修改使用一条 SynthV 撤销记录。本地 WAV 导出不创建工程撤销记录。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
+**撤销。** 编辑工程内容使用一条 SynthV 撤销记录。工程文件操作和本地 WAV 导出不创建撤销记录。如果失败结果报告 `undoRequired: true`，先在 SynthV 中执行一次
 **编辑 → 撤销**，再重新读取或重试。
 
 ## 分页与紧凑响应
@@ -226,6 +254,7 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
   `include` 可以从 `notes`、`voice`、`automation`、`analysis`、
   `recommendations`、`pitchAnalysis`、`selection` 和 `diagnostics` 中选择，
   默认是 `notes`、`voice` 和 `analysis`。
+- **曲线发现。** 在 `include` 中加 `automation` 和 `automationDefinitions`。`args.automationParameters` 可传最多 32 个准确 ID，或用 `"all"` 获取 10 条内置曲线及候选和可见唱法。`args.vocalModeCandidates: ["Airy"]` 查询 `vocalMode_Airy`，合计上限 32 条。检查 `automationDiscovery`、每条曲线的 `status`、`curveState` 和 `groupBase`。唱法枚举可能不完整，组级三轴与动态曲线各有独立范围。
 - **诊断。** 会标出重叠、大跨度音高跳跃、长音、可换气的间隙和密集短音，但不会
   修改工程。
 - **多区间。** `ranges` 最多接受 32 个绝对时间区间，它们共用一个 `notes` 数组。
@@ -270,6 +299,15 @@ MCP 服务器只注册 6 个工具，下面所有 SynthV 动作都通过其中�
 SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2-api-coverage-v3.md)，
 错误码见 [errors-v3.md](errors-v3.md)。
 
+## 本地声学证据
+
+使用已获授权的本地 WAV，设置 `rightsConfirmed: true`。窗口时间以秒为单位。
+
+- `analyze_vocal_acoustics` 最多接收 16 个 `segments`，每段填写 `startSeconds`、`endSeconds` 和 `role`。角色可选 `steady`（最多一次）、`release`、`tail` 或 `phoneme`（须提供从 1 开始的 `noteIndex` 和 `phonemeIndex`）。每个文件以自身稳态 RMS 为基准，未指定时用全窗 RMS。估计边界时可传最多 16 个有序且不重叠的 `syllables`，含 `noteIndex` 和 `phones`。
+- 配对分析要求 `source` 和 `reference` 均为 `kind: "solo"`，各带 `expectedFileFingerprint`，采样率相同。设 `offset: 0`、`limit: 0`，省略分段与音节。在 `pairedFeedback` 中填写 `referenceStartSeconds`、`candidateKind: "drySolo"`、`minPairs` ≥ 3 和取值在 (0, 1] 的 `minVoicedCoverage`。仅当 `comparison.paired.canUseForFeedback` 为真时才可使用 `deltas`，方向为源减参考。
+- `compare_vocal_layers` 可传 1–12 个 `windows`，每窗至少 10 毫秒，重复计算重叠部分后合计不超过 30 秒。填写 `startSeconds`、`endSeconds`，可加 `label` 或 `phoneme`。七频带 `maskingFraction` 估算同步能量重叠，可懂度需另行判断。
+- 使用 `analyze_parameter_sensitivity` 时指定 `parameter` 和 `experiment.kind: "fitResponse"`。提供单一 `scope`、`metric`、`tolerance` 和 2–128 个含 `value`、`measured`、`quality: "yes"` 的 `samples`。指定 `interactionParameter` 时须加 `interactionValue`，覆盖完整网格。训练和域内独立 `holdout` 误差均达标才能复用。`predictResponse` 需要原样的 `model`、匹配的范围、已确认的质量和域内取值。跨工程复用要求声库证据与分层一致，双方均设 `singerIdentity: "userConfirmed"`。
+
 ## 静默调音
 
 复制[配置示例](tune.example.json)，填写本地绝对路径，工程路径取自 `get_project_info`。
@@ -309,13 +347,21 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 - 当音高需要复核时，`expression.reviewWindows` 标出至多三个两侧都连续至少 200 毫秒的窗口。窗口按局部音高一致性筛选，相对走势只供复听定位，不能作为优化目标。
 - `timbreBaseline` 指向目标歌手自己的原始干声，需提供相同时间窗和 `expectedFileFingerprint`。静默调音计划可设置 `timbreGuard`，用 `maxDistanceDb`、`maxP90Db` 和 `minCoverage` 指定整体与局部频谱漂移上限及最低覆盖比例。循环以第一次渲染为基准，超限时停止探索，重新应用早先候选后再次渲染核验。音色距离反映频谱包络变化，声库身份和主观听感仍需复核。
 
+### 声学反馈
+
+声学目标需设置 `candidateKind: "drySolo"`、`referenceKind: "solo"`、`matchScope: "sameLyrics"` 和 `alignment: "timeline"`。`tune` 放在顶层，`try-phrase` 放在 `feedback` 内。使用等长对齐窗口、顶层 `timbreGuard` 和可核验效果旁通的原生驱动，不支持桌面代渲染。至少需要三对或三帧，覆盖率门槛须为正。前者用 `minPairs` 和 `minVoicedCoverage`，后者用 `minUsableFrames` 和 `minUsableCoverage`。
+
+可选指标包括 `hnrDeltaDb`、`cppDeltaDb`、`aperiodicityDelta`、`tiltDeltaDbPerOctave` 和 `h1MinusH2DeltaDb`。证据冲突、覆盖不足或需要复核时禁止自动使用。`tune` 重新应用声学优胜值后会复测，超差时尝试受保护恢复。
+
 ### 单乐句联合试调
 
 复制[示例](phrase.example.json)为 `phrase.json`，填入原工程和独立副本的绝对路径。打开副本，停止播放，设置渲染目录和干声后缀。确认使用权与工程隔离后将两项确认改为 `true`。示例假定三个相邻四分音符、每拍 0.5 秒。请根据当前组的实际数据替换所有数值。
 
-- `firstNote` 到 `lastNote` 指定同一组内的目标音符，编号从 1 开始。在 0.4 至 30 秒的窗口内留出前后邻字。两版均按绝对值填写，`allowed` 限定可改字段。支持音分微调、已有音素的起始偏移（秒）与力度、局部线性响度曲线。曲线点使用组内 blick，替换目标区间内部的点，保留边界采样值。
-- `npm run try-phrase -- --config phrase.json` 预检修改和恢复。加 `--trial` 后，原版与两版候选分别渲染。两次试写和两次恢复各用一个撤销记录。含导出需要 8 次写入额度。查看 `evidence` 的目标和邻字测量，`insufficient` 表示证据不足。先用 `blind.manifestFile` 盲听，再用 `blind.revealFile` 核对标签。
-- 试调完成时已经恢复原版。保留原版或都不选时无需操作。决定采用一版时，在同一会话、同一副本下运行 `npm run try-phrase -- --config phrase.json --commit --baseline <baselineId> --candidate <candidateId>`，仅提交一次。若写入结果未知，先用 `sv_status` 的 `receipt` 和返回的 `traceId` 查询，再重读工程。`diagnostics` 的 `support` 级别可附同一追踪号的阶段、耗时、错误码和回执。最近 100 条工程写入回执按会话和构建隔离。
+- 用从 1 开始的 `firstNote` 到 `lastNote` 指定同组目标，0.4–30 秒窗口须包含前后邻字。填写 1–8 个不同的绝对值 `candidates`。用 `allowed` 限定音分微调、已有音素的偏移和力度、`loudness` 或 `automations`。只改组内 `automationRange`（blick）内部的点，锁定边界、PIT 和 gender。调整发声度须设 `voicingIssueConfirmed: true`。`expectedRetakes` 逐项检查 `noteIndex`、`takeCount` 和 `trackedTakeIds`，无法核验当前 Take、种子或歌手。
+- 用 `npm run try-phrase -- --config phrase.json` 预览修改与恢复。加 `--trial` 后基线与每个候选各渲染一次。候选数 N > 2 时必填 `renderBudget`，范围为 N+1 至 9。完整一轮含盲听导出需 `1 + 3N + ceil(N/2)` 次写入。每次试写与恢复各占一条撤销记录。每次试写前授权剩余时间须大于 `timeoutMs + 60000` 毫秒。
+- 恢复后查看逐候选事件 `candidateEvaluated`、目标与邻字的 `evidence` 和 `blindTests`（每批原版加一至两个候选）。可选 `feedback` 使用带指纹的 `reference`、`referenceStartSeconds`、`metric`、`target`、`tolerance`，可设 `stopOnTarget`。`dryBaseline` 仅用于目标段，须有 `timbreGuard`。用 `maxRmsDeltaDb` 检查 `holdouts`。`recommendation` 仅供参考。
+- 用 `--trial --checkpoint <voice-take-export-id>` 保存断点，标识须涵盖声库版本、Take 和渲染设置。原命令加 `--resume` 会复核同会话基线及文件指纹。仅已确认恢复的缓存候选可重评。写入结果未知时禁止重放。
+- 新试唱会使旧提交资格失效。仅可在同会话、同副本中对本轮新试唱且 `commitEligible: true` 的候选执行一次 `npm run try-phrase -- --config phrase.json --commit --baseline <baselineId> --candidate <candidateId>`。
 
 ### 多参数试唱
 

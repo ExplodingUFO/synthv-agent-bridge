@@ -187,11 +187,14 @@ const EXPECTED_QUERY_ACTIONS = [
   "analyze_parameter_sensitivity",
   "plan_vocal_iteration",
   "resolve_vocal_timeline",
+  "analyze_vocal_acoustics",
   "analyze_sung_diction",
   "plan_diction_trial",
   "compare_vocal_layers",
   "convert_pitch",
   "get_project_info",
+  "get_project_state",
+  "wait_project_ready",
   "inspect_score_file",
   "get_time_axis",
   "convert_time",
@@ -216,6 +219,13 @@ test("v3 Query policy classifies every public read Action", () => {
     [...EXPECTED_QUERY_ACTIONS].sort(),
   );
   assert.equal(queryProjectionPolicy("convert_pitch").strategy, "fixed");
+  for (const action of ["get_project_state", "wait_project_ready"]) {
+    assert.equal(queryProjectionPolicy(action).strategy, "fixed");
+    assert.deepEqual(prepareQueryArguments(action, {}), {
+      args: {},
+      explicitlyScoped: false,
+    });
+  }
   assert.equal(queryProjectionPolicy("list_tracks").strategy, "offsetPage");
   assert.equal(queryProjectionPolicy("get_phrase_context").strategy, "cursorPage");
   assert.equal(queryProjectionPolicy("get_automation").strategy, "rangeSummary");

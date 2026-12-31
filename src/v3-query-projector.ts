@@ -69,6 +69,8 @@ const QUERY_PROJECTION_POLICIES: Readonly<
 > = {
   convert_pitch: queryPolicy("fixed"),
   get_project_info: queryPolicy("fixed"),
+  get_project_state: queryPolicy("fixed"),
+  wait_project_ready: queryPolicy("fixed"),
   analyze_audio_window: queryPolicy("explicitBounded", [
     "startSeconds",
     "endSeconds",
@@ -83,6 +85,7 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   ]),
   analyze_correlations: queryPolicy("explicitBounded", ["series"]),
   resolve_vocal_timeline: queryPolicy("explicitBounded"),
+  analyze_vocal_acoustics: queryPolicy("explicitBounded"),
   analyze_sung_diction: queryPolicy("explicitBounded"),
   plan_diction_trial: queryPolicy("explicitBounded"),
   compare_vocal_layers: queryPolicy("explicitBounded"),
@@ -136,6 +139,8 @@ const QUERY_PROJECTION_POLICIES: Readonly<
       "startSeconds",
       "endSeconds",
       "ranges",
+      "automationParameters",
+      "vocalModeCandidates",
     ],
     64,
   ),

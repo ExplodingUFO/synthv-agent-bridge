@@ -74,11 +74,10 @@ test("sidebar status monitor stops after its in-flight heartbeat", async (contex
   releasePoll();
   await stopped;
 
-  const status = await fs.readFile(
-    fixture.config.paths.sidebarClientStatusFile,
-    "utf8",
+  await assert.rejects(
+    fs.access(fixture.config.paths.sidebarClientStatusFile),
+    { code: "ENOENT" },
   );
-  assert.match(status, /state=stopped/u);
   await sleep(150);
   assert.equal(pollCount, 1);
 });
@@ -97,17 +96,12 @@ test("sidebar status writes survive transient Windows file contention", async (c
   const operations = {
     writeFile: fs.writeFile,
     async unlink(filePath: string) {
-      if (filePath === statusFile && targetUnlinkAttempts++ === 0) {
-        const error = new Error(
-          "simulated Windows file contention",
-        ) as NodeJS.ErrnoException;
-        error.code = "EBUSY";
-        throw error;
-      }
+      if (filePath === statusFile) targetUnlinkAttempts++;
       return fs.unlink(filePath);
     },
     async rename(source: string, destination: string) {
       if (renameAttempts++ === 0) {
+        assert.equal(await fs.readFile(destination, "utf8"), "old");
         await fs.writeFile(destination, "competing writer", "utf8");
         const error = new Error(
           "simulated Windows rename contention",
@@ -125,7 +119,7 @@ test("sidebar status writes survive transient Windows file contention", async (c
     operations,
   );
 
-  assert.equal(targetUnlinkAttempts, 2);
+  assert.equal(targetUnlinkAttempts, 0);
   assert.equal(renameAttempts, 2);
   assert.equal(await fs.readFile(statusFile, "utf8"), "new");
 });
@@ -159,5 +153,48 @@ test("sidebar status reports only MCP and panel runtime health", async (context)
   assert.equal(
     (await fixture.monitor.getRuntimeBuildIdentity()).state,
     "matched",
+  );
+});
+
+test("other versions and closing peers never replace the current MCP heartbeat", async (t) => {
+  const { config, monitor } = await createFixture(t);
+  const peer = new SidebarStatusMonitor(config);
+  const old = path.join(
+    config.paths.directory,
+    "synthv-agent-bridge.sidebar.client-status.txt",
+  );
+  const unrelated = old.replace(/status\.txt$/u, "0.0.1.txt");
+  const stale = [
+    "state=running",
+    "version=0.0.1",
+    "updatedAtEpochMs=" + Date.now(),
+    "",
+  ].join("\n");
+  await Promise.all([monitor.pollOnce(), peer.pollOnce()]);
+  for (const file of [old, unrelated]) await fs.writeFile(file, stale);
+  await monitor.stop();
+  const observed = await peer.getStatus();
+  assert.equal(
+    (observed.client as { version: string }).version,
+    SERVER_VERSION,
+  );
+  const heartbeat = await fs.readFile(
+    config.paths.sidebarClientStatusFile,
+    "utf8",
+  );
+  assert.match(heartbeat, /state=running/);
+  await peer.stop();
+  await peer.pollOnce();
+  assert.equal(
+    await fs.readFile(config.paths.sidebarClientStatusFile, "utf8"),
+    heartbeat,
+  );
+  await fs.writeFile(
+    config.paths.sidebarClientStatusFile,
+    heartbeat.replace(/updatedAtEpochMs=\d+/, "updatedAtEpochMs=1"),
+  );
+  assert.equal(
+    ((await peer.getStatus()).client as { fresh: boolean }).fresh,
+    false,
   );
 });

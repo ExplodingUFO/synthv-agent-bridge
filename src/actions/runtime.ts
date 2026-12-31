@@ -62,7 +62,7 @@ export function registerRuntime({
         openWorldHint: false,
       },
     },
-    async () => client.getStatus(),
+    async () => client.getStatus(true),
   );
 
   actions.define(

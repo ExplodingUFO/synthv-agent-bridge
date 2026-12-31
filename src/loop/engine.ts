@@ -1,3 +1,8 @@
+import {
+  acousticFeedback,
+  isAcousticGoal,
+  supportsAcousticGoals,
+} from "./acoustic-goals.js";
 import { z } from "zod";
 import { BridgeError } from "../errors.js";
 import { bindSearch } from "./search.js";
@@ -87,6 +92,11 @@ const comparison = z.object({
     .optional(),
   timbre: timbreEvidence.optional(),
   quality: z.object({
+    voiceReliability: z.string().optional(),
+    timeAlignment: z.string().optional(),
+    discarded: z
+      .object({ stereoPitchConflict: z.number().optional() })
+      .optional(),
     canUseFor: z.object({
       pitch: reliability,
       rhythm: reliability,
@@ -152,6 +162,13 @@ async function prepareDriver(
       driver = "desktop";
     }
   }
+  if (config.goals.some((g) => isAcousticGoal(g.metric)))
+    requireState(
+      driver === "native" &&
+        initial?.bypassEffects === true &&
+        config.candidateKind === "drySolo",
+      "Acoustic feedback requires a confirmed isolated vocal with verified effect bypass.",
+    );
   if (driver === "desktop") {
     const available = z
       .object({ actions: z.array(z.object({ allowedByClient: z.boolean() })) })
@@ -266,6 +283,9 @@ export async function runLoop(
   if (!options.apply)
     return { ...summary, outcome: "preview", projectWrites: 0 };
   const trials: Trial[] = [];
+  const getAcoustics = goals.some((g) => isAcousticGoal(g.metric))
+    ? acousticFeedback(config, call)
+    : undefined;
   const expressionRequested = goals.some(({ metric }) =>
     Object.hasOwn(expressionDimensions, metric),
   );
@@ -358,8 +378,37 @@ export async function runLoop(
         timbre.p90Db > guard.maxP90Db;
       if (timbreBlocked) options.emit({ event: "timbreReview", timbre, guard });
     }
+    const stereoConflict = quality.voiceReliability === "stereoPitchConflict";
+    const acousticAllowed =
+      supported &&
+      rawAndFiltered?.transposeSemitones ===
+        (config.transposeSemitones ?? null) &&
+      supportsAcousticGoals(
+        quality,
+        rawAndFiltered?.filtered,
+        config.minPairs,
+        config.minVoicedCoverage,
+      );
+    const acoustic =
+      getAcoustics && acousticAllowed && !timbreBlocked
+        ? await getAcoustics(source, candidate)
+        : undefined;
     let needsReview = false;
     for (const { metric, target } of goals) {
+      if (isAcousticGoal(metric)) {
+        const value = acoustic?.[metric];
+        const usable = value != null && Number.isFinite(value - target);
+        metrics[metric] = usable ? value - target : null;
+        if (!usable && !timbreBlocked) {
+          needsReview = true;
+          options.emit({
+            event: "referenceReview",
+            metric,
+            canUseFor: quality.canUseFor,
+          });
+        }
+        continue;
+      }
       const isExpression = Object.hasOwn(expressionDimensions, metric);
       const residual =
         metric === "pitchOffsetCents" ||
@@ -393,8 +442,9 @@ export async function runLoop(
             : "rhythm";
       const permitted =
         quality.canUseFor[dimension] === "yes" &&
+        (dimension !== "pitch" || !stereoConflict) &&
         (config.target.kind !== "noteDetune" ||
-          quality.canUseFor.pitch === "yes");
+          (!stereoConflict && quality.canUseFor.pitch === "yes"));
       let sufficient = supported;
       if (isExpression && expression) {
         const key = dimension === "rhythm" ? "voiced" : dimension;
@@ -494,15 +544,29 @@ export async function runLoop(
       options.restore && !joint ? control.baseline : plan.bestValue;
     const revisiting = !matchesValue(chosen, control.current);
     const changed = !matchesValue(chosen, control.baseline);
-    if (changed && (revisiting || joint))
-      await reserveTrial(driver, revisiting);
+    const confirmWinner = changed && (revisiting || joint || !!getAcoustics);
+    if (confirmWinner) await reserveTrial(driver, revisiting);
     checkActive();
     if (revisiting) await control.set(chosen, checkActive);
     await control.verify();
     let confirmation: Trial | undefined;
     const holdouts: Trial[] = [];
-    if (changed && (revisiting || joint)) {
+    if (confirmWinner) {
       confirmation = await observe();
+      const winner = trials[plan.bestIndex - 1];
+      const repeated = confirmation.metrics;
+      if (getAcoustics)
+        requireState(
+          winner &&
+            matchesValue(winner.value, chosen) &&
+            goals.every(({ metric, tolerance }) => {
+              if (!isAcousticGoal(metric)) return true;
+              const a = winner.metrics[metric];
+              const b = repeated[metric];
+              return a != null && b != null && Math.abs(a - b) <= tolerance;
+            }),
+          "Acoustic winner did not reproduce within the requested tolerance.",
+        );
       const support = trials.slice(0, joint ? 2 : 1);
       const validation = await planStep([...support, confirmation], true);
       requireState(

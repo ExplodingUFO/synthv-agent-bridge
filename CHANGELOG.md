@@ -2,6 +2,30 @@
 
 All notable changes will be documented in this file.
 
+## 0.10.0 - Unreleased
+
+- Add two project state queries and six [project file commands](docs/actions.md#project-files). The source build now has 89 actions across 31 queries, 49 commands and 9 UI actions.
+- Open documents on macOS with a PID-targeted document event and verify the full path through the Bridge.
+- Preview opening, creating, saving or closing a project with a fresh project ID. Create a trial copy with SynthV’s Save As and keep the copy open. These commands have no Undo or automatic retry.
+
+## 0.9.2 - Unreleased
+
+- Reacquire automation curves after opening Undo and before each lane edit. Check identity and the original curve again and skip empty clear operations.
+- Suspend host requests during unreadable project transitions and retire old selection callbacks. Refresh the session when the project becomes available.
+- Report the last in-flight group tuning stage through `sv_status` diagnostics. An interrupted request still has an unknown outcome.
+
+## 0.9.1 - Unreleased
+
+- Keep the sidebar and Doctor on the current MCP version when other clients still run an older release. Closing one session leaves the others online. After an upgrade, restart SynthV and reconnect each MCP client.
+
+## 0.9.0 - Unreleased
+
+- Inspect host, write and offline readiness separately. An explicit reload checks the replacement build and session. Switching saved project paths invalidates old edit contexts.
+- Discover up to 32 automation lanes and Vocal Mode candidates per phrase. Preview local blends, apply them together in one Group undo record and inspect readback inside and outside the target.
+- Measure periodicity, cepstral prominence, formants and spectral balance by segment. Compare individual stems in short windows and restrict acoustic feedback to jointly reliable frames.
+- Try up to eight phrase candidates in a separate saved project, check timbre and holdout windows, resume verified checkpoints and require a confirmed trial before committing a candidate.
+- Fit a local one- or two-parameter response model with validation error and a singer-specific scope.
+
 ## 0.8.4 - 2026-12-30
 
 [Download for Windows, macOS and Linux](https://github.com/ExplodingUFO/synthv-agent-bridge/releases/tag/v0.8.4)

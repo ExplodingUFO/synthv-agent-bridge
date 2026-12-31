@@ -173,6 +173,8 @@ function queryArguments(action, target, scoreFile, waveFile, analysisId) {
     case "convert_pitch":
       return { pitch: 60 };
     case "get_project_info":
+    case "get_project_state":
+    case "wait_project_ready":
       return {};
     case "inspect_score_file":
       return { filePath: scoreFile, previewNoteLimit: 1 };
@@ -190,6 +192,8 @@ function queryArguments(action, target, scoreFile, waveFile, analysisId) {
       };
     case "resolve_vocal_timeline":
       return { score, source: {filePath:waveFile}, rightsConfirmed:true };
+    case "analyze_vocal_acoustics":
+      return { source: {filePath:waveFile},startSeconds:0,endSeconds:0.1,rightsConfirmed:true,limit:0 };
     case "analyze_sung_diction":
       return { score, lead: {filePath:waveFile}, rightsConfirmed:true };
     case "plan_diction_trial":

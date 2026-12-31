@@ -1,7 +1,13 @@
+import { acousticMetrics, isAcousticGoal } from "./acoustic-goals.js";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { audioWindow } from "../actions/audio-contract.js";
+import { referenceKinds, matchScopes } from "../audio/voice-types.js";
+import {
+  audioWindow,
+  waveSource,
+  timelineWindow,
+} from "../actions/audio-contract.js";
 import { midiPitchSchema, phonemeAttributeSchema } from "../actions/schemas.js";
 import { digest } from "../diction/phrase.js";
 import { requireState } from "./contract.js";
@@ -30,13 +36,33 @@ const edit = z
       .optional(),
   })
   .refine((e) => e.detune !== undefined || e.phonemes);
+const parameter = z.union([
+  z.enum([
+    "loudness",
+    "tension",
+    "breathiness",
+    "mouthOpening",
+    "toneShift",
+    "voicing",
+  ]),
+  z
+    .string()
+    .max(200)
+    .regex(/^vocalMode_\S(?:[^\x00-\x1f]*\S)?$/u),
+]);
+const points = z.array(point).min(1).max(512);
 const variant = z
   .strictObject({
     noteEdits: z.array(edit).min(1).max(64).optional(),
     // Replace interior points. The original boundary values are pinned automatically.
-    loudness: z.array(point).min(1).max(512).optional(),
+    loudness: points.optional(),
+    automations: z
+      .array(z.strictObject({ parameter, points }))
+      .min(1)
+      .max(32)
+      .optional(),
   })
-  .refine((v) => v.noteEdits || v.loudness);
+  .refine((v) => v.noteEdits || v.loudness || v.automations);
 const local = z
   .string()
   .refine((p) => path.isAbsolute(p) && !/^[\\/]{2}|\0/u.test(p));
@@ -46,6 +72,52 @@ function unique(values: readonly unknown[]) {
   return new Set(values).size === values.length;
 }
 
+function updates(v: z.output<typeof variant>) {
+  return [
+    ...(v.automations ?? []),
+    ...(v.loudness ? [{ parameter: "loudness", points: v.loudness }] : []),
+  ];
+}
+
+// Guard the same pitch and gender lanes for every candidate, including legacy edits.
+export function trialParameters(candidates: z.output<typeof variant>[]) {
+  return [
+    ...new Set([
+      "loudness",
+      "pitchDelta",
+      "gender",
+      ...candidates.flatMap((v) => updates(v).map((a) => a.parameter)),
+    ]),
+  ];
+}
+
+const pinned = waveSource.extend({
+  filePath: local.refine((p) => /\.wav$/iu.test(p)),
+});
+const drift = z.strictObject({
+  maxDistanceDb: z.number().nonnegative(),
+  maxP90Db: z.number().nonnegative(),
+  minCoverage: z.number().min(0).max(1),
+});
+const feedback = z.strictObject({
+  reference: pinned,
+  referenceStartSeconds: z.number().nonnegative(),
+  referenceKind: z.enum(referenceKinds).default("unknown"),
+  candidateKind: z.literal("drySolo").optional(),
+  matchScope: z.enum(matchScopes).default("unknown"),
+  alignment: z.enum(["timeline", "lag", "elastic"]).default("timeline"),
+  metric: z.enum([
+    "rmsDeltaDb",
+    "dynamicsCorrelation",
+    "firstVoicedDeltaSeconds",
+    ...acousticMetrics,
+  ]),
+  target: z.number(),
+  tolerance: z.number().positive(),
+  stopOnTarget: z.boolean().default(false),
+  minUsableFrames: z.number().int().min(3).optional(),
+  minUsableCoverage: z.number().positive().max(1).optional(),
+});
 export const phraseTrialSchema = z
   .strictObject({
     ...audioWindow,
@@ -63,10 +135,38 @@ export const phraseTrialSchema = z
     firstNote: index,
     lastNote: index,
     allowed: z
-      .array(z.enum(["detune", "strength", "leftOffset", "loudness"]))
+      .array(z.union([parameter, z.enum(["detune", "strength", "leftOffset"])]))
       .min(1)
-      .max(4),
-    candidates: z.tuple([variant, variant]),
+      .max(32),
+    candidates: z.array(variant).min(1).max(8),
+    automationRange: z
+      .strictObject({ rangeBegin: position, rangeEnd: position })
+      .optional(),
+    renderBudget: z.number().int().min(2).max(9).optional(),
+    voicingIssueConfirmed: z.literal(true).optional(),
+    expectedRetakes: z
+      .array(
+        z.strictObject({
+          noteIndex: index,
+          takeCount: position,
+          trackedTakeIds: z.array(index).refine(unique),
+        }),
+      )
+      .min(1)
+      .max(64)
+      .optional(),
+    feedback: feedback.optional(),
+    dryBaseline: pinned.optional(),
+    timbreGuard: drift.optional(),
+    holdouts: z
+      .array(
+        z.strictObject({
+          ...timelineWindow,
+          maxRmsDeltaDb: z.number().nonnegative(),
+        }),
+      )
+      .max(4)
+      .optional(),
   })
   .refine(
     (p) =>
@@ -79,17 +179,49 @@ export const phraseTrialSchema = z
   )
   .refine(
     (p) =>
+      !p.feedback ||
+      !isAcousticGoal(p.feedback.metric) ||
+      (!!p.timbreGuard &&
+        p.feedback.referenceKind === "solo" &&
+        p.feedback.candidateKind === "drySolo" &&
+        p.feedback.matchScope === "sameLyrics" &&
+        p.feedback.alignment === "timeline" &&
+        !!p.feedback.minUsableFrames &&
+        !!p.feedback.minUsableCoverage),
+    "Acoustic feedback requires aligned solo takes, timbre limits and usable frame thresholds.",
+  )
+  .refine(
+    (p) =>
       unique(p.allowed) &&
+      (p.renderBudget === undefined ||
+        p.renderBudget >= p.candidates.length + 1) &&
+      (p.candidates.length <= 2 || p.renderBudget !== undefined) &&
+      trialParameters(p.candidates).length <= 32 &&
+      (!p.dryBaseline || !!p.timbreGuard) &&
+      (!p.expectedRetakes ||
+        (unique(p.expectedRetakes.map((t) => t.noteIndex)) &&
+          p.expectedRetakes.every(
+            (t) => t.noteIndex >= p.firstNote && t.noteIndex <= p.lastNote,
+          ))) &&
+      (p.holdouts ?? []).every(
+        (h, i, all) =>
+          h.startSeconds >= (all[i - 1]?.endSeconds ?? p.startSeconds) &&
+          h.endSeconds > h.startSeconds &&
+          h.endSeconds <= p.endSeconds,
+      ) &&
       p.candidates.every((candidate) => {
         const edits = candidate.noteEdits ?? [];
         return (
           unique(edits.map((e) => e.noteIndex)) &&
-          (!candidate.loudness ||
-            (p.allowed.includes("loudness") &&
-              candidate.loudness.every(
-                (point, i, points) =>
-                  point.position > (points[i - 1]?.position ?? 0),
-              ))) &&
+          unique(updates(candidate).map((a) => a.parameter)) &&
+          updates(candidate).every(
+            (a) =>
+              p.allowed.includes(a.parameter) &&
+              (a.parameter !== "voicing" || p.voicingIssueConfirmed) &&
+              a.points.every(
+                (point, i, pts) => point.position > (pts[i - 1]?.position ?? 0),
+              ),
+          ) &&
           edits.every(
             (e) =>
               e.noteIndex >= p.firstNote &&
@@ -248,7 +380,7 @@ export function protectedState(
 export const curveRead = z.strictObject({
   ...locator,
   interpolation: handle,
-  parameter: z.literal("loudness"),
+  parameter: handle,
   totalPointCount: position,
   pointCount: position,
   points: z.array(point).max(4096),
@@ -260,15 +392,25 @@ export const curveRead = z.strictObject({
 });
 export const samplesRead = z.strictObject({
   ...locator,
-  parameter: z.literal("loudness"),
+  parameter: handle,
   interpolation: z.literal("native"),
   sampleCount: z.literal(2),
   samples: z.tuple([point, point]),
 });
 export interface PhraseState {
   phrase: Omit<z.output<typeof phraseRead>, "contextId">;
-  curve: z.output<typeof curveRead>;
-  boundaries: z.output<typeof samplesRead>["samples"];
+  lanes: Record<
+    string,
+    {
+      curve: z.output<typeof curveRead>;
+      boundaries: z.output<typeof samplesRead>["samples"];
+    }
+  >;
+  retakes: {
+    noteIndex: number;
+    takeCount: number;
+    trackedTakeIds?: number[];
+  }[];
   locked: string;
 }
 
@@ -284,6 +426,11 @@ export function targetRange(
       last &&
       trackIndex === plan.trackIndex &&
       groupIndex === plan.groupIndex &&
+      (plan.holdouts ?? []).every(
+        (h) =>
+          h.endSeconds <= first.absoluteOnsetSeconds ||
+          h.startSeconds >= last.absoluteEndSeconds,
+      ) &&
       first.absoluteOnsetSeconds >= plan.startSeconds &&
       last.absoluteEndSeconds <= plan.endSeconds &&
       notes.every(
@@ -300,9 +447,17 @@ export function targetRange(
       ),
     "Require complete, non-overlapping target notes inside the protected window.",
   );
+  const rangeBegin = plan.automationRange?.rangeBegin ?? first.onset;
+  const rangeEnd = plan.automationRange?.rangeEnd ?? last.onset + last.duration;
+  requireState(
+    rangeBegin >= first.onset &&
+      rangeEnd <= last.onset + last.duration &&
+      rangeEnd > rangeBegin,
+    "Automation range must stay within the protected notes.",
+  );
   return {
-    rangeBegin: first.onset,
-    rangeEnd: last.onset + last.duration,
+    rangeBegin,
+    rangeEnd,
     startSeconds: first.absoluteOnsetSeconds,
     endSeconds: last.absoluteEndSeconds,
   };
@@ -367,18 +522,20 @@ export function compileVariant(
   const { rangeBegin, rangeEnd } = targetRange(plan, original.phrase);
   const inside = (p: z.output<typeof point>) =>
     p.position >= rangeBegin && p.position <= rangeEnd;
-  if (candidate.loudness) {
-    const c = expected.curve;
+  const changes = updates(candidate);
+  for (const { parameter, points } of changes) {
+    const lane = expected.lanes[parameter];
+    requireState(lane, "Missing automation lane.");
+    const { curve: c, boundaries } = lane;
     const [min, max] = c.definition.range;
-    const points = candidate.loudness;
     requireState(
       min <= max &&
-        [...c.points.filter(inside), ...expected.boundaries].every(
+        [...c.points.filter(inside), ...boundaries].every(
           (p) => p.value >= min && p.value <= max,
         ),
-      "Unrestorable loudness range.",
+      "Unrestorable automation range.",
     );
-    for (const boundary of expected.boundaries) {
+    for (const boundary of boundaries) {
       const existing = c.points.find((p) => p.position === boundary.position);
       requireState(
         !existing || existing.value === boundary.value,
@@ -386,8 +543,11 @@ export function compileVariant(
       );
     }
     requireState(
-      plan.allowed.includes("loudness") &&
-        c.interpolation.toLowerCase() === "linear" &&
+      plan.allowed.includes(parameter) &&
+        (c.interpolation.toLowerCase() === "linear" ||
+          (c.interpolation.toLowerCase() === "cubic" &&
+            c.totalPointCount === 0 &&
+            boundaries.every((p) => p.value === c.definition.defaultValue))) &&
         points.every(
           (p, i) =>
             p.position > (points[i - 1]?.position ?? rangeBegin) &&
@@ -395,11 +555,11 @@ export function compileVariant(
             p.value >= min &&
             p.value <= max,
         ),
-      "Use authorized, ordered interior points on a linear loudness curve.",
+      "Use authorized, in-range, ordered interior points on a linear or empty cubic curve.",
     );
     c.points = [
       ...c.points.filter((p) => !inside(p)),
-      ...expected.boundaries,
+      ...boundaries,
       ...points,
     ].sort((a, b) => a.position - b.position);
     c.totalPointCount += c.points.length - c.pointCount;
@@ -434,17 +594,15 @@ export function compileVariant(
           }),
         }
       : {}),
-    ...(candidate.loudness
+    ...(changes.length
       ? {
-          automations: [
-            {
-              parameter: "loudness",
-              clearMode: "range",
-              rangeBegin,
-              rangeEnd,
-              points: state.curve.points.filter(inside),
-            },
-          ],
+          automations: changes.map(({ parameter }) => ({
+            parameter,
+            clearMode: "range",
+            rangeBegin,
+            rangeEnd,
+            points: state.lanes[parameter]!.curve.points.filter(inside),
+          })),
         }
       : {}),
   });
@@ -454,7 +612,15 @@ export function compileVariant(
     restore: args(original),
     impact: {
       noteIndices: [...touched],
-      loudness: candidate.loudness ? { rangeBegin, rangeEnd } : null,
+      automations: changes.map(({ parameter, points }) => ({
+        parameter,
+        rangeBegin,
+        rangeEnd,
+        interiorPoints: points.length,
+      })),
+      loudness: changes.some((a) => a.parameter === "loudness")
+        ? { rangeBegin, rangeEnd }
+        : null,
       restorable: true,
     },
   };
@@ -484,39 +650,46 @@ export function verifyTransition(
       }
     });
   }
-  const previous = new Map(
-    before.curve.points.map((p) => [p.position, p.value]),
-  );
-  // A newly inserted anchor can be stored as float32. Its sample must
-  // exactly agree with the point, and existing anchors remain immutable.
-  for (const [i, boundary] of check.boundaries.entries()) {
-    const wanted = expected.boundaries[i]!;
-    if (
-      previous.has(wanted.position) ||
-      !expected.curve.points.some((p) => p.position === wanted.position)
-    )
-      continue;
-    const anchor = check.curve.points.find(
-      (p) => p.position === wanted.position,
-    );
+  for (const [parameter, lane] of Object.entries(check.lanes)) {
+    const wantedLane = expected.lanes[parameter];
     requireState(
-      anchor &&
-        boundary.value === anchor.value &&
-        (anchor.value === wanted.value ||
-          anchor.value === Math.fround(wanted.value)),
-      "Unexpected boundary drift.",
+      wantedLane && before.lanes[parameter],
+      "Unexpected automation.",
     );
-    boundary.value = wanted.value;
+    const previous = new Map(
+      before.lanes[parameter]!.curve.points.map((p) => [p.position, p.value]),
+    );
+    // A newly inserted anchor can be stored as float32. Its sample must
+    // exactly agree with the point, and existing anchors remain immutable.
+    for (const [i, boundary] of lane.boundaries.entries()) {
+      const wanted = wantedLane.boundaries[i]!;
+      if (
+        previous.has(wanted.position) ||
+        !wantedLane.curve.points.some((p) => p.position === wanted.position)
+      )
+        continue;
+      const anchor = lane.curve.points.find(
+        (p) => p.position === wanted.position,
+      );
+      requireState(
+        anchor &&
+          boundary.value === anchor.value &&
+          (anchor.value === wanted.value ||
+            anchor.value === Math.fround(wanted.value)),
+        "Unexpected boundary drift.",
+      );
+      boundary.value = wanted.value;
+    }
+    lane.curve.points.forEach((p, i) => {
+      const want = wantedLane.curve.points[i];
+      if (
+        want &&
+        previous.get(p.position) !== want.value &&
+        p.value === Math.fround(want.value)
+      )
+        p.value = want.value;
+    });
   }
-  check.curve.points.forEach((p, i) => {
-    const want = expected.curve.points[i];
-    if (
-      want &&
-      previous.get(p.position) !== want.value &&
-      p.value === Math.fround(want.value)
-    )
-      p.value = want.value;
-  });
   requireState(
     digest(check) === digest(expected),
     "Phrase readback differs from the planned state.",

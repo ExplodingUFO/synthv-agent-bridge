@@ -1,4 +1,10 @@
 import type { VocalFeatureCache } from "../audio/vocal-analysis.js";
+import type { ResponseBackend } from "../audio/response-model-grid.js";
+import {
+  analyzeResponse,
+  fitResponse,
+  predictResponse,
+} from "../audio/response-model.js";
 import {
   matchScopes,
   pitchDefaults,
@@ -119,6 +125,8 @@ const measurement = z.strictObject({
 });
 const render = z.strictObject({ value: z.number(), clip: clipSource });
 const experiment = z.discriminatedUnion("kind", [
+  fitResponse,
+  predictResponse,
   z.strictObject({
     kind: z.literal("measurements"),
     baseline: measurement,
@@ -133,9 +141,10 @@ const experiment = z.discriminatedUnion("kind", [
   }),
 ]);
 
-export function registerVocalAnalysis({
-  actions,
-}: Pick<ActionDependencies, "actions">) {
+export function registerVocalAnalysis(
+  { actions }: Pick<ActionDependencies, "actions">,
+  responseBackend?: ResponseBackend,
+) {
   const cache: VocalFeatureCache = {};
   // Paged comparisons reopen and hash both files. Reuse the second pitch
   // track too when the verified contents, clock, window and settings match.
@@ -377,16 +386,22 @@ export function registerVocalAnalysis({
     {
       title: "Measure the response to a parameter change",
       description:
-        "Vary one parameter while keeping the phrase, singer, timing and other settings fixed. Use measured numeric metrics or separately rendered local WAVs. Returns per-unit finite differences and fit diagnostics. Descriptive estimates only. Does not change SynthV or render audio.",
+        "Use measurements or renders for a single-parameter sweep. fitResponse returns a local JSON model for one singer stratum and metric with optional two-parameter interaction. predictResponse requires held-out validation within tolerance and matching evidence. Cross-project use requires user-confirmed identity. Descriptive only. No rendering or writes.",
       annotations,
       inputSchema: z.strictObject({
         parameter: label.describe(
-          "Name or path of the single varied parameter.",
+          "Name or path of the primary varied parameter.",
         ),
         experiment,
       }),
     },
     async ({ parameter, experiment: input }) => {
+      if (input.kind === "fitResponse" || input.kind === "predictResponse")
+        return {
+          parameter,
+          kind: input.kind,
+          ...analyzeResponse(parameter, input, responseBackend),
+        };
       const values = [input.baseline, ...input.variants].map((p) => p.value);
       if (new Set(values).size !== values.length)
         throw new BridgeError(

@@ -553,7 +553,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
     "active Retake getter and Take content enumeration",
     "documented Track effect parameter ranges (2.3.0 exposes undocumented getFxParams/setFxParams only)",
     "instrumental source file path",
-    "project save and audio render/export"
+    "native project lifecycle and audio render/export through the scripting API"
   ],
   "runtimeBaseline": "Synthesizer V Studio 2 Pro 2.3.0 (hostVersionNumber 131840), Lua runtime introspection on 2026-11-03",
   "runtimeAdditions": [
@@ -585,10 +585,16 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
     {"class":"NestedObject","member":"method values","observed":"host methods are callable userdata, so type(method) is not \"function\"","handling":"capability probes check presence (~= nil) instead of type"}
   ],
   "actionGroups": {
-    "pendingHostReads": ["resolve_vocal_timeline", "analyze_sung_diction", "plan_diction_trial", "compare_vocal_layers"],
+    "pendingHostReads": ["get_project_state", "wait_project_ready", "analyze_vocal_acoustics", "resolve_vocal_timeline", "analyze_sung_diction", "plan_diction_trial", "compare_vocal_layers"],
     "verifiedReads": ["plan_vocal_iteration", "detect_vocal_pitch", "analyze_correlations", "compare_vocal_performance", "analyze_parameter_sensitivity", "get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [
+      {"action":"open_project","aggregates":["ProjectLifecycle","UIState"],"preflight":"local project target and safe native open","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
+      {"action":"new_project","aggregates":["ProjectLifecycle","UIState"],"preflight":"safe native creation without discarding edits","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
+      {"action":"save_project","aggregates":["ProjectLifecycle","UIState"],"preflight":"current project identity and existing save target","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
+      {"action":"save_project_as","aggregates":["ProjectLifecycle","UIState"],"preflight":"current project identity and unused destination","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
+      {"action":"close_project","aggregates":["ProjectLifecycle","UIState"],"preflight":"current project identity and safe close without discarding edits","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
+      {"action":"create_trial_project","aggregates":["ProjectLifecycle","UIState"],"preflight":"source project identity and distinct trial destination","postcondition":"projectReadback","automated":"local routing and zero-Undo discovery","realHost":"pending"},
       {"action":"set_time_axis","aggregates":["ProjectTimeline"],"preflight":"fresh time-axis Guard and complete mark validation","postcondition":"hostReadback","automated":"policy, protocol and Fake Host","realHost":"verified"},
       {"action":"create_note_group","aggregates":["GroupContent"],"preflight":"complete note/control payload and host capability validation","postcondition":"hostReadback","automated":"schema and Fake Host","realHost":"verified"},
       {"action":"clone_note_group","aggregates":["GroupContent"],"preflight":"fresh source snapshot and clone capability validation","postcondition":"hostReadback","automated":"clone ownership Fake Host","realHost":"experimental"},
@@ -648,12 +654,19 @@ the repository test suite.
 |---|---|---|
 | `convert_pitch` | fixed | Scalar conversion only |
 | `get_project_info` | fixed | Compact project/current-editor summary |
+| `get_project_state` | fixed | One project state snapshot |
+| `wait_project_ready` | fixed | One readiness result after a bounded wait |
 | `plan_vocal_iteration` | explicit bounded | Up to 32 observations and 16 measured residuals |
 | `detect_vocal_pitch` | explicit bounded | Local WAV, up to 64 frames per detail page |
 | `compare_vocal_performance` | explicit bounded | Two local vocal windows, up to 64 matches per detail page |
 | `analyze_correlations` | explicit bounded | 2–8 aligned numeric series with up to 4,096 observations each |
 | `analyze_parameter_sensitivity` | explicit bounded | One baseline plus up to 5 WAV variants or 16 measurement variants |
 | `analyze_audio_window` | explicit bounded | Local WAV, at most 30 seconds or 2,000,000 frames |
+| `resolve_vocal_timeline` | explicit bounded | Supplied score and source |
+| `analyze_vocal_acoustics` | explicit bounded | Selected source window and detail limit |
+| `analyze_sung_diction` | explicit bounded | Supplied score and lead |
+| `plan_diction_trial` | explicit bounded | Analysis ID, note scope and trial variables |
+| `compare_vocal_layers` | explicit bounded | Selected layers and time window |
 | `inspect_score_file` | explicit bounded | Local preview limits and lane selection |
 | `get_time_axis` | offset page | 128 tempo marks and 128 measure marks |
 | `convert_time` | fixed | One supplied time value |
@@ -671,9 +684,9 @@ the repository test suite.
 | `sample_automation` | explicit bounded | Caller-supplied positions |
 | `get_track_mixer` | fixed | One Track Mixer |
 
-Every path performs one authoritative host read. Paging changes only the public
-collection; full-state fingerprints required for OCC are computed before
-projection and retained server-side. The shared projector measures every
+Paging affects only the public collection. For host queries that require
+optimistic concurrency control, the server retains full-state fingerprints
+computed before projection. The shared projector measures every
 public result and rejects an oversized unscoped default without echoing its
 content.
 
@@ -714,9 +727,18 @@ content.
 - callback registration, `setTimeout`, `finish`, and Sidebar widget callbacks
   are runtime mechanics, not user editing capabilities.
 
+## Project lifecycle
+
+The 89-action catalog includes two project lifecycle queries and six commands.
+Node handles all eight locally. The commands use native host controls and
+verify the resulting state through Bridge IPC. The lifecycle action names
+never cross IPC. Each command creates zero host Undo records, so the Stage 3
+write/Undo matrix excludes all six. Only the two queries enter the read plan.
+Discard and overwrite prompts require user intervention.
+
 ## Official API omissions
 
-The Bridge cannot safely expose what the official API does not provide:
+The official scripting API omits the following capabilities.
 
 - current Vocal display name or database identity;
 - enumeration of untouched default Vocal Mode names;
@@ -724,16 +746,17 @@ The Bridge cannot safely expose what the official API does not provide:
 - documented Track effect parameter ranges (2.3.0 adds undocumented
   `getFxParams`/`setFxParams`; the Bridge reads FX but does not write it);
 - instrumental source file path;
-- project save, audio render/export, and several GUI-only features.
+- native project lifecycle operations, audio render/export, and several GUI-only features.
 
-These remain explicit user/UI handoffs. The Bridge does not parse `.svp` to
-fill the gaps.
+Project lifecycle and rendering use separate native drivers where supported.
+Unsupported operations require user intervention. The Bridge never parses
+`.svp` contents.
 
 ## Completion rule
 
 Each Semantic entry is considered stable only after it has:
 
 1. a v3 action schema;
-2. a fresh-read/preflight/Undo/postcondition implementation when mutating;
+2. fresh reads, preflight, postconditions and an explicit Undo policy for mutations;
 3. a Fake Host or contract test;
 4. a recorded real SynthV working-copy acceptance result.

@@ -10,6 +10,7 @@ export type V3CommandCategory =
   | "runtime"
   | "review";
 export type V3TargetAggregate =
+  | "ProjectLifecycle"
   | "LocalAudioFiles"
   | "GroupContent"
   | "GroupReference"
@@ -21,6 +22,7 @@ export type V3TargetAggregate =
   | "RuntimeState"
   | "ReviewState";
 export type V3OwnershipPolicy =
+  | "projectLifecycle"
   | "newLocalFiles"
   | "sharedGroupContent"
   | "referenceLocal"
@@ -37,6 +39,7 @@ export type V3ExpectedEffectPolicy =
   | "observableStateOnly"
   | "notApplicable";
 export type V3PostconditionStrategy =
+  | "projectReadback"
   | "trialReadback"
   | "renderReadback"
   | "fileReadback"
@@ -298,7 +301,24 @@ export function contextRolesForAction(action: string) {
   return CONTEXT_ROLES.get(action);
 }
 
+export function isProjectStateQuery(action: string): boolean {
+  return action === "get_project_state" || action === "wait_project_ready";
+}
+
+const lifecycle = projectCommand(
+  ["ProjectLifecycle", "UIState"],
+  [],
+  ["projectLifecycle", "uiState"],
+  { expectedEffectPolicy: "notApplicable", postconditionStrategy: "projectReadback" },
+);
+
 const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
+  open_project: lifecycle,
+  new_project: lifecycle,
+  save_project: lifecycle,
+  save_project_as: lifecycle,
+  close_project: lifecycle,
+  create_trial_project: lifecycle,
   run_diction_trial: {
     category: "edit",
     targetAggregates: ["GroupContent", "LocalAudioFiles", "UIState"],

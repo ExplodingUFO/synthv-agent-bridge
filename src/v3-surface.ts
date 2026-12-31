@@ -25,6 +25,7 @@ import { pinIpcSession } from "./ipc/request-context.js";
 import { V3ContextStore, type V3ContextMode } from "./v3-context-store.js";
 
 import { commandOutcome, traceStage } from "./v3-command-kernel.js";
+import { isProjectStateQuery, optionalCommandPolicy } from "./v3-command-policy.js";
 import { validateActionInput } from "./v3-input.js";
 import { assertV3CapabilityEnabled } from "./v3-capability-stability.js";
 import {
@@ -88,6 +89,11 @@ export class V3SessionTracker {
     return this.generation.signal;
   }
 
+  public invalidate(): void {
+    this.generation.abort();
+    this.generation = new AbortController();
+  }
+
   public observe(
     sessionToken: string | undefined,
   ): V3SessionChange | undefined {
@@ -104,8 +110,7 @@ export class V3SessionTracker {
       currentSessionToken: sessionToken,
     };
     this.sessionToken = sessionToken;
-    this.generation.abort();
-    this.generation = new AbortController();
+    this.invalidate();
     return change;
   }
 }
@@ -169,6 +174,25 @@ export function createV3Runtime(
     }
     return change;
   };
+  // Native project changes can retain the Bridge token. Revoke outstanding
+  // reads as well as stored capabilities, even if the driver threw.
+  async function refreshProjectSession(force: boolean) {
+    if (force) {
+      sessionTracker.invalidate();
+      contexts.clear();
+      guardTokens.clear();
+    }
+    const generation = sessionTracker.invalidated;
+    let token: string | undefined;
+    try {
+      token = await getSessionToken?.();
+    } catch {
+      // An unavailable heartbeat must not hide the original driver result.
+      token = undefined;
+    }
+    if (!generation.aborted) return observeSessionToken(token);
+  }
+
   const observeSession = async (write = false) => {
     const token = await getSessionToken?.();
     const sessionChange = observeSessionToken(token);
@@ -226,6 +250,7 @@ export function createV3Runtime(
         : undefined;
     if (reloadPreviousSessionToken !== undefined) {
       observeSessionToken(reloadPreviousSessionToken);
+      pinIpcSession({ token: reloadPreviousSessionToken });
     }
     const result = await invokeActionTool(
       definitions,
@@ -319,10 +344,35 @@ export function createV3Runtime(
     return response;
   }
 
-  async function query(input: QueryRequest) {
+  async function query(input: QueryRequest, signal?: AbortSignal) {
     assertActionCategory(definitions, input.action, "read");
     access.check(input.action);
     validateActionInput(definitions.get(input.action), input.action, input.args);
+    if (isProjectStateQuery(input.action)) {
+      if (input.contextId !== undefined)
+        throw new BridgeError("Project state has no Context.", "CONTEXT_SCOPE_MISMATCH");
+      // Readiness may span a restart. Do not pin the old IPC session or
+      // mint a Context from a read that can cross session boundaries.
+      const definition = publicActionDefinition(definitions, input.action);
+      let root: JsonRecord;
+      let change: V3SessionChange | undefined;
+      try {
+        root = asRecord(await definition.invoke(input.args, {
+          preview: true, signal: signal ?? new AbortController().signal,
+        }), "result");
+      } finally {
+        change = await refreshProjectSession(false);
+      }
+      if (change) root.sessionReset = sessionResetResult(change);
+      const projected = projectQueryResult(input.action, root, {
+        ...(input.fields ? { fields: input.fields } : {}),
+        debug: input.debug,
+        dense: input.dense,
+        explicitlyScoped: false,
+      });
+      enforceQueryResponseBudget(input.action, projected);
+      return projected.publicProjection;
+    }
     const { sessionChange, verifiedSession } = await observeSession();
     if (sessionChange !== undefined && input.contextId !== undefined) {
       throw sessionChangedError(sessionChange);
@@ -523,7 +573,7 @@ export function createV3Runtime(
     access.check(action);
     if (input.contextId !== undefined)
       throw new BridgeError(
-        "Local files do not accept a project Context.",
+        "Local commands do not accept a project Context.",
         "CONTEXT_SCOPE_MISMATCH",
       );
     const definition = definitions.get(action);
@@ -532,8 +582,47 @@ export function createV3Runtime(
     const signal = preview
       ? requestSignal
       : AbortSignal.any([requestSignal, access.signal]);
-    const invoke = async () =>
-      asRecord(await definition.invoke(args, { preview, signal }), "result");
+    const project = optionalCommandPolicy(action)?.postconditionStrategy === "projectReadback";
+    const invoke = async () => {
+      if (!project)
+        return asRecord(await definition.invoke(args, { preview, signal }), "result");
+      if (!preview) {
+        const change = await refreshProjectSession(false);
+        if (change) throw sessionChangedError(change);
+        if (signal.aborted)
+          throw new BridgeError("Project command cancelled.", "BRIDGE_CANCELLED");
+      }
+      try {
+        const value = await definition.invoke(args, { preview, signal });
+        const result = asRecord(value, "result");
+        if (
+          !preview &&
+          (result.verified !== true ||
+            (result.outcome !== "changed" && result.outcome !== "alreadySatisfied"))
+        )
+          throw new BridgeProtocolError("Missing verified project readback.");
+        return { ...result, undoRecords: 0, undoRequired: false };
+      } catch (error) {
+        if (preview) throw error;
+        const raw = error instanceof BridgeError ? error.details : undefined;
+        const details = raw && typeof raw === "object" && !Array.isArray(raw)
+          ? raw as JsonRecord : undefined;
+        if (
+          error instanceof BridgeError &&
+          !(error instanceof BridgeProtocolError) &&
+          details?.triggered !== true &&
+          details?.outcomeUnknown !== true
+        ) throw error;
+        // A lost or malformed reply cannot refund an action that may have run.
+        throw new BridgeError(
+          "Unverified native project operation.",
+          error instanceof BridgeError ? error.code : "PROJECT_ACTION_FAILED",
+          { ...details, failurePhase: "projectReadback", outcomeUnknown: true, undoRequired: false },
+        );
+      } finally {
+        await refreshProjectSession(!preview);
+      }
+    };
     return preview
       ? invoke()
       : access.write(action, args, undefined, invoke, reservation);

@@ -80,7 +80,10 @@ test(
       const child = spawnSync(
         process.execPath,
         [
-          ...(source ? ["--import", import.meta.resolve("tsx")] : []),
+          // Node 26 warns about the loader used by tsx on stderr.
+          ...(source
+            ? ["--no-deprecation", "--import", import.meta.resolve("tsx")]
+            : []),
           "--input-type=module",
           "-e",
           harness,

@@ -131,6 +131,7 @@ function prepareApp() {
   );
   if (values.platform === "win32") {
     copy("scripts/native/render-windows.ps1");
+    copy("scripts/native/project-windows.ps1");
     const launcher = path.join(app, platform.launcher);
     writeFileSync(
       launcher,
@@ -139,25 +140,30 @@ function prepareApp() {
   } else {
     chmodSync(path.join(app, platform.launcher), 0o755);
   }
+  if (values.platform === "linux") copy("scripts/native/project-linux.py");
   if (values.platform === "darwin") {
-    const helper = "dist/native/render-macos";
-    const slices = execFileSync("lipo", ["-archs", path.join(root, helper)], {
-      encoding: "utf8",
-    })
-      .trim()
-      .split(/\s+/);
-    for (const arch of architectures) {
-      if (!slices.includes(arch === "x64" ? "x86_64" : arch)) {
-        throw new Error("Missing macOS render helper architecture " + arch);
-      }
-    }
-    copy(helper);
-    chmodSync(path.join(app, helper), 0o755);
+    copyUniversalHelper("dist/native/render-macos");
+    copyUniversalHelper("dist/native/project-macos");
   }
   cpSync(path.join(root, "dist/src"), path.join(app, "dist/src"), {
     recursive: true,
     filter: (file) => statSync(file).isDirectory() || file.endsWith(".js"),
   });
+}
+
+function copyUniversalHelper(helper) {
+  const slices = execFileSync("lipo", ["-archs", path.join(root, helper)], {
+    encoding: "utf8",
+  })
+    .trim()
+    .split(/\s+/);
+  for (const arch of architectures) {
+    if (!slices.includes(arch === "x64" ? "x86_64" : arch)) {
+      throw new Error(`Missing ${helper} architecture ${arch}`);
+    }
+  }
+  copy(helper);
+  chmodSync(path.join(app, helper), 0o755);
 }
 
 function addRuntime(arch) {
