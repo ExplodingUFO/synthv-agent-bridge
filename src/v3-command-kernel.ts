@@ -535,6 +535,9 @@ export function failedOutcome(error: unknown, phase: string): JsonRecord {
     } : {}),
     error: publicError,
   };
+  if (!unknown && (publicError.code === "PHRASE_TRIAL_FAILED" ||
+      (publicError.code === "SYNTHV_SESSION_CHANGED" && details?.residual)))
+    result.retry = "inspect_trial_copy";
   if (
     JSON.stringify(result).length >
       V3_PERFORMANCE_BUDGETS.publicErrorCharacters ||

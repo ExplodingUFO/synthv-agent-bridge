@@ -30,6 +30,9 @@ type Mode =
   | { mode: "preview" | "trial" | "original" }
   | { mode: "commit"; baselineId: string; candidateId: string };
 export type PhraseTrialOptions = Mode & {
+  verifyBaseline?: (contextId: string, state: PhraseState) => void;
+  confirmPreview?: (baselineId: string, controls: unknown) => void;
+  previewCommit?: boolean;
   signal?: AbortSignal;
   expectedIdentity?: string;
   checkpoint?: TrialCheckpoint;
@@ -119,6 +122,8 @@ const receipt = z.strictObject({
   pitchControlChangedCount: z.literal(0),
   noteEditedCount: count,
   automationChangedCount: count,
+  curveReports: z.unknown().optional(),
+  curveReportOrder: z.literal("preview").optional(),
   contextId: handle.optional(),
   warnings: z.array(z.unknown()).optional(),
 });
@@ -358,7 +363,7 @@ export async function runPhraseTrial(
       action: "get_phrase_context",
       contextMode: "writeIntent",
       dense: "never",
-      include: ["notes", "coordinates", "automation", "pitchControls"],
+      include: ["notes", "coordinates", "automation", "pitchControls", "voice"],
       fields: Object.keys(phraseRead.shape),
       args: {
         ...where,
@@ -522,8 +527,9 @@ export async function runPhraseTrial(
       contextId,
     };
   }
-  const { state: original } = await read();
+  const { state: original, contextId: initialContext } = await read();
   const baselineId = digest(original);
+  options.verifyBaseline?.(initialContext, original);
   const variants = plan.candidates.map((v, i) => ({
     ...compileVariant(plan, original, v),
     label: "candidate-" + (i + 1),
@@ -539,6 +545,8 @@ export async function runPhraseTrial(
       digest(current.state) === digest(state),
       "Observed external changes. Stopping.",
     );
+    if (state === original)
+      options.verifyBaseline?.(current.contextId, original);
     return current.contextId;
   };
   type Variant = (typeof variants)[number];
@@ -554,7 +562,8 @@ export async function runPhraseTrial(
       apply: v.apply,
       expected: v.expected,
     });
-  if (options.mode === "trial") await confirmations.clear();
+  if (options.mode === "trial" && !options.confirmPreview)
+    await confirmations.clear();
   async function prepare(
     v: Variant,
     from: PhraseState,
@@ -647,10 +656,24 @@ export async function runPhraseTrial(
       "Confirm the exact baseline and candidate.",
     );
     active();
-    requireState(
-      await confirmations.consume(binding(v)),
-      "Confirm a measured, restored and eligible candidate from the latest trial.",
-    );
+    const eligible = options.previewCommit
+      ? await confirmations.has(binding(v))
+      : await confirmations.consume(binding(v));
+    if (!eligible)
+      throw new BridgeError(
+        "Confirm a measured, restored and eligible candidate from the latest trial.",
+        "PHRASE_COMMIT_UNAVAILABLE",
+      );
+    if (options.previewCommit) {
+      const { impact } = await prepare(v, original);
+      return {
+        outcome: "preview",
+        baselineId,
+        candidateId: v.candidateId,
+        impact,
+        undoRecords,
+      };
+    }
     await write(v, "commit", original);
     return {
       outcome: "committed",
@@ -717,6 +740,10 @@ export async function runPhraseTrial(
       budget,
       controls,
     };
+  if (options.confirmPreview) {
+    options.confirmPreview(baselineId, controls);
+    await confirmations.clear();
+  }
   const journal = options.checkpoint
     ? await openCheckpoint(
         options.checkpoint,

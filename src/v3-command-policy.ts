@@ -312,6 +312,16 @@ const lifecycle = projectCommand(
   { expectedEffectPolicy: "notApplicable", postconditionStrategy: "projectReadback" },
 );
 
+const isolatedTrial: V3CommandPolicy = {
+  category: "edit",
+  targetAggregates: ["GroupContent", "LocalAudioFiles", "UIState"],
+  contextKinds: GROUP_CONTEXT,
+  ownershipPolicies: ["sharedGroupContent", "newLocalFiles", "uiState"],
+  expectedEffectPolicy: "notApplicable",
+  postconditionStrategy: "trialReadback",
+  transactionEligibility: "notEligible",
+};
+
 const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
   open_project: lifecycle,
   new_project: lifecycle,
@@ -319,15 +329,8 @@ const COMMAND_POLICIES: Readonly<Record<string, V3CommandPolicy>> = {
   save_project_as: lifecycle,
   close_project: lifecycle,
   create_trial_project: lifecycle,
-  run_diction_trial: {
-    category: "edit",
-    targetAggregates: ["GroupContent", "LocalAudioFiles", "UIState"],
-    contextKinds: GROUP_CONTEXT,
-    ownershipPolicies: ["sharedGroupContent", "newLocalFiles", "uiState"],
-    expectedEffectPolicy: "notApplicable",
-    postconditionStrategy: "trialReadback",
-    transactionEligibility: "notEligible",
-  },
+  run_diction_trial: isolatedTrial,
+  run_phrase_trial: isolatedTrial,
   export_listening_test: {
     category: "edit",
     targetAggregates: ["LocalAudioFiles"],

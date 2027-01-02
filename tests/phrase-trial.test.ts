@@ -1,4 +1,15 @@
 import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import {
+  BridgeRemoteError,
+  BridgeTimeoutError,
+  UnverifiedRenderError,
+} from "../src/errors.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { registerV3Facade } from "../src/v3-facade.js";
 import { digest } from "../src/diction/phrase.js";
 import { silence } from "./fixtures/pcm.js";
 import assert from "node:assert/strict";
@@ -7,6 +18,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
   rmSync,
@@ -25,9 +37,19 @@ import {
   checkedPayload,
 } from "../src/loop/phrase-trial.js";
 import type { Call } from "../src/loop/contract.js";
+import { createActionDefinitions } from "../src/actions/index.js";
+import { GuardTokenStore } from "../src/guard-token-store.js";
+import { createV3Runtime } from "../src/v3-surface.js";
+import { SessionAccess, type AccessPolicy } from "../src/access-policy.js";
+import { commandPayload } from "../src/command-preview.js";
+import { loadConfig } from "../src/config.js";
+import { FileIpcClient } from "../src/ipc/file-ipc-client.js";
+import { SidebarStatusMonitor } from "../src/sidebar-status-monitor.js";
+import { EXECUTOR_BUILD_ID } from "../src/build-info.js";
+import type { JsonRecord } from "../src/records.js";
 
 function fixture(t: TestContext) {
-  const dir = mkdtempSync(resolve(tmpdir(), "phrase-fixture-"));
+  const dir = mkdtempSync(resolve(realpathSync(tmpdir()), "phrase-fixture-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const projectFile = resolve(dir, "experiment");
   const originalProjectFile = resolve(dir, "original");
@@ -138,6 +160,7 @@ function fixture(t: TestContext) {
     const args = request.args as Record<string, unknown>;
     const preview = { outcome: "preview", wrote: false, undoRecords: 0 };
     const project = (root: Record<string, unknown>) => {
+      if (request.rawHost) return root;
       assert.equal(request.contextMode, "writeIntent");
       assert.equal(request.dense, "never");
       return projectQueryResult(String(request.action), root, {
@@ -411,6 +434,533 @@ function fixture(t: TestContext) {
   };
   return { config, host, call };
 }
+
+// Exercise the actual registry, Context projection, guarded writes and access
+// accounting. Substitute the host and the filesystem audio effects only.
+async function mcpFixture(
+  t: TestContext,
+  maxWrites = 9,
+  policy: AccessPolicy = {},
+  useAudio = false,
+) {
+  const { config: plan, host, call } = fixture(t);
+  const home = process.env.HOME;
+  process.env.HOME = plan.outputDirectory;
+  t.after(() => {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  });
+  const config = loadConfig({}, plan.outputDirectory);
+  const client = new FileIpcClient(config);
+  const guardTokens = new GuardTokenStore();
+  const definitions = new Map(
+    createActionDefinitions({
+      client,
+      guardTokens,
+      sidebar: new SidebarStatusMonitor(config),
+    }),
+  );
+  const access = new SessionAccess(definitions, { maxWrites, ...policy });
+  const runtime = createV3Runtime(
+    definitions,
+    guardTokens,
+    access,
+    async () => host.session,
+  );
+  const where = { trackIndex: 1, groupIndex: 1 };
+  const lanes = ["loudness", "pitchDelta", "gender"];
+  const whereRead = {
+    ...where,
+    startSeconds: 0,
+    endSeconds: 3,
+    rangeMatch: "overlap",
+    automationParameters: lanes,
+  };
+  const guarded = (rows: JsonRecord[]) =>
+    rows.map((n) => ({ ...n, fingerprint: digest(n) }));
+  Object.assign(client, {
+    getStatus: async () => ({
+      connected: true,
+      fresh: true,
+      status: {
+        executorBuildId: EXECUTOR_BUILD_ID,
+        sessionToken: host.session,
+        projectFile: plan.projectFile,
+      },
+    }),
+    send: async (action: string, args: JsonRecord) => {
+      if (action === "apply_group_tuning") {
+        const preview = !!commandPayload(args)._preview;
+        const result = (await call("sv_command", {
+          action,
+          args,
+          preview,
+          expectedEffect: "mustChange",
+          contextId: String(host.contexts - (preview ? 0 : 1)),
+        })) as JsonRecord;
+        return {
+          ...result,
+          preview,
+          undoRecordCount: result.undoRecords,
+          groupUuid: "group-private",
+          postNoteGuards: [{ fingerprint: "guard-private" }],
+          ...(!preview && {
+            curveReports: [{ parameter: "loudness", maxOutsideDelta: 0 }],
+          }),
+        };
+      }
+      const row = (await call("sv_query", {
+        action,
+        rawHost: true,
+        args:
+          action === "get_track_notes"
+            ? { ...where, offset: 0, limit: 3 }
+            : args,
+      })) as JsonRecord;
+      if (action === "get_phrase_context")
+        return {
+          ...row,
+          groupUuid: "group-private",
+          scope: { beginPosition: 0, endPosition: 300 },
+          notes: guarded(row.notes as JsonRecord[]),
+          automation: lanes.map((parameter) => ({
+            parameter,
+            fingerprint: digest([parameter, host.points]),
+          })),
+        };
+      if (action === "get_track_notes") {
+        const group = (row.groups as JsonRecord[])[0]!;
+        group.groupUuid = "group-private";
+        group.notes = guarded(group.notes as JsonRecord[]);
+      }
+      if (action === "get_automation" || action === "sample_automation")
+        return { ...row, groupUuid: "group-private", fingerprint: digest(row) };
+      return row;
+    },
+  });
+  for (const action of useAudio
+    ? []
+    : ["render_audio", "export_listening_test", "compare_vocal_performance"]) {
+    definitions.set(action, {
+      ...definitions.get(action)!,
+      invoke: (args, options) =>
+        call(options ? "sv_command" : "sv_query", {
+          action,
+          args,
+          preview: options?.preview,
+        }),
+    });
+  }
+  const read = async (
+    contextMode: "writeIntent" | "readOnly" = "writeIntent",
+    automationParameters = lanes,
+  ) =>
+    (
+      await runtime.query({
+        action: "get_phrase_context",
+        args: { ...whereRead, automationParameters },
+        contextMode,
+        include: ["notes", "pitchControls", "automation"],
+        debug: false,
+        dense: "never",
+      })
+    ).contextId as string;
+  const controller = new AbortController();
+  const id = await read();
+  const run = (preview: boolean, args: JsonRecord = {}, contextId = id) =>
+    runtime.trial(
+      { action: "run_phrase_trial", args: { plan, ...args }, contextId },
+      preview,
+      controller.signal,
+    );
+  return {
+    plan,
+    host,
+    access,
+    run,
+    read,
+    controller,
+    client,
+    definitions,
+    guardTokens,
+    whereRead,
+  };
+}
+
+test(
+  "MCP phrase trial drives Lua preflight, write and inverse on the same isolated Group",
+  { timeout: 15000 },
+  async (t) => {
+    const lua = [process.env.SYNTHV_AGENT_LUA54, "lua54", "lua5.4", "lua"].find(
+      (name) => name && spawnSync(name, ["-v"]).status === 0,
+    );
+    if (!lua) return t.skip("Lua interpreter unavailable");
+    const {
+      plan,
+      read,
+      run,
+      client,
+      definitions,
+      guardTokens,
+      access,
+      host,
+      whereRead,
+    } = await mcpFixture(t, 8, {}, true);
+    const harness = readFileSync("scripts/mock-synthv-smoke.lua", "utf8");
+    const end = harness.indexOf("do\n    for legacyVersion=1,2 do");
+    assert.ok(end > 0);
+    const script = resolve(plan.outputDirectory, "trial.lua");
+    writeFileSync(
+      script,
+      harness.slice(0, end) +
+        `
+function project:getFileName() return os.getenv("TRIAL_COPY") end
+local group = project.tracks[1].refs[1].group
+for i=1,3 do
+    local n = makeNote()
+    n.onset = (i-1)*n.duration
+    group:addNote(n)
+end
+for line in io.lines() do
+    local name, payload = line:match("^(%w[%w_]+) (.+)$")
+    local response = callRaw(name,payload)
+    print((response:gsub("%s+$", "")))
+    io.flush()
+end
+`,
+    );
+    const child = spawn(lua, [script], {
+      env: {
+        ...process.env,
+        SYNTHV_AGENT_BRIDGE_DIR: plan.outputDirectory,
+        BRIDGE_SCRIPT: resolve("synthv/SynthVAgentBridge.lua"),
+        TRIAL_COPY: plan.projectFile,
+      },
+    });
+    const lines = createInterface({ input: child.stdout })[
+      Symbol.asyncIterator
+    ]();
+    let diagnostics = "";
+    child.stderr.on("data", (chunk) => (diagnostics += chunk));
+    const exited = new Promise<void>((done) =>
+      child.once("close", () => done()),
+    );
+    t.after(async () => {
+      child.stdin.end();
+      await exited;
+    });
+    const writes: JsonRecord[] = [];
+    Object.assign(client, {
+      send: async (action: string, args: JsonRecord) => {
+        const payload = commandPayload(args ?? {});
+        if (action === "apply_group_tuning" && !payload._preview)
+          writes.push(payload);
+        child.stdin.write(action + " " + JSON.stringify(payload) + "\n");
+        const next = await lines.next();
+        assert.ok(!next.done, diagnostics);
+        const { e, r } = JSON.parse(next.value);
+        if (e) throw new BridgeRemoteError(e.code, e.message, e.details);
+        return r;
+      },
+    });
+    let renders = 0;
+    // Only the native Render panel is simulated. Analyze the WAVs and export
+    // and verify the blind listening bundle through the production handlers.
+    function renderTone() {
+      const filePath = resolve(plan.outputDirectory, `take-${++renders}.wav`);
+      const bytes = silence(1, 24000);
+      for (let i = 0; i < 24000; i++)
+        bytes.writeInt16LE(
+          Math.round(
+            (5000 + renders * 200) * Math.sin((2 * Math.PI * 220 * i) / 8000),
+          ),
+          44 + i * 2,
+        );
+      writeFileSync(filePath, bytes);
+      return {
+        filePath,
+        fileFingerprint: createHash("sha256").update(bytes).digest("hex"),
+        channels: 1,
+        sampleRate: 8000,
+      };
+    }
+    definitions.set("render_audio", {
+      ...definitions.get("render_audio")!,
+      invoke: async (_, options) => ({
+        bypassGain: false,
+        bypassEffects: true,
+        ...(options?.preview
+          ? { outcome: "preview", wrote: false, undoRecords: 0 }
+          : {
+              verified: true,
+              files: [renderTone()],
+            }),
+      }),
+    });
+    const input = {
+      ...plan,
+      allowed: ["detune", "vibratoEnv"],
+      candidates: [1, 2].map((detune) => ({
+        noteEdits: [{ noteIndex: 2, detune }],
+        automations: [
+          {
+            parameter: "vibratoEnv",
+            points: [{ position: 1058400000, value: detune / 4 }],
+          },
+        ],
+      })),
+    };
+    await assert.rejects(run(true, { plan: input }, await read()), {
+      code: "CONTEXT_SCOPE_MISMATCH",
+    });
+    const server = new McpServer({ name: "trial", version: "1" });
+    registerV3Facade(
+      server.registerTool.bind(server),
+      definitions,
+      guardTokens,
+      access,
+      async () => host.session,
+    );
+    const sdk = new Client({ name: "trial-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    t.after(async () => {
+      await sdk.close();
+      await server.close();
+    });
+    await Promise.all([sdk.connect(a), server.connect(b)]);
+    const invoke = async (name: string, args: JsonRecord) => {
+      const r = await sdk.callTool({ name, arguments: args });
+      const text = (r.content as { text: string }[])[0]!.text;
+      assert.ok(!r.isError, text);
+      assert.doesNotMatch(
+        text,
+        /"(?:groupUuid|fingerprint|guardToken|postNoteGuards|sessionToken)":/u,
+      );
+      return JSON.parse(text);
+    };
+    const { contextId } = await invoke("sv_query", {
+      action: "get_phrase_context",
+      contextMode: "writeIntent",
+      include: ["notes", "automation", "pitchControls", "voice"],
+      args: {
+        ...whereRead,
+        automationParameters: [...whereRead.automationParameters, "vibratoEnv"],
+      },
+    });
+    const target = { action: "run_phrase_trial", contextId };
+    const { previewId } = await invoke("sv_command", {
+      ...target,
+      preview: true,
+      args: { plan: input },
+    });
+    assert.equal(writes.length, 0);
+    const result = await invoke("sv_command", {
+      ...target,
+      args: { plan: input, previewId },
+    });
+    assert.equal(result.restored, true);
+    assert.ok(
+      statSync(
+        resolve(result.outputDirectory, result.blindTests[0].manifestFile),
+      ).size > 0,
+    );
+    assert.ok(
+      statSync(resolve(result.outputDirectory, result.blindTests[0].revealFile))
+        .size > 0,
+    );
+    assert.ok(result.blindTests[0].loudnessSpreadLu <= 0.3);
+    assert.equal(access.describe().remainingWrites, 0);
+    const { receipt } = await invoke("sv_status", {
+      operation: "receipt",
+      traceId: result.traceId,
+    });
+    assert.equal(receipt.restored, true);
+    assert.equal(receipt.undoRecords, 4);
+    assert.equal(writes.length, 4);
+    assert.equal(renders, 3);
+  },
+);
+
+test("MCP phrase audition reserves the complete budget, restores and commits only once", async (t) => {
+  const { run, read, host, access } = await mcpFixture(t);
+  const before = structuredClone(host.notes);
+  const { previewId } = await run(true);
+  assert.equal(host.writes + host.renders, 0);
+  assert.equal(access.describe().remainingWrites, 9);
+  const result = await run(false, { previewId });
+  assert.equal(result.restored, true);
+  assert.equal(result.undoRecords, 4);
+  assert.equal(host.renders, 3);
+  assert.deepEqual(host.notes, before);
+  assert.equal(access.describe().remainingWrites, 1);
+  await assert.rejects(run(false, { previewId }), {
+    code: "PHRASE_PREVIEW_REQUIRED",
+  });
+  assert.doesNotMatch(
+    JSON.stringify(result),
+    /group-private|guard-private|postNoteGuards/,
+  );
+  const commit = {
+    baselineId: result.baselineId,
+    candidateId: (result.candidates as JsonRecord[])[1]!.candidateId,
+  };
+  assert.equal((await run(true, { commit }, await read())).undoRecords, 0);
+  assert.equal(
+    (await run(false, { commit }, await read())).outcome,
+    "committed",
+  );
+  assert.equal(host.notes[1]!.detune, 2);
+  assert.equal(access.describe().remainingWrites, 0);
+  assert.equal(host.renders, 3);
+  Object.assign(host.notes[1]!, before[1]);
+  host.points = [{ position: 140, value: 0 }];
+  await assert.rejects(run(true, { commit }, await read()), {
+    code: "PHRASE_COMMIT_UNAVAILABLE",
+  });
+});
+
+test("MCP phrase respects caller cancellation after a settled render and refunds unused writes", async (t) => {
+  const { run, controller, host, access } = await mcpFixture(t);
+  const { previewId } = await run(true);
+  const before = structuredClone(host.notes);
+  host.onRender = () => {
+    if (host.renders === 2) controller.abort();
+  };
+  await assert.rejects(run(false, { previewId }), {
+    code: "PHRASE_TRIAL_FAILED",
+    details: {
+      restored: true,
+      undoRequired: false,
+      residual: "none",
+      stage: "restored",
+      cause: "BRIDGE_CANCELLED",
+      outcomeUnknown: false,
+      partialWritePossible: true,
+    },
+  });
+  assert.deepEqual(host.notes, before);
+  assert.equal(host.writes, 2);
+  assert.equal(access.describe().remainingWrites, 5);
+});
+
+test("MCP phrase rejects a policy missing a nested operation before audition", async (t) => {
+  const { run, host } = await mcpFixture(t, 9, {
+    actions: ["get_phrase_context", "run_phrase_trial", "apply_group_tuning"],
+  });
+  await assert.rejects(run(true), { code: "ACCESS_DENIED" });
+  assert.equal(host.renders + host.writes, 0);
+});
+
+for (const fault of ["pending render", "pending write", "stopWrites"])
+  test(`MCP phrase stops after ${fault} without a second write`, async (t) => {
+    const { run, host, access } = await mcpFixture(t);
+    const { previewId } = await run(true);
+    host.onRender = () => {
+      if (host.renders !== 2) return;
+      if (fault === "stopWrites") access.stopWrites();
+      if (fault === "pending render")
+        throw new UnverifiedRenderError(new Error(), "svabc");
+    };
+    if (fault === "pending write")
+      host.onWrite = () => {
+        throw new BridgeTimeoutError("pending", {
+          outcomeUnknown: true,
+          delivery: "claimed",
+        });
+      };
+    await assert.rejects(
+      run(false, { previewId }),
+      (error: { code: string; details: JsonRecord }) => {
+        assert.equal(error.code, "PHRASE_TRIAL_FAILED");
+        assert.equal(error.details.restored, false);
+        assert.equal(error.details.outcomeUnknown, fault !== "stopWrites");
+        assert.equal(
+          error.details.residual,
+          fault === "stopWrites" ? "probeNotRestored" : "unknown",
+        );
+        if (fault === "stopWrites")
+          assert.equal(error.details.undoRequired, true);
+        return true;
+      },
+    );
+    assert.equal(host.writes, 1);
+    assert.equal(host.renders, fault === "pending write" ? 1 : 2);
+    assert.equal(access.describe().stopped, fault === "stopWrites");
+  });
+
+test("MCP phrase refuses recovery across a session change", async (t) => {
+  const { run, host } = await mcpFixture(t);
+  const { previewId } = await run(true);
+  host.onRender = () => {
+    if (host.renders === 2) host.session = "new";
+  };
+  await assert.rejects(run(false, { previewId }), {
+    code: "SYNTHV_SESSION_CHANGED",
+    details: {
+      restored: false,
+      undoRequired: true,
+      residual: "probeNotRestored",
+      stage: "probeConfirmed",
+      cause: "SYNTHV_SESSION_CHANGED",
+      outcomeUnknown: false,
+      partialWritePossible: true,
+    },
+  });
+  assert.equal(host.writes, 1);
+  assert.equal(host.renders, 2);
+});
+
+test("phrase trials change only existing, authorized activity and position values and restore them", async (t) => {
+  const { config, call, host } = fixture(t);
+  Object.assign(host.notes[1]!.phonemeAttributes[0]!, {
+    activity: 0.3,
+    position: 0.2,
+  });
+  const before = structuredClone(host.notes);
+  config.allowed.push("activity", "position");
+  for (const v of config.candidates)
+    v.noteEdits[0]!.phonemes.push(
+      { phonemeIndex: 1, field: "position", value: 0.4 },
+      { phonemeIndex: 1, field: "activity", value: 0.8 },
+    );
+  host.onRender = () => {
+    if (host.renders > 1)
+      assert.deepEqual(host.notes[1]!.phonemeAttributes[0], {
+        strength: host.renders === 2 ? 1 : -1,
+        leftOffset: 0,
+        position: 0.4,
+        activity: 0.8,
+      });
+  };
+  await runPhraseTrial(config, call, { mode: "trial" });
+  assert.deepEqual(host.notes, before);
+});
+
+test("MCP phrase trial rejects stale, unpreviewed, changed or read-only requests without effects", async (t) => {
+  const { run, read, host, plan, access } = await mcpFixture(t);
+  await assert.rejects(run(true, {}, await read("readOnly")), {
+    code: "CONTEXT_NOT_WRITE_CAPABLE",
+  });
+  await assert.rejects(run(false), { code: "PHRASE_PREVIEW_REQUIRED" });
+  const { previewId } = await run(true);
+  await assert.rejects(
+    run(false, { previewId, plan: { ...plan, suffix: "other" } }),
+    { code: "PHRASE_PREVIEW_REQUIRED" },
+  );
+  host.notes[1]!.detune = 5;
+  await assert.rejects(run(false, { previewId }), {
+    code: "CONTEXT_SCOPE_MISMATCH",
+  });
+  assert.equal(host.writes + host.renders, 0);
+  assert.equal(access.describe().remainingWrites, 9);
+});
+
+test("MCP phrase trial refuses a budget that cannot cover restore and blind export", async (t) => {
+  const { run, host } = await mcpFixture(t, 7);
+  const { previewId } = await run(true);
+  await assert.rejects(run(false, { previewId }), { code: "ACCESS_DENIED" });
+  assert.equal(host.writes + host.renders, 0);
+});
 
 test("preview, reversible joint trials, blind comparison and one confirmed commit", async (t) => {
   const { config, host, call } = fixture(t);

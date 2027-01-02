@@ -126,6 +126,9 @@ export function registerNotes({ actions, client }: ActionDependencies): void {
       inputSchema: z.object({
         ...groupLocatorShape,
         notes: z.array(noteCreateSchema).min(1).max(512),
+        requireEmptyTrack: z.literal(true).optional().describe(
+          "With ensureNonMain, require a sole empty main Group at zero time and pitch offsets. Use for independent parts.",
+        ),
         grouping: z
           .enum(["target", "ensureNonMain"])
           .optional()

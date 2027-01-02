@@ -18,7 +18,7 @@ const position = z.number().int().nonnegative();
 const point = z.strictObject({ position, value: z.number() });
 // The executor checks its live ranges on forward and inverse previews.
 const attributes = phonemeAttributeSchema.strict();
-const phoneField = z.enum(["leftOffset", "strength"]);
+const phoneField = z.enum(["leftOffset", "strength", "activity", "position"]);
 const edit = z
   .strictObject({
     noteIndex: index,
@@ -42,6 +42,7 @@ const parameter = z.union([
     "tension",
     "breathiness",
     "mouthOpening",
+    "vibratoEnv",
     "toneShift",
     "voicing",
   ]),
@@ -135,7 +136,7 @@ export const phraseTrialSchema = z
     firstNote: index,
     lastNote: index,
     allowed: z
-      .array(z.union([parameter, z.enum(["detune", "strength", "leftOffset"])]))
+      .array(z.union([parameter, z.literal("detune"), phoneField]))
       .min(1)
       .max(32),
     candidates: z.array(variant).min(1).max(8),

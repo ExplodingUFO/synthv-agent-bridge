@@ -585,7 +585,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
     {"class":"NestedObject","member":"method values","observed":"host methods are callable userdata, so type(method) is not \"function\"","handling":"capability probes check presence (~= nil) instead of type"}
   ],
   "actionGroups": {
-    "pendingHostReads": ["get_project_state", "wait_project_ready", "analyze_vocal_acoustics", "resolve_vocal_timeline", "analyze_sung_diction", "plan_diction_trial", "compare_vocal_layers"],
+    "pendingHostReads": ["get_project_state", "wait_project_ready", "analyze_vocal_acoustics", "resolve_vocal_timeline", "analyze_sung_diction", "plan_diction_trial", "compare_vocal_layers", "plan_harmony_part", "review_transcription"],
     "verifiedReads": ["plan_vocal_iteration", "detect_vocal_pitch", "analyze_correlations", "compare_vocal_performance", "analyze_parameter_sensitivity", "get_script_data", "analyze_audio_window", "convert_pitch", "get_project_info", "inspect_score_file", "get_time_axis", "convert_time", "list_tracks", "list_note_groups", "get_track_notes", "get_group_voice", "get_note_phoneme_data", "get_phrase_context", "get_computed_group_data", "get_note_retakes", "get_pitch_controls", "get_automation", "sample_automation", "get_track_mixer"],
     "verifiedUi": ["host_clipboard", "show_dialog", "get_selection", "set_selection", "get_editor_view", "set_editor_view", "snap_position", "convert_editor_coordinates", "playback"],
     "writes": [
@@ -612,6 +612,7 @@ Actions, aggregate mismatches, blank evidence, or unknown real-host status.
       {"action":"apply_group_tuning","aggregates":["GroupContent","GroupReference"],"preflight":"one complete Voice/note/Automation/Smart Pitch effect plan","postcondition":"hostReadback","automated":"aggregate Fake Host matrix","realHost":"verified"},
       {"action":"delete_group_reference","aggregates":["GroupReference"],"preflight":"fresh Reference Guard","postcondition":"hostReadback","automated":"policy and Fake Host","realHost":"verified"},
       {"action":"run_diction_trial","aggregates":["GroupContent","LocalAudioFiles","UIState"],"preflight":"isolated project, fresh writeIntent, exact phoneme whitelist and render preview","postcondition":"trialReadback","automated":"isolated trial, conflict and guarded restoration","realHost":"pending"},
+      {"action":"run_phrase_trial","aggregates":["GroupContent","LocalAudioFiles","UIState"],"preflight":"isolated project, scoped baseline, exact preview and reserved recovery budget","postcondition":"trialReadback","automated":"phrase audition, restoration and single-use confirmation","realHost":"pending"},
       {"action":"export_listening_test","aggregates":["LocalAudioFiles"],"preflight":"pinned WAVs, matched windows and fresh folder","postcondition":"fileReadback","automated":"loudness and peak matching, source preservation","realHost":"notApplicable"},
       {"action":"render_audio","aggregates":["LocalAudioFiles","UIState"],"preflight":"stopped coherent project, panel identity and exclusive prefix","postcondition":"renderReadback","automated":"fresh file set and guarded driver invocation","realHost":"verified"},
       {"action":"export_audio_window","aggregates":["LocalAudioFiles"],"preflight":"rights and full WAV fingerprint per source","postcondition":"fileReadback","automated":"local WAV windows and exclusive file verification","realHost":"notApplicable"},
@@ -729,7 +730,7 @@ content.
 
 ## Project lifecycle
 
-The 89-action catalog includes two project lifecycle queries and six commands.
+The 92-action catalog includes two project lifecycle queries and six project commands.
 Node handles all eight locally. The commands use native host controls and
 verify the resulting state through Bridge IPC. The lifecycle action names
 never cross IPC. Each command creates zero host Undo records, so the Stage 3

@@ -186,6 +186,8 @@ const EXPECTED_QUERY_ACTIONS = [
   "analyze_correlations",
   "analyze_parameter_sensitivity",
   "plan_vocal_iteration",
+  "plan_harmony_part",
+  "review_transcription",
   "resolve_vocal_timeline",
   "analyze_vocal_acoustics",
   "analyze_sung_diction",

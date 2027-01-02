@@ -12,7 +12,7 @@ if debug and debug.getinfo then
 end
 
 local SCRIPT_NAME = "Start SynthV Agent Bridge"
-local BRIDGE_VERSION = "0.10.0"
+local BRIDGE_VERSION = "0.11.0"
 local PROTOCOL_VERSION = 3
 local EXECUTOR_BUILD_ID = "__SYNTHV_AGENT_EXECUTOR_BUILD_ID__"
 local MIN_EDITOR_VERSION = 131330 -- Synthesizer V Studio 2.1.2
@@ -8826,6 +8826,11 @@ function handlers.add_notes(payload)
     local project, track, trackIndex, reference, group, groupIndex = resolveGroup(payload)
     local noteInputs = requireArray(payload.notes, "notes", 1, 512)
     local grouping = optionalString(payload.grouping, "grouping", false) or "target"
+    if optionalBoolean(payload.requireEmptyTrack, "requireEmptyTrack") and
+        (grouping ~= "ensureNonMain" or not reference:isMain() or track:getNumGroups() ~= 1
+            or group:getNumNotes() ~= 0 or reference:getTimeOffset() ~= 0 or reference:getPitchOffset() ~= 0) then
+        raiseBridgeError("PART_TARGET_CHANGED", "Expected an empty track with an unshifted main Group")
+    end
     if grouping ~= "target" and grouping ~= "ensureNonMain" then
         raiseBridgeError(
             "INVALID_ARGUMENT",
@@ -13965,7 +13970,7 @@ function getClientInfo()
         name = SCRIPT_NAME,
         author = "Pengjie Zhou",
         category = "SynthV Agent Bridge",
-        versionNumber = 24,
+        versionNumber = 25,
         minEditorVersion = MIN_EDITOR_VERSION
     }
 end

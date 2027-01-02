@@ -133,6 +133,7 @@ export class SessionAccess {
     this.reservations.set(token, count);
     return {
       token,
+      remaining: () => this.reservations.get(token) ?? 0,
       release: () => {
         const unused = this.reservations.get(token) ?? 0;
         this.reservations.delete(token);

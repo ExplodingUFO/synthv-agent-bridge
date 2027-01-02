@@ -130,7 +130,9 @@ Windows 使用 `.\runtime\node.exe`。在第二条命令末尾加上 `--restore`
 
 </details>
 
-**试调一条乐句**　[配置两版候选](docs/actions_cn.md#单乐句联合试调)，用 `./runtime/node scripts/try-phrase.mjs --config phrase.json` 预检。加上 `--trial` 可逐版导出、恢复原值并生成等响盲听包。可以保留原版，也可以确认后单独提交一版。
+**试调一条乐句**　[配置候选](docs/actions_cn.md#单乐句联合试调)，在独立副本中用 `sv_command` 的 `run_phrase_trial` 预检并试唱 1–8 版。每版导出后恢复原值，生成等响盲听包。听完可以保留原版，也可以确认后单独提交一版。命令行仍支持 `scripts/try-phrase.mjs`。
+
+**检查转谱、准备和声**　用 `sv_query` 的 `review_transcription` 定位重叠、间隙、短音和跳进。`plan_harmony_part` 按指定移调量或逐音音高生成新轨和独立音符组的写入参数，保留原有节奏与休止。
 
 ## 对照实际演唱
 
@@ -144,7 +146,7 @@ Windows 使用 `.\runtime\node.exe`。在第二条命令末尾加上 `--restore`
 
 ## MCP 接口
 
-**0.10.0 源码版**通过协议 v3 的 6 个工具提供 89 个动作，包括 31 个查询、49 个命令和 9 个界面动作。上方下载链接对应已发布的 v0.8.4。
+**0.11.0 源码版**通过协议 v3 的 6 个工具提供 92 个动作，包括 33 个查询、50 个命令和 9 个界面动作。上方下载链接对应已发布的 v0.8.4。
 
 在 macOS 上，`open_project` 直接将本地 `.svp` 交给指定的 SynthV 进程，无需 Finder 或文件选取窗口。
 

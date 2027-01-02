@@ -564,7 +564,7 @@ export function registerV3Facade(
     {
       title: "Command SynthV",
       description:
-        "Preflight or apply an edit with one Undo boundary. Native project lifecycle commands and local file exports create no host Undo record. Inspect project state before retrying a lifecycle command.",
+        "Preflight or apply edits. Each host edit and trial restoration has its own Undo boundary. Native project lifecycle commands and local file exports create no host Undo record. Inspect project state before retrying a lifecycle command.",
       inputSchema: {
         action: actionSchema,
         args: argsSchema,
@@ -598,6 +598,8 @@ export function registerV3Facade(
           const { category, expectedEffectPolicy, postconditionStrategy } =
             commandPolicyFor(input.action);
           assertV3CapabilityEnabled(input.action, input.args);
+          if (input.action === "run_phrase_trial" && input.expectedEffect === "mustChange")
+            throw new BridgeError("Trials restore the original state.", "UNSUPPORTED_HOST_CAPABILITY");
           if (
             input.expectedEffect === "mustChange" &&
             expectedEffectPolicy === "observableStateOnly"

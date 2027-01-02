@@ -2,7 +2,7 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-0.10.0 源码版通过 6 个 MCP 工具提供 89 个动作，包括 31 个查询、49 个命令和 9 个界面动作。用 `sv_describe` 加 `action` 名称获取当前参数结构。
+0.11.0 源码版通过 6 个 MCP 工具提供 92 个动作，包括 33 个查询、50 个命令和 9 个界面动作。用 `sv_describe` 加 `action` 名称获取当前参数结构。
 
 | 工具 | 执行内容 |
 |---|---|
@@ -42,6 +42,8 @@
 | `list_tracks` | 分页列出轨道摘要，包括音符组数、音符数和混音器状态。 |
 | `list_note_groups` | 分页列出库音符组和引用数，2.3.0+ 还会返回 `scale`。启用 `includeReferences` 后，保持音符组页不变，用 `referenceOffset` 和 `referenceLimit` 翻阅引用位置。 |
 | `get_track_notes` | 某条轨道的音符组和音符分页，含属性、偏移，2.3.0+ 还有音符组 `scale`。 |
+| `review_transcription` | 转谱或导入后，指定 `trackIndex`、`groupIndex` 和 `firstNote` 至 `lastNote`，每次检查 1–512 个已有音符。按工程时间定位重叠、间隙和空歌词。可指定 `minDurationMs`、`maxLeapSemitones` 和 `pitchRange: [最低音, 最高音]`。间隙可能是有意休止。此查询不执行转谱或修正。 |
+| `plan_harmony_part` | 同样指定音符范围，传入 `name`，以及移调半音数 `semitones` 或逐音绝对 MIDI 音高 `pitches`。可用 `pitchRange` 限制音域。保留歌词、工程时间和休止。先预览并执行返回的 `addTrack`，再用 `get_track_notes` 和 `contextMode: "writeIntent"` 读取新轨主音符组。将其 `contextId` 加到 `addNotes` 顶层，预览后执行。共两条撤销记录。`requireEmptyTrack` 会拒绝已有内容或带偏移的目标轨。源声库和调校不随音符复制。 |
 | `get_group_voice` | 音符组的歌声参数、唱法和实验性的齐唱（Unison）字段。 |
 | `get_note_phoneme_data` | 用户指定和计算得出的音素、音素集覆盖，以及单个音素的属性。 |
 | `get_phrase_context` | 读取乐句音符、歌声、自动化和诊断。顶层 `include` 还支持 `coordinates`、`pitchControls`、`automationDefinitions` 和 `computationState`。指定 `args.useArrangementSelection: true` 可定位编排区唯一选中的歌声组，即使钢琴卷帘停在别处。 |
@@ -97,6 +99,7 @@ macOS 的 `open_project` 直接将工程交给指定的 SynthV 进程，无需 F
 | `fit_lyrics` | 把音节和可选的音素分配给受守卫的音符。 |
 | `set_note_phoneme_properties` | 修改音素序列、语言、音素集、音节均分，以及单个音素的时值或强度。 |
 | `run_diction_trial` | 仅在明确的独立工程试唱一个候选。先预览，再导出基准、核对干声、修改、重新渲染、恢复和复测。 |
+| `run_phrase_trial` | 在独立副本中[试唱 1–8 版乐句](#单乐句联合试调)，逐版恢复并导出盲听包。选定后再单独提交。 |
 | `export_listening_test` | 传 2–3 个含标签和指纹的 `sources`、同一时间窗和 `outputDirectory`。输出等响 WAV 与索引。用 `blind: true` 随机排序并单独保存揭晓表。 |
 | `render_audio` | 传当前工程 `projectFile`、已选的 `outputDirectory`、`rightsConfirmed: true`、`startSeconds`、`endSeconds` 和 1–8 个 `suffixes`，如 `["Lead","MixDown"]`。预览只检查面板。执行时设置新前缀并导出面板全部勾选项，只等待并验证指定的 WAV。时间范围只用于验证。用返回的文件路径和指纹继续切片。 |
 | `export_audio_window` | 传同一时间窗、授权确认和 1–8 条 `sources`，各含 `filePath`、`expectedFileFingerprint` 及可选的 `fileStartSeconds`。每条上限为 30 秒或 200 万帧，取较短者。先预览，再在首条 WAV 旁的新目录保存无损切片并逐个回读校验。无播放，无工程撤销记录。 |
@@ -354,6 +357,14 @@ SynthV 脚本 API 与这些动作的完整对应关系见 [API 覆盖矩阵](sv2
 可选指标包括 `hnrDeltaDb`、`cppDeltaDb`、`aperiodicityDelta`、`tiltDeltaDbPerOctave` 和 `h1MinusH2DeltaDb`。证据冲突、覆盖不足或需要复核时禁止自动使用。`tune` 重新应用声学优胜值后会复测，超差时尝试受保护恢复。
 
 ### 单乐句联合试调
+
+通过 MCP 操作时，将下方[示例对象](phrase.example.json)填好后作为 `args.plan`。原生渲染面板会导出所选轨道全长，时间窗口只限定核验与试听范围。试唱期间请保持工程空闲。
+
+1. 用 `get_phrase_context` 读取同一音符组和时间窗口。顶层传 `contextMode: "writeIntent"`、`include: ["notes", "automation", "pitchControls"]`。在 `args` 中传 `rangeMatch: "overlap"`、`preferSelectedNotes: false`，`automationParameters` 包含 `loudness`、`pitchDelta`、`gender` 及所有要改的曲线。明确列入 `allowed` 后，还可试调已有音素的 `activity`、`position` 和颤音包络 `vibratoEnv`。
+2. 调用 `sv_command` 的 `run_phrase_trial`，顶层传 `contextId`、`preview: true`，参数为 `args: {plan}`。核对改动、预算和渲染设置后，改用 `preview: false`、`args: {plan, previewId}`。同一会话只保留最近一次预览，使用一次后失效。仅授权局部写入的策略无法执行整轨导出。
+3. 先听 `blindTests`，再看各批的 `revealFile`。保留原版无需操作。若要在副本中保留一个合格候选，重新读取乐句上下文，传 `args: {plan, commit: {baselineId, candidateId}}`。可先预览提交。正式提交会消耗本轮所有候选的提交资格，产生一条撤销记录。保存副本是单独的操作。
+
+如果中断，检查 `restored`、`residual`，用 `sv_status` 的 `operation: "receipt"` 和 `traceId` 查回执。先核对试唱副本和导出文件，切勿重放结果未知的写入或在其他会话中撤销。
 
 复制[示例](phrase.example.json)为 `phrase.json`，填入原工程和独立副本的绝对路径。打开副本，停止播放，设置渲染目录和干声后缀。确认使用权与工程隔离后将两项确认改为 `true`。示例假定三个相邻四分音符、每拍 0.5 秒。请根据当前组的实际数据替换所有数值。
 

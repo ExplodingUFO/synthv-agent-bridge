@@ -220,6 +220,10 @@ export function describeActionTool(
                 requiresRenderPanel: true,
                 requiresIsolatedProject: true,
                 undoRecordsPerProbe: 2,
+                ...(name === "run_phrase_trial" ? {
+                  supportsMustChange: false, automaticReplay: false,
+                  requiresPreviewIdForTrial: true, undoRecordsPerCommit: 1,
+                } : {}),
               }
             : {}),
           ...(policy.postconditionStrategy === "renderReadback"

@@ -266,6 +266,65 @@ test(
     });
     assert.equal(insertedGroup.groups[0].notes.length, 2);
     assert.equal(insertedGroup.groups[0].notes[1].onset, 120);
+    const span = {
+      trackIndex: 1,
+      groupIndex: inserted.groupIndex,
+      firstNote: 1,
+      lastNote: 2,
+    };
+    const review = await call("sv_query", {
+      action: "review_transcription",
+      args: span,
+    });
+    assert.equal(review.gaps, 1);
+    assert.equal(review.findings[0].gapBlicks, 20);
+    const harmony = await call("sv_query", {
+      action: "plan_harmony_part",
+      args: { ...span, pitches: [63, 64], name: "Backing" },
+    });
+    assert.equal(harmony.addNotes.args.notes[1].restBefore, true);
+    assert.doesNotMatch(
+      JSON.stringify(harmony),
+      /fingerprint|groupUuid|contextId/iu,
+    );
+    assert.equal(undo, 4);
+    const destination = await call("sv_command", harmony.addTrack);
+    const readGroup = (trackIndex: number, groupIndex: number) =>
+      call("sv_query", {
+        action: "get_track_notes",
+        contextMode: "writeIntent",
+        args: { trackIndex, groupIndex },
+        dense: "never",
+      });
+    const main = (await readGroup(destination.trackIndex, 1)).groups[0];
+    const part = { ...harmony.addNotes, contextId: main.contextId };
+    assert.equal(
+      (await call("sv_command", { ...part, preview: true })).plannedChanges,
+      2,
+    );
+    assert.equal(undo, 5);
+    const applied = await call("sv_command", part);
+    assert.ok(applied.groupIndex > 1);
+    const backing = (
+      await readGroup(destination.trackIndex, applied.groupIndex)
+    ).groups[0];
+    assert.deepEqual(
+      backing.notes.map((n: { pitch: number }) => n.pitch),
+      [63, 64],
+    );
+    assert.equal(backing.notes[1].onset, 120);
+    const sourceGroup = (await readGroup(1, inserted.groupIndex)).groups[0];
+    assert.deepEqual(sourceGroup.notes, insertedGroup.groups[0].notes);
+    await call(
+      "sv_command",
+      {
+        ...part,
+        contextId: (await readGroup(destination.trackIndex, 1)).groups[0]
+          .contextId,
+      },
+      "PART_TARGET_CHANGED",
+    );
+    assert.equal(undo, 6);
     const columns = await call("sv_query", {
       action: "get_track_notes",
       args: { trackIndex: 1, groupIndex: inserted.groupIndex },

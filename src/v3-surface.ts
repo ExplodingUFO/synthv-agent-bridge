@@ -421,6 +421,8 @@ export function createV3Runtime(
       (input.action === "resolve_vocal_timeline" ||
         input.action === "analyze_sung_diction") &&
       !args.score;
+    if (input.action === "plan_harmony_part" || input.action === "review_transcription")
+      access.check("get_track_notes");
     if (liveDiction)
       for (const name of [
         "get_project_info",
@@ -635,6 +637,41 @@ export function createV3Runtime(
     preview: boolean,
     signal: AbortSignal,
   ) {
+    if (input.action === "run_phrase_trial") {
+      const definition = publicActionDefinition(definitions, input.action);
+      access.check(input.action);
+      if (!input.contextId)
+        throw new BridgeError(
+          "A phrase writeIntent Context is required.",
+          "CONTEXT_REQUIRED",
+        );
+      const context = contexts.resolve(input.contextId, "writeIntent");
+      return asRecord(
+        await definition.invoke(input.args, {
+          preview,
+          signal,
+          phraseTrial: {
+            access,
+            context,
+            invalidated: sessionTracker.invalidated,
+            resolve: (id) => contexts.resolve(id, "writeIntent"),
+            status: () => status("bridge"),
+            describe: (id) => describe(undefined, id),
+            query: (request) =>
+              query({
+                contextMode: "readOnly",
+                dense: "auto",
+                debug: false,
+                ...request,
+              }),
+            edit: (request, check, token) =>
+              command(request, "edit", check, token),
+            local: localCommand,
+          },
+        }),
+        "result",
+      );
+    }
     for (const name of [
       input.action,
       "get_project_info",

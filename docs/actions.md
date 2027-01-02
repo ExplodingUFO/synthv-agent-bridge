@@ -2,8 +2,8 @@
 
 [English](actions.md) | [简体中文](actions_cn.md)
 
-The 0.10.0 source build exposes 89 actions through six MCP tools, with 31 queries,
-49 commands and 9 UI actions. Ask `sv_describe` with an `action` name for its current schema.
+The 0.11.0 source build exposes 92 actions through six MCP tools, with 33 queries,
+50 commands and 9 UI actions. Ask `sv_describe` with an `action` name for its current schema.
 
 | Tool | Runs |
 |---|---|
@@ -45,6 +45,8 @@ After an interrupted `apply_group_tuning`, check `sv_status` with `operation: "d
 | `list_tracks` | A page of Track summaries with Group and note counts and mixer state. |
 | `list_note_groups` | Page library Groups and counts, plus `scale` on 2.3.0+. With `includeReferences`, keep the Group page fixed while paging placements via `referenceOffset` and `referenceLimit`. |
 | `get_track_notes` | Group and note pages for one Track, with attributes, offsets and, on 2.3.0+, Group `scale`. |
+| `review_transcription` | After conversion or import, inspect `trackIndex`, `groupIndex`, `firstNote` through `lastNote` (1–512 notes). Locate overlaps, gaps and empty lyrics by project time. Set `minDurationMs`, `maxLeapSemitones` or `pitchRange: [low, high]` for further checks. No transcription or correction is performed. |
+| `plan_harmony_part` | Read the same span with `name` and either `semitones` or one absolute MIDI pitch per note in `pitches`. Optional `pitchRange` rejects outliers. Preserve lyrics, project timing and rests. Preview and apply the returned `addTrack`, then read the new main Group with `get_track_notes` and `contextMode: "writeIntent"`. Attach its `contextId` to `addNotes`, preview and apply. Two Undo records. `requireEmptyTrack` rejects an occupied or shifted target. No source Voice or tuning is copied. |
 | `get_group_voice` | Group Voice parameters, Vocal Modes and experimental Unison fields. |
 | `get_note_phoneme_data` | User and computed phonemes, phoneset overrides and per-phoneme attributes. |
 | `get_phrase_context` | Read notes, Voice, Automation and diagnostics. Top-level `include` also accepts `coordinates`, `pitchControls`, `automationDefinitions` and `computationState`. Set `args.useArrangementSelection: true` to target the only selected vocal group even when the piano roll is focused elsewhere. |
@@ -111,6 +113,7 @@ the corresponding SynthV process ID.
 | `fit_lyrics` | Assign syllables and optional phonemes to guarded notes. |
 | `set_note_phoneme_properties` | Edit phoneme sequence, language, phoneset, syllable split and per-phoneme timing or strength. |
 | `run_diction_trial` | Audition one candidate in a confirmed isolated project. Preview first. Execution verifies a fresh baseline, probes, renders, restores and measures the pair. |
+| `run_phrase_trial` | [Audition 1–8 variants](#single-phrase-trials) in an isolated copy, restore and export blind comparisons. Commit a choice separately. |
 | `export_listening_test` | Pass 2–3 labeled and pinned `sources`, a shared window and `outputDirectory`. Save matched WAVs and an index. Set `blind: true` to shuffle and save a separate reveal file. |
 | `render_audio` | Supply the exact active `projectFile`, existing `outputDirectory`, `rightsConfirmed: true`, `startSeconds`, `endSeconds` and 1–8 `suffixes` such as `["Lead","MixDown"]`. Preview checks the visible panel. Apply sets a new prefix and exports every checked output. Only the specified WAVs are awaited and verified. The time range bounds verification. Use the returned paths and hashes for slicing. |
 | `export_audio_window` | Supply the same window and rights confirmation plus 1–8 `sources` with `filePath`, `expectedFileFingerprint` and optional `fileStartSeconds`. Up to 30 s or 2 million frames per file, whichever is shorter. Preview first. Saves verified lossless clips in a new directory beside the first WAV. No playback or project Undo. |
@@ -385,6 +388,14 @@ For acoustic goals set `candidateKind: "drySolo"`, `referenceKind: "solo"`, `mat
 Metrics include `hnrDeltaDb`, `cppDeltaDb`, `aperiodicityDelta`, `tiltDeltaDbPerOctave` and `h1MinusH2DeltaDb`. Conflicts, low coverage or review flags block automatic use. After reapplying an acoustic winner, `tune` remeasures it and attempts guarded restoration if outside tolerance.
 
 ### Single phrase trials
+
+For MCP, use the [example object](phrase.example.json) as `args.plan` after configuring the paths, confirmations and candidates below. The native panel exports full selected tracks. The time window limits verification and listening. Keep the project idle throughout.
+
+1. Read `get_phrase_context` with `contextMode: "writeIntent"`, `include: ["notes", "automation", "pitchControls"]`, the same Group and time range, `rangeMatch: "overlap"` and `preferSelectedNotes: false`. Set `automationParameters` to `loudness`, `pitchDelta`, `gender` and every edited lane. Existing phoneme `activity` and `position` and the `vibratoEnv` curve are also available when explicitly allowed.
+2. Call `sv_command` with `action: "run_phrase_trial"`, top-level `contextId`, `preview: true` and `args: {plan}`. Check the impacts, budget and panel settings. Repeat with `preview: false` and `args: {plan, previewId}`. Only the latest preview in the same session is valid, once. A target-restricted write policy cannot authorize full exports.
+3. Listen to `blindTests` before opening each `revealFile`. Keeping the baseline requires no command. To retain one eligible version in the copy, refresh the phrase Context and use `args: {plan, commit: {baselineId, candidateId}}`. Previewing this commit leaves the choice available. Applying consumes all choices and creates one Undo record. Saving the copy is separate.
+
+If interrupted, check `restored`, `residual`, and `sv_status` with `operation: "receipt"` and `traceId`. Inspect the trial copy and files before continuing. Never replay an uncertain edit or run Undo in a different session.
 
 Copy [the example](phrase.example.json) to `phrase.json`. Set absolute paths to the original and an independent experiment. Open the experiment, stop playback and set the render directory and dry vocal suffix. Set both confirmations to `true` after checking rights and isolation. The example assumes three quarter notes at 120 BPM. Replace the example values with measurements from your group.
 

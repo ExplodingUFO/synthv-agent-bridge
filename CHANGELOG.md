@@ -2,6 +2,12 @@
 
 All notable changes will be documented in this file.
 
+## 0.11.0 - Unreleased
+
+- Expose [single phrase trials](docs/actions.md#single-phrase-trials) through `sv_command`. Preview up to eight candidates, audition them in a separate project, restore each probe and explicitly commit one eligible choice. Add support for existing phoneme activity and position values and the vibrato envelope.
+- Add `review_transcription` and `plan_harmony_part` to `sv_query`. Prepare independent notes from project timing and caller-supplied pitches. The optional `add_notes` check `requireEmptyTrack` rejects a shifted or populated destination before Undo.
+- The six protocol v3 tools now cover 33 queries, 50 commands and 9 UI actions. Native cloning restrictions still apply.
+
 ## 0.10.0 - Unreleased
 
 - Add two project state queries and six [project file commands](docs/actions.md#project-files). The source build now has 89 actions across 31 queries, 49 commands and 9 UI actions.

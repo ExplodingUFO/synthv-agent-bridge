@@ -55,6 +55,33 @@ async function fixture(t: TestContext, actions?: string[]) {
   t.mock.method(FileIpcClient.prototype, "send", async (action: string, args: Args) => {
     sent.push(commandPayload(args));
     if (action === "get_track_notes") {
+      if (args.trackIndex === 3) {
+        const notes = [4, 5].map((noteIndex, i) => ({
+          noteIndex,
+          fingerprint: "private",
+          onset: 100 * i,
+          absoluteOnset: 500 + 100 * i,
+          absoluteOnsetSeconds: 5 + i,
+          duration: args.groupIndex === 2 ? 120 : 100,
+          absoluteDurationSeconds: i ? 0.03 : 0.5,
+          pitch: 60 + 10 * i,
+          absolutePitch: 62 + 10 * i,
+          lyrics: i ? "" : "x",
+        }));
+        return {
+          trackIndex: 3,
+          groups: [
+            {
+              groupIndex: args.groupIndex,
+              instrumental: false,
+              noteCount: 5,
+              returnedNoteOffset: 3,
+              returnedNoteCount: 2,
+              notes,
+            },
+          ],
+        };
+      }
       const notes = [7, 8].map(noteIndex => ({ noteIndex, fingerprint: "test-" + noteIndex }));
       return {
         trackIndex: 1,
@@ -82,6 +109,102 @@ async function fixture(t: TestContext, actions?: string[]) {
   }
   return { call, sent, status, client };
 }
+
+test("part queries use project coordinates, enforce explicit scope and decline unsafe geometry", async (t) => {
+  const { call, sent } = await fixture(t);
+  const span = { trackIndex: 3, groupIndex: 1, firstNote: 4, lastNote: 5 };
+  const harmony = (options: Args, error = false) =>
+    call(
+      "sv_query",
+      {
+        action: "plan_harmony_part",
+        args: { ...span, name: "Double", ...options },
+      },
+      error,
+    );
+  for (const bad of [
+    {},
+    { pitches: [65] },
+    { pitches: [65, 66], semitones: 1 },
+    { semitones: 0, lastNote: 516 },
+    { semitones: 0, pitchRange: [72, 62] },
+  ])
+    assert.equal((await harmony(bad, true)).error.code, "INVALID_ARGUMENT");
+  assert.equal(sent.length, 0);
+  const plan = await harmony({ semitones: -2 });
+  assert.deepEqual(sent[0], {
+    trackIndex: 3,
+    groupIndex: 1,
+    offset: 3,
+    limit: 2,
+  });
+  assert.deepEqual(plan.addNotes.args.notes, [
+    { onset: 500, duration: 100, pitch: 60, lyrics: "x" },
+    { onset: 600, duration: 100, pitch: 70, lyrics: "" },
+  ]);
+  assert.equal(
+    (await harmony({ semitones: 0, lastNote: 6 }, true)).error.code,
+    "CONTEXT_SCOPE_MISMATCH",
+  );
+  for (const options of [
+    { groupIndex: 2, semitones: 0 },
+    { semitones: 60 },
+    { pitches: [58, 65], pitchRange: [60, 70] },
+  ])
+    assert.equal(
+      (await harmony(options, true)).error.code,
+      "PART_OUT_OF_RANGE",
+    );
+  const result = await call("sv_query", {
+    action: "review_transcription",
+    args: {
+      ...span,
+      groupIndex: 2,
+      minDurationMs: 50,
+      maxLeapSemitones: 5,
+      pitchRange: [60, 70],
+    },
+  });
+  assert.equal(result.overlaps, 1);
+  assert.deepEqual(result.findings, [
+    {
+      noteIndex: 5,
+      startSeconds: 6,
+      durationMs: 30,
+      pitch: 72,
+      gapBlicks: -20,
+      leapSemitones: 10,
+      reasons: [
+        "overlap",
+        "missingLyrics",
+        "outsidePitchRange",
+        "shortNote",
+        "pitchLeap",
+      ],
+    },
+  ]);
+});
+
+test("part queries require the underlying host read permission", async (t) => {
+  const { call, sent } = await fixture(t, [
+    "review_transcription",
+    "plan_harmony_part",
+  ]);
+  for (const action of ["review_transcription", "plan_harmony_part"]) {
+    const args = {
+      trackIndex: 1,
+      groupIndex: 1,
+      firstNote: 1,
+      lastNote: 2,
+      ...(action === "plan_harmony_part" && { name: "Part", semitones: 0 }),
+    };
+    assert.equal(
+      (await call("sv_query", { action, args }, true)).error.code,
+      "ACCESS_DENIED",
+    );
+  }
+  assert.equal(sent.length, 0);
+});
 
 test("SDK rejects invalid tool and action fields before any host access", async (t) => {
   const { call, sent, status } = await fixture(t);
@@ -191,8 +314,13 @@ test("SDK discovery lists project lifecycle actions without executing them", asy
   assert.equal((command.properties?.preview as Args).default, false);
   const catalog = await call("sv_describe", {});
   const actions = Object.values(catalog.categories).flat();
-  assert.equal(actions.length, 89);
-  assert.equal(new Set(actions).size, 89);
+  assert.equal(actions.length, 92);
+  assert.equal(new Set(actions).size, 92);
+  const [trial] = (await call("sv_describe", { action: "run_phrase_trial" })).actions;
+  assert.equal(trial.tool, "sv_command");
+  assert.equal(trial.requiresPreviewIdForTrial, true);
+  assert.equal(trial.context.mode, "writeIntent");
+  assert.equal(trial.inputSchema.properties.plan.properties.candidates.maxItems, 8);
   for (const action of projectQueries) {
     assert.ok(catalog.categories.read.includes(action), action);
   }

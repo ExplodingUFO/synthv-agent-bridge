@@ -229,6 +229,10 @@ function queryArguments(action, target, scoreFile, waveFile, analysisId) {
         limit: 1,
         offset: target.noteIndex - 1,
       };
+    case "plan_harmony_part":
+    case "review_transcription":
+      return { ...group, firstNote: target.noteIndex, lastNote: target.noteIndex,
+        ...(action === "plan_harmony_part" ? { name: "Validation", semitones: 0 } : {}) };
     case "get_group_voice":
       return group;
     case "get_note_phoneme_data":

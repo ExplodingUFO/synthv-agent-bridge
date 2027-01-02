@@ -110,14 +110,14 @@ export function phraseConfirmations(identity: string, directory?: string) {
       await writePrivate(tmp, Buffer.concat([signature, data]));
       await rename(tmp, file);
     },
-    async consume(binding: string) {
+    async has(binding: string, consume = false) {
       if (!directory) {
         if (!memory.get(scope)?.includes(binding)) return false;
-        memory.delete(scope);
+        if (consume) memory.delete(scope);
         return true;
       }
       try {
-        await prepare();
+        await privateEntry(directory, true);
         const { size } = await privateEntry(file);
         if (size < 64 || size > 32 * 9 || size % 32 !== 0) return false;
         const record = await readPrivate(file, size);
@@ -128,6 +128,7 @@ export function phraseConfirmations(identity: string, directory?: string) {
         if (!timingSafeEqual(signature, record.subarray(0, 32))) return false;
         for (let i = 32; i < size; i += 32) {
           if (record.toString("hex", i, i + 32) !== binding) continue;
+          if (!consume) return true;
           // Burn all choices before sending a possibly ambiguous host write.
           await unlink(secret);
           await unlink(file);
@@ -138,6 +139,9 @@ export function phraseConfirmations(identity: string, directory?: string) {
         if (missing(error)) return false;
         throw error;
       }
+    },
+    consume(binding: string) {
+      return this.has(binding, true);
     },
   };
 }

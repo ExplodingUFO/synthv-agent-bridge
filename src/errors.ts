@@ -88,6 +88,16 @@ export function toPublicError(error: unknown): PublicError {
 // contain a complete lyric, local filename or capability.
 function publicMessage(code: string, details?: Record<string, unknown>): string {
   switch (code) {
+    case "PART_OUT_OF_RANGE":
+      return "Check overlaps, negative onsets and pitch limits with review_transcription. No notes were changed.";
+    case "PART_TARGET_CHANGED":
+      return "Choose an empty vocal track with a single unshifted main Group and refresh its Context.";
+    case "PHRASE_PREVIEW_REQUIRED":
+      return "Preview the current phrase plan and repeat it with the returned previewId.";
+    case "PHRASE_TRIAL_FAILED":
+      return "Phrase trial interrupted. Inspect the trial copy and output files before continuing. Do not replay an uncertain write.";
+    case "PHRASE_COMMIT_UNAVAILABLE":
+      return "Choose an eligible candidate from the latest restored trial with its matching plan and baseline.";
     case "UNKNOWN_ACTION":
       return "Unknown SynthV action. Use sv_describe to list public actions.";
     case "INVALID_ACTION":
@@ -111,6 +121,8 @@ function publicMessage(code: string, details?: Record<string, unknown>): string 
     case "BRIDGE_NOT_CONNECTED":
       return "Project writes require a fresh, running SynthV session.";
     case "SYNTHV_SESSION_CHANGED":
+      if (details?.residual)
+        return "The session changed during a trial. Inspect the original trial copy and outputs. Do not undo in the new session.";
       return "The SynthV session changed. Read the target again before writing.";
     case "QUERY_RESPONSE_BUDGET_EXCEEDED":
       return "Request a narrower page, range, include, or field projection.";

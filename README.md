@@ -130,7 +130,9 @@ On Windows use `.\runtime\node.exe`. Add `--restore` to the second command to re
 
 </details>
 
-**Try one phrase**　[Define two candidates](docs/actions.md#single-phrase-trials) and preview them with `./runtime/node scripts/try-phrase.mjs --config phrase.json`. Add `--trial` to render each candidate, restore the baseline and export a loudness-matched blind test. Keep the original or explicitly commit one candidate.
+**Try one phrase**　[Define candidates](docs/actions.md#single-phrase-trials) and preview `run_phrase_trial` through `sv_command` in a separate project copy. Render 1–8 variants, restore the baseline after each and export loudness-matched blind tests. Keep the original or explicitly commit one candidate. The `scripts/try-phrase.mjs` CLI remains available.
+
+**Check a transcription and prepare harmonies**　Use `review_transcription` through `sv_query` to locate overlaps, gaps, short notes and leaps. `plan_harmony_part` prepares an independent part from your transposition or explicit pitches while preserving timing and rests.
 
 ## Compare the actual performance
 
@@ -144,7 +146,7 @@ The packages also include [joint Voice trials](docs/actions.md#joint-voice-trial
 
 ## MCP interface
 
-The **0.10.0 source build** exposes 89 actions through six tools on protocol v3, with 31 queries, 49 commands and 9 UI actions. The downloads above install v0.8.4.
+The **0.11.0 source build** exposes 92 actions through six tools on protocol v3, with 33 queries, 50 commands and 9 UI actions. The downloads above install v0.8.4.
 
 On macOS, `open_project` sends a local `.svp` directly to the selected Studio process without opening Finder or a file picker.
 

@@ -90,6 +90,8 @@ const QUERY_PROJECTION_POLICIES: Readonly<
   plan_diction_trial: queryPolicy("explicitBounded"),
   compare_vocal_layers: queryPolicy("explicitBounded"),
   plan_vocal_iteration: queryPolicy("explicitBounded", ["trials"]),
+  plan_harmony_part: queryPolicy("explicitBounded", ["firstNote", "lastNote"]),
+  review_transcription: queryPolicy("explicitBounded", ["firstNote", "lastNote"]),
   analyze_parameter_sensitivity: queryPolicy("explicitBounded", ["experiment"]),
   inspect_score_file: queryPolicy("explicitBounded", [
     "previewNoteLimit",
